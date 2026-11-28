@@ -262,7 +262,7 @@ lane/day windows per midnight or hourly invocation).
 Because OSCAR 4.0 keeps `"dailyFile"` out of PostgreSQL and Parquet persistence, both live-today and
 completed-day historical daily-file reads are served through the authenticated, read-only slice
 endpoint `GET /sensorhub/buckets/dailyfiles/dailyfile-slice` implemented by
-[`DailyFileSliceHandler`](../services/sensorhub-service-oscar/src/main/java/com/botts/impl/service/oscar/dailyfile/DailyFileSliceHandler.java):
+`DailyFileSliceHandler`:
 
 - **Completed days:** Verified against the immutable v1 `.manifest.v1.json` (lane identity, exact
   half-open window, record count, byte count) and binary-searched directly in the published legacy
