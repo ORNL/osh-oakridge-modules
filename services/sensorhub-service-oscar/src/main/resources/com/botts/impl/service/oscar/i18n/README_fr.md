@@ -1047,7 +1047,7 @@ Une fois les portails distants connectés via des jetons `oscar_fed_...`, **Év�
 
 ## 12. Conservation des données et stockage
 
-Le profil standard OSCAR 4.0.0 utilise l'architecture à plusieurs niveaux sur PostgreSQL 19.0 optimisé +
+Le profil standard OSCAR 4.0.0-dev.1 utilise l'architecture à plusieurs niveaux sur PostgreSQL 19.0 optimisé +
 PostGIS 3.7.0 et Apache Parquet V2 en mode `PARQUET_PRIMARY` (`OSCAR_TIER_STORAGE_MODE=PARQUET_PRIMARY`),
 unique mode de stockage dans OSCAR 4.0 (le bac à sable de formation fonctionne également en
 `PARQUET_PRIMARY` avec `archive.enabled = false`). Les flux de configuration statiques (`sensorLocation`,

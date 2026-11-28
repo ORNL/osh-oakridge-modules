@@ -1082,7 +1082,7 @@ Once one or more remote portals are connected via `oscar_fed_...` Federation Ser
 
 ## 12. Data retention and storage behavior
 
-The standard OSCAR 4.0.0 profile uses the tiered tuned PostgreSQL 19.0 + PostGIS 3.7.0 and Apache Parquet V2
+The standard OSCAR 4.0.0-dev.1 profile uses the tiered tuned PostgreSQL 19.0 + PostGIS 3.7.0 and Apache Parquet V2
 architecture in `PARQUET_PRIMARY` mode (`OSCAR_TIER_STORAGE_MODE=PARQUET_PRIMARY`), which is OSCAR 4.0's sole
 storage mode (the ephemeral Training Sandbox also runs `PARQUET_PRIMARY` with `archive.enabled = false`). Static
 singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`) remain in PostgreSQL

@@ -1048,7 +1048,7 @@ Con nodos remotos conectados mediante tokens `oscar_fed_...`, **Eventos -> Compa
 
 ## 12. Retención de datos y almacenamiento
 
-El perfil estándar de OSCAR 4.0.0 utiliza la arquitectura por niveles sobre PostgreSQL 19.0 ajustado +
+El perfil estándar de OSCAR 4.0.0-dev.1 utiliza la arquitectura por niveles sobre PostgreSQL 19.0 ajustado +
 PostGIS 3.7.0 y Apache Parquet V2 en modo `PARQUET_PRIMARY` (`OSCAR_TIER_STORAGE_MODE=PARQUET_PRIMARY`),
 único modo de almacenamiento en OSCAR 4.0 (el entorno efímero de formación también opera en
 `PARQUET_PRIMARY` con `archive.enabled = false`). Los flujos de configuración estáticos (`sensorLocation`,
