@@ -154,6 +154,9 @@ public class MessageHandler {
                     isRunning.set(false);
                     messageReaderThread = null;
                     readerStopped.countDown();
+                    // Clear any stop-triggered interrupt status before returning this shared
+                    // Rapiscan-MessageReader worker thread to RapiscanThreadPoolManager.
+                    Thread.interrupted();
                     parentSensor.getLogger().debug("Message reader exiting for sensor {}", parentSensor.getUniqueIdentifier());
                 }
             });
