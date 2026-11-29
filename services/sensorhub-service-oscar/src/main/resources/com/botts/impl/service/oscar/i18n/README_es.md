@@ -1,4 +1,4 @@
-# Manual de administración y operación de OSCAR 4.0.0-dev.1
+# Manual de administración y operación de OSCAR 4.0.0
 
 Este manual cubre el primer uso y la operación completa: certificado, acceso, plano georreferenciado, importación/creación de carriles, adjudicación y evidencias, eventos, estadísticas nacionales, informes y federación de nodos.
 
@@ -32,7 +32,7 @@ La interfaz de administración selecciona automáticamente la versión del manua
 
 Necesita:
 
-- un despliegue OSCAR 4.0.0-dev.1 instalado y en ejecución;
+- un despliegue OSCAR 4.0.0 instalado y en ejecución;
 - la URL de OSCAR, normalmente `https://oscar.local/` salvo que se haya elegido otro host;
 - una cuenta administradora para `/sensorhub/admin`;
 - la imagen aprobada del sitio y la latitud/longitud de sus esquinas inferior izquierda y superior derecha;
@@ -1048,7 +1048,7 @@ Con nodos remotos conectados mediante tokens `oscar_fed_...`, **Eventos -> Compa
 
 ## 12. Retención de datos y almacenamiento
 
-El perfil estándar de OSCAR 4.0.0-dev.1 utiliza la arquitectura por niveles sobre PostgreSQL 19.0 ajustado +
+El perfil estándar de OSCAR 4.0.0 utiliza la arquitectura por niveles sobre PostgreSQL 19.0 ajustado +
 PostGIS 3.7.0 y Apache Parquet V2 en modo `PARQUET_PRIMARY` (`OSCAR_TIER_STORAGE_MODE=PARQUET_PRIMARY`),
 único modo de almacenamiento en OSCAR 4.0 (el entorno efímero de formación también opera en
 `PARQUET_PRIMARY` con `archive.enabled = false`). Los flujos de configuración estáticos (`sensorLocation`,
@@ -1132,7 +1132,7 @@ instantánea gestionada anterior.
 Use los comandos `archive status`, `archive verify`, retenciones, exportación portátil y eliminación
 con vista previa y token del lanzador, y `backup` y `backup-verify` solo en modo `single`. Proteja por
 separado la clave de cifrado y conserve una copia externa si la política del sitio exige otro dominio
-de fallo. Nunca borre directamente archivos catalogados. OSCAR 4.0.0-dev.1 establece la línea base global
+de fallo. Nunca borre directamente archivos catalogados. OSCAR 4.0.0 establece la línea base global
 de inicio limpio: las instalaciones piloto anteriores a 4.0 (`3.5`–`3.12`) realizan una instalación nueva
 con `oscar init`, y todas las versiones futuras `4.0.0 -> 4.x -> 5.x` — incluidas futuras versiones
 mayores de PostgreSQL — se actualizan en el sitio con reversión automática instantánea en caso de fallo.
@@ -1418,4 +1418,4 @@ Para soporte técnico, exporte un paquete de diagnóstico saneado (`.zip`):
 
 ---
 
-Base del documento: comportamiento del código OSCAR 4.0.0-dev.1, revisado el 2026-10-18. Si una versión posterior cambia campos o flujos, actualice conjuntamente el manual canónico en inglés y las tres traducciones.
+Base del documento: comportamiento del código OSCAR 4.0.0, revisado el 2026-10-18. Si una versión posterior cambia campos o flujos, actualice conjuntamente el manual canónico en inglés y las tres traducciones.

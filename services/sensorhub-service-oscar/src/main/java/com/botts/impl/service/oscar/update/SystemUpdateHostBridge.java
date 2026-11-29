@@ -112,7 +112,7 @@ public final class SystemUpdateHostBridge {
                 }
             }
         }
-        return "4.0.0-dev.1";
+        return "4.0.0";
     }
 
     public String getReleaseChannel() {
