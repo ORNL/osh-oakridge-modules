@@ -122,6 +122,16 @@ Si une autorité privée est utilisée, importez le **certificat d'AC** fourni p
 
 Sur un poste administré, distribuez la confiance par le mécanisme de l'organisation. Sous macOS, importez le certificat ou l'AC vérifiée dans Trousseaux d'accès. Sous Linux, utilisez le magasin du navigateur ou du système prévu par la distribution. Le Guide de déploiement reste la référence pour créer ou remplacer le certificat côté serveur.
 
+### 2.4 Approuver le certificat sur Android (11–17 / Pixel et Samsung) et appareils mobiles
+
+Les navigateurs Android et iOS exigent une chaîne CA Racine approuvée (`CA:TRUE`) ou un tunnel Zero-Trust public Let's Encrypt avant d'autoriser les Passkeys. Sur un LAN privé, connectez-vous par mot de passe, ouvrez **Utilisateurs et accès** (`/users`) ou **Aide (`?`) → Manuel et guides vidéo** et appuyez sur **Télécharger le Certificat CA Racine HTTPS (`.crt`)** :
+
+1. Ouvrez **Paramètres → Sécurité et confidentialité → Autres paramètres** (sur Android 17 / Pixel) **→ Plus de sécurité et de confidentialité → Sécurité → Chiffrement et identifiants**.
+2. Appuyez sur **Installer un certificat → Certificat CA → Installer quand même**, déverrouillez l'appareil et choisissez `oscar-ca-certificate.crt` dans **Téléchargements** (sur Samsung : **Paramètres → Sécurité et confidentialité → Plus de paramètres de sécurité → Installer depuis le stockage → Certificat CA**).
+3. **Actualisation obligatoire du cache Chrome :** Ouvrez **Paramètres → Applications → Chrome → Forcer l'arrêt**, rouvrez OSCAR dans un nouvel onglet et vérifiez que l'icône d'avertissement (`⚠️`) a disparu avant d'ajouter une Passkey.
+
+![Installation du certificat CA Racine sur Android 11–17 (Pixel) et arrêt forcé de Chrome](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/59-android-17-ca-certificate-import-steps.png)
+
 ## 3. Se connecter et comprendre l'enregistrement
 
 Ouvrez `https://<hote-oscar>/sensorhub/admin` et saisissez les identifiants créés lors du déploiement.
@@ -130,7 +140,7 @@ Ouvrez `https://<hote-oscar>/sensorhub/admin` et saisissez les identifiants cré
 
 ### 3.1 Langue
 
-Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 33 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur.
+Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 34 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
 
 ### 3.2 Trois actions différentes
 
