@@ -1,4 +1,4 @@
-# OSCAR 4.0.0 administrator and operator manual
+# OSCAR 4.0.1 administrator and operator manual
 
 This manual covers the complete first-use and operations workflow including certificate trust, sign-in, site-diagram georeferencing, lane import/manual creation, alarm adjudication and evidence, event review, national statistics, reports, and node federation.
 
@@ -32,7 +32,7 @@ The screenshots show the English interface. OSCAR also supplies Spanish, French,
 
 You need:
 
-- an installed and running OSCAR 4.0.0 deployment;
+- an installed and running OSCAR 4.0.1 deployment;
 - the OSCAR URL, normally `https://oscar.local/` unless deployment selected another hostname;
 - an administrator account for `/sensorhub/admin`;
 - the approved site image and the latitude/longitude of its lower-left and upper-right corners;
@@ -1092,7 +1092,7 @@ Once one or more remote portals are connected via `oscar_fed_...` Federation Ser
 
 ## 12. Data retention and storage behavior
 
-The standard OSCAR 4.0.0 profile uses the tiered tuned PostgreSQL 19.0 + PostGIS 3.7.0 and Apache Parquet V2
+The standard OSCAR 4.0.1 profile uses the tiered tuned PostgreSQL 19.0 + PostGIS 3.7.0 and Apache Parquet V2
 architecture in `PARQUET_PRIMARY` mode (`OSCAR_TIER_STORAGE_MODE=PARQUET_PRIMARY`), which is OSCAR 4.0's sole
 storage mode (the ephemeral Training Sandbox also runs `PARQUET_PRIMARY` with `archive.enabled = false`). Static
 singleton configuration streams (`sensorLocation`, `adjudicationCodes`, `siteInfo`) remain in PostgreSQL
@@ -1171,7 +1171,7 @@ managed snapshot is removed automatically.
 Use the release launcher's `archive status`, `archive verify`, hold, portable-export, and tokenized
 dry-run/purge workflows, plus `backup` and `backup-verify` only in `single` mode. Protect the backup
 encryption key separately and retain an off-host copy if site policy requires another failure
-domain. Never delete cataloged archive/media files directly. OSCAR 4.0.0 establishes the clean-start
+domain. Never delete cataloged archive/media files directly. OSCAR 4.0.1 establishes the clean-start
 global baseline: pre-4.0 pilot deployments (`3.5`–`3.12`) perform a fresh `oscar init` installation,
 and all future `4.0.0 -> 4.x -> 5.x` releases — including future PostgreSQL major versions — upgrade
 cleanly in place with automatic side-by-side rollback safety.
@@ -1457,4 +1457,4 @@ When collecting support data, export a redacted troubleshooting support bundle (
 
 ---
 
-Document baseline: OSCAR 4.0.0 source behavior, reviewed 2026-10-18. If a later release changes fields or workflows, update the English canonical manual and all three translations together.
+Document baseline: OSCAR 4.0.1 source behavior, reviewed 2026-10-18. If a later release changes fields or workflows, update the English canonical manual and all three translations together.
