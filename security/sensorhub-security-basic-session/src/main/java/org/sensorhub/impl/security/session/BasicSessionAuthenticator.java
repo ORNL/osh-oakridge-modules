@@ -78,7 +78,7 @@ import org.slf4j.Logger;
  *   <li>Local PBKDF2 username + password sign-in (offline &amp; phone-free facility ready) with rate limiting</li>
  *   <li>Built-in FIDO2 / WebAuthn Passkeys &amp; Hardware Security Keys (Conditional UI + modal + self-service CRUD)</li>
  *   <li>Optional OpenID Connect (OIDC + PKCE) corporate SSO with automatic local offline fallback</li>
- *   <li>Optional verified Zero Trust tunnel header SSO ({@code X-Octelium-User} + shared secret)</li>
+ *   <li>Optional verified Zero Trust tunnel / Authentik forward-auth header SSO ({@code X-Authentik-Username} + shared secret)</li>
  *   <li>Scoped {@code Bearer oscar_fed_...} federation service tokens for remote nodes</li>
  *   <li>Self-service account/passkey APIs and Administrator Users &amp; Access REST management</li>
  * </ul>
@@ -369,7 +369,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 return new UserAuthentication(AUTH_METHOD, withoutCredentials(username));
             }
 
-            // 3. Trusted Zero Trust Tunnel Identity Header SSO (Octelium)
+            // 3. Trusted Zero Trust Tunnel / Forward-Auth Identity Header SSO (e.g., Authentik via Caddy)
             TunnelAuthResult tunnelAuth = authenticateTrustedTunnel(request, response);
             if (tunnelAuth != null) {
                 String sessionSubpath = extractSessionApiSubpath(path);
@@ -449,9 +449,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             return Authentication.SEND_FAILURE;
         }
         String rawToken = authHeader.substring(7).trim();
-        // Upstream Zero-Trust ingress proxies (e.g., Octelium WORKLOAD access tokens, Istio, or
+        // Upstream Zero-Trust ingress proxies (e.g., Caddy + Authentik forward-auth, Istio, or
         // Cloudflare Access) validate their own edge JWT in Authorization: Bearer and forward the
-        // header upstream alongside OSCAR_SESSION cookies or X-Oscar-Tunnel-Secret / X-Octelium-User.
+        // header upstream alongside OSCAR_SESSION cookies or X-Oscar-Tunnel-Secret / X-Authentik-Username.
         // Only oscar_fed_* tokens are OSCAR Federation Service Tokens; non-oscar_fed_ Bearer headers
         // fall through to session-cookie / trusted-tunnel verification (and still fail 401 if neither
         // is valid), whereas any oscar_fed_* token fails closed immediately on revocation or expiry.
@@ -484,7 +484,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         }
 
         String headerName = (config.trustedTunnelUserHeader == null || config.trustedTunnelUserHeader.isBlank())
-                ? "X-Octelium-User"
+                ? "X-Authentik-Username"
                 : config.trustedTunnelUserHeader.trim();
         String rawTunnelUser = request.getHeader(headerName);
         if (rawTunnelUser == null || rawTunnelUser.isBlank())
@@ -492,7 +492,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
 
         String username = OidcClientHelper.sanitizeOidcUsername(rawTunnelUser);
         String groupsHeaderName = (config.trustedTunnelGroupsHeader == null || config.trustedTunnelGroupsHeader.isBlank())
-                ? "X-Octelium-Groups"
+                ? "X-Authentik-Groups"
                 : config.trustedTunnelGroupsHeader.trim();
         List<String> tunnelGroups = OidcClientHelper.parseTunnelGroupsHeader(request.getHeader(groupsHeaderName));
 
@@ -1855,11 +1855,11 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         }
         if (body.has("trustedTunnelUserHeader")) {
             String hdr = getJsonString(body, "trustedTunnelUserHeader");
-            config.trustedTunnelUserHeader = (hdr == null || hdr.isBlank()) ? "X-Octelium-User" : hdr.trim();
+            config.trustedTunnelUserHeader = (hdr == null || hdr.isBlank()) ? "X-Authentik-Username" : hdr.trim();
         }
         if (body.has("trustedTunnelGroupsHeader")) {
             String grpHdr = getJsonString(body, "trustedTunnelGroupsHeader");
-            config.trustedTunnelGroupsHeader = (grpHdr == null || grpHdr.isBlank()) ? "X-Octelium-Groups" : grpHdr.trim();
+            config.trustedTunnelGroupsHeader = (grpHdr == null || grpHdr.isBlank()) ? "X-Authentik-Groups" : grpHdr.trim();
         }
         if (body.has("trustedTunnelSharedSecret")) {
             String sec = getJsonString(body, "trustedTunnelSharedSecret");
@@ -2040,10 +2040,13 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         policy.put("externalIdentityConsoleUrl",
                 config.externalIdentityConsoleUrl == null ? "" : config.externalIdentityConsoleUrl);
         policy.put("trustedTunnelSsoEnabled", config.trustedTunnelSsoEnabled);
-        policy.put("trustedTunnelUserHeader", config.trustedTunnelUserHeader);
+        policy.put("trustedTunnelUserHeader",
+                (config.trustedTunnelUserHeader == null || config.trustedTunnelUserHeader.isBlank())
+                        ? "X-Authentik-Username"
+                        : config.trustedTunnelUserHeader);
         policy.put("trustedTunnelGroupsHeader",
                 (config.trustedTunnelGroupsHeader == null || config.trustedTunnelGroupsHeader.isBlank())
-                        ? "X-Octelium-Groups"
+                        ? "X-Authentik-Groups"
                         : config.trustedTunnelGroupsHeader);
         policy.put("trustedTunnelHasSharedSecret",
                 config.trustedTunnelSharedSecret != null && config.trustedTunnelSharedSecret.length() >= 16);
