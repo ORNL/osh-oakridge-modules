@@ -122,6 +122,16 @@ If the deployment uses a private certificate authority, import the administrator
 
 For managed workstations, distribute trust through the organization's normal certificate-management process. On macOS, import the verified certificate or CA into Keychain Access and set the approved trust policy. On Linux, use the browser or operating system trust-store process required by the distribution. The deployment guide remains authoritative for how the server certificate itself is created or replaced.
 
+### 2.4 Trust the certificate on Android (11–17 / Pixel & Samsung) and mobile devices
+
+Browsers on Android and iOS require a trusted Root CA (`CA:TRUE`) certificate chain (or a publicly trusted Zero-Trust remote tunnel with Let's Encrypt HTTPS) before allowing Passkeys. On private LANs, sign in to OSCAR once with your password, open **Users & Access** (`/users`) or **Help (`?`) → Manual & Video Guides**, and tap **Download HTTPS Root CA Certificate (`.crt`)**:
+
+1. Open **Settings → Security & privacy → Other settings** (on Android 17 / Pixel) **→ More security & privacy → Security → Encryption & credentials**.
+2. Tap **Install a certificate → CA certificate → Install anyway**, unlock your device, and select `oscar-ca-certificate.crt` from **Downloads** (on Samsung: **Settings → Security and privacy → More security settings → Install from device storage → CA certificate**).
+3. **Mandatory Chrome cache refresh:** Open **Settings → Apps → Chrome → Force stop**, reopen OSCAR in a new tab, and verify the warning icon (`⚠️`) in the address bar is gone before tapping **Add a Passkey or Security Key**. (If Chrome still holds a cached bypassed warning, Passkey creation is rejected immediately.)
+
+![Android 11–17 (Pixel) Root CA certificate installation and Chrome Force stop steps](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/59-android-17-ca-certificate-import-steps.png)
+
 ## 3. Sign in and understand saving
 
 Open `https://<oscar-host>/sensorhub/admin` and enter the administrator credentials created during deployment.
@@ -130,7 +140,7 @@ Open `https://<oscar-host>/sensorhub/admin` and enter the administrator credenti
 
 ### 3.1 Language
 
-Use the language selector (or **Settings**, marked by the **gear icon**) at the top of the administration interface or OSCAR Viewer. English, Spanish, French, and Greek are supported. The choice is shared between the two interfaces and takes effect when the destination interface loads or reloads. This README tab automatically opens the matching localized manual, and all 33 bundled offline `1080p` `30 fps` video guides include native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected language.
+Use the language selector (or **Settings**, marked by the **gear icon**) at the top of the administration interface or OSCAR Viewer. English, Spanish, French, and Greek are supported. The choice is shared between the two interfaces and takes effect when the destination interface loads or reloads. This README tab automatically opens the matching localized manual, and all 34 bundled offline `1080p` `30 fps` video guides include native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected language. After any OSCAR upgrade, open **Help (`?`) → What's New** to review user-impacting control updates and jump directly to updated Help tabs and video guides.
 
 ### 3.2 Three actions that are easy to confuse
 

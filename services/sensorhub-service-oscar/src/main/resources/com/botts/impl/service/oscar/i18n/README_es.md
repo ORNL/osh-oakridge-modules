@@ -122,6 +122,16 @@ Si el despliegue usa una autoridad privada, importe el **certificado de CA** pro
 
 En equipos gestionados, distribuya la confianza mediante el procedimiento corporativo. En macOS, importe el certificado o la CA verificada en Acceso a Llaveros. En Linux, use el almacén del navegador o del sistema indicado por la distribución. La Guía de despliegue es la referencia para crear o sustituir el certificado del servidor.
 
+### 2.4 Confiar en el certificado en Android (11–17 / Pixel y Samsung) y dispositivos móviles
+
+Los navegadores en Android e iOS requieren una cadena de CA Raíz confiable (`CA:TRUE`) o un túnel Zero-Trust público con Let's Encrypt antes de permitir Passkeys. En redes LAN privadas, inicie sesión con contraseña, abra **Usuarios y acceso** (`/users`) o **Ayuda (`?`) → Manual y videoguías** y pulse **Descargar Certificado CA Raíz HTTPS (`.crt`)**:
+
+1. Abra **Ajustes → Seguridad y privacidad → Otros ajustes** (en Android 17 / Pixel) **→ Más ajustes de seguridad y privacidad → Seguridad → Cifrado y credenciales**.
+2. Pulse **Instalar un certificado → Certificado de CA → Instalar de todos modos**, desbloquee el dispositivo y seleccione `oscar-ca-certificate.crt` en **Descargas** (en Samsung: **Ajustes → Seguridad y privacidad → Más ajustes de seguridad → Instalar desde el almacenamiento → Certificado de CA**).
+3. **Actualización obligatoria de caché de Chrome:** Abra **Ajustes → Aplicaciones → Chrome → Forzar detención**, vuelva a abrir OSCAR en una pestaña nueva y verifique que haya desaparecido el icono de advertencia (`⚠️`) antes de añadir una Passkey.
+
+![Pasos de instalación del certificado CA Raíz en Android 11–17 (Pixel) y Forzar detención de Chrome](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/59-android-17-ca-certificate-import-steps.png)
+
 ## 3. Iniciar sesión y comprender el guardado
 
 Abra `https://<host-oscar>/sensorhub/admin` e introduzca las credenciales creadas durante el despliegue.
@@ -130,7 +140,7 @@ Abra `https://<host-oscar>/sensorhub/admin` e introduzca las credenciales creada
 
 ### 3.1 Idioma
 
-Use el selector de idioma (o **Configuración**, identificada por el **icono de engranaje**) de la parte superior de la administración o de OSCAR Viewer. Se admiten inglés, español, francés y griego. La preferencia se comparte entre ambas interfaces y se aplica al cargar o recargar la otra interfaz. Esta pestaña README abre automáticamente el manual localizado, y las 33 videoguías sin conexión `1080p` a `30 fps` incluyen pistas nativas de subtítulos en inglés (`en`), español (`es`), francés (`fr`) y griego (`el`) que cambian automáticamente según el idioma seleccionado por el operador.
+Use el selector de idioma (o **Configuración**, identificada por el **icono de engranaje**) de la parte superior de la administración o de OSCAR Viewer. Se admiten inglés, español, francés y griego. La preferencia se comparte entre ambas interfaces y se aplica al cargar o recargar la otra interfaz. Esta pestaña README abre automáticamente el manual localizado, y las 34 videoguías sin conexión `1080p` a `30 fps` incluyen pistas nativas de subtítulos en inglés (`en`), español (`es`), francés (`fr`) y griego (`el`) que cambian automáticamente según el idioma seleccionado por el operador. Tras cada actualización de OSCAR, abra **Ayuda (`?`) → Novedades** para revisar cambios en controles y enlaces directos a la ayuda y videoguías actualizadas.
 
 ### 3.2 Tres acciones distintas
 

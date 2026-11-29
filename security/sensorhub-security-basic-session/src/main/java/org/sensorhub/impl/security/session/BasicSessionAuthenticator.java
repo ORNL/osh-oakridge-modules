@@ -1096,7 +1096,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                     .append("<input id=\"enroll-passkey-name\" type=\"text\" maxlength=\"64\" placeholder=\"")
                     .append(escapeHtml(passkeyNamePlaceholder)).append("\">")
                     .append("<button type=\"button\" id=\"enroll-passkey-btn\" class=\"primary-btn\" data-error-msg=\"")
-                    .append(escapeHtml(copy.passkeyFailed)).append("\">")
+                    .append(escapeHtml(copy.passkeyFailed))
+                    .append("\" data-blocked-msg=\"")
+                    .append(escapeHtml(copy.passkeyBlocked)).append("\">")
                     .append(escapeHtml(passkeySetupBtn)).append("</button>")
                     .append("<p id=\"enroll-passkey-status\" class=\"error\" role=\"alert\" hidden></p>")
                     .append("<div class=\"divider\"><span>").append(escapeHtml(copy.orDivider)).append("</span></div>")
@@ -2200,7 +2202,8 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 + "<div class=\"divider\"><span>" + escapeHtml(copy.orDivider) + "</span></div>"
                 + "<button type=\"button\" id=\"passkey-signin-btn\" class=\"secondary-btn\""
                 + " data-unknown-msg=\"" + escapeHtml(copy.passkeyUnknown) + "\""
-                + " data-error-msg=\"" + escapeHtml(copy.passkeyFailed) + "\">"
+                + " data-error-msg=\"" + escapeHtml(copy.passkeyFailed) + "\""
+                + " data-blocked-msg=\"" + escapeHtml(copy.passkeyBlocked) + "\">"
                 + escapeHtml(copy.passkeySignIn) + "</button>"
                 + "<p id=\"passkey-status\" class=\"error\" role=\"alert\" hidden></p>"
                 + "</div>";
@@ -2818,6 +2821,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         final String passkeySignIn;
         final String passkeyUnknown;
         final String passkeyFailed;
+        final String passkeyBlocked;
         final String ssoSignInPrefix;
         final String oidcUnavailable;
         final String changePasswordTitle;
@@ -2831,7 +2835,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         private LoginCopy(String lang, String title, String subtitle, String error, String rateLimited,
                           String username, String password, String showPassword, String hidePassword,
                           String keepSignedIn, String submit, String orDivider,
-                          String passkeySignIn, String passkeyUnknown, String passkeyFailed,
+                          String passkeySignIn, String passkeyUnknown, String passkeyFailed, String passkeyBlocked,
                           String ssoSignInPrefix, String oidcUnavailable,
                           String changePasswordTitle, String changePasswordSubtitle,
                           String newPasswordLabel, String confirmPasswordLabel,
@@ -2851,6 +2855,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             this.passkeySignIn = passkeySignIn;
             this.passkeyUnknown = passkeyUnknown;
             this.passkeyFailed = passkeyFailed;
+            this.passkeyBlocked = passkeyBlocked;
             this.ssoSignInPrefix = ssoSignInPrefix;
             this.oidcUnavailable = oidcUnavailable;
             this.changePasswordTitle = changePasswordTitle;
@@ -2878,6 +2883,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 "Sign in with a passkey",
                 "This passkey is no longer registered on this OSCAR node.",
                 "Passkey sign-in could not be completed. Use your password or try again.",
+                "Your browser blocked Passkey access immediately. Check the address bar for a certificate warning icon (\u26a0\ufe0f / Not secure). On Android after installing OSCAR\u2019s Root CA certificate, open Settings \u2192 Apps \u2192 Chrome \u2192 Force stop, reopen OSCAR in a new tab until the warning disappears, and try again.",
                 "Sign in with",
                 "Organization SSO is currently unreachable. Sign in with your local OSCAR password or passkey.",
                 "Update your OSCAR password",
@@ -2904,6 +2910,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 "Iniciar sesi\u00f3n con llave de acceso (Passkey)",
                 "Esta llave de acceso ya no est\u00e1 registrada en este nodo OSCAR.",
                 "No se pudo completar el acceso con llave. Use su contrase\u00f1a o int\u00e9ntelo de nuevo.",
+                "El navegador bloque\u00f3 el acceso con Passkey de inmediato. Revise la barra de direcciones por un icono de advertencia (\u26a0\ufe0f). En Android tras instalar la CA Ra\u00edz de OSCAR, abra Ajustes \u2192 Aplicaciones \u2192 Chrome \u2192 Forzar detenci\u00f3n, abra OSCAR en una pesta\u00f1a nueva e int\u00e9ntelo de nuevo.",
                 "Iniciar sesi\u00f3n con",
                 "El inicio de sesi\u00f3n corporativo no est\u00e1 disponible. Use su contrase\u00f1a o llave local de OSCAR.",
                 "Actualizar contrase\u00f1a de OSCAR",
@@ -2930,6 +2937,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 "Se connecter avec une cl\u00e9 d\u2019acc\u00e8s (Passkey)",
                 "Cette cl\u00e9 d\u2019acc\u00e8s n\u2019est plus enregistr\u00e9e sur ce n\u0153ud OSCAR.",
                 "La connexion par cl\u00e9 d\u2019acc\u00e8s a \u00e9chou\u00e9. Utilisez votre mot de passe ou r\u00e9essayez.",
+                "Votre navigateur a imm\u00e9diatement bloqu\u00e9 la cl\u00e9 Passkey. V\u00e9rifiez la barre d\u2019adresse (ic\u00f4ne \u26a0\ufe0f). Sur Android apr\u00e8s l\u2019installation de la CA Racine OSCAR, ouvrez Param\u00e8tres \u2192 Applications \u2192 Chrome \u2192 Forcer l\u2019arr\u00eat, rouvrez OSCAR dans un nouvel onglet et r\u00e9essayez.",
                 "Se connecter avec",
                 "Le fournisseur SSO est inaccessible. Connectez-vous avec votre mot de passe ou cl\u00e9 locale OSCAR.",
                 "Mettre \u00e0 jour votre mot de passe OSCAR",
@@ -2956,6 +2964,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 "\u03a3\u03cd\u03bd\u03b4\u03b5\u03c3\u03b7 \u03bc\u03b5 \u03ba\u03bb\u03b5\u03b9\u03b4\u03af \u03c0\u03c1\u03cc\u03c3\u03b2\u03b1\u03c3\u03b7\u03c2 (Passkey)",
                 "\u0391\u03c5\u03c4\u03cc \u03c4\u03bf \u03ba\u03bb\u03b5\u03b9\u03b4\u03af \u03c0\u03c1\u03cc\u03c3\u03b2\u03b1\u03c3\u03b7\u03c2 \u03b4\u03b5\u03bd \u03b5\u03af\u03bd\u03b1\u03b9 \u03c0\u03bb\u03ad\u03bf\u03bd \u03ba\u03b1\u03c4\u03b1\u03c7\u03c9\u03c1\u03b7\u03bc\u03ad\u03bd\u03bf \u03c3\u03b5 \u03b1\u03c5\u03c4\u03cc\u03bd \u03c4\u03bf\u03bd \u03ba\u03cc\u03bc\u03b2\u03bf OSCAR.",
                 "\u0397 \u03c3\u03cd\u03bd\u03b4\u03b5\u03c3\u03b7 \u03bc\u03b5 \u03ba\u03bb\u03b5\u03b9\u03b4\u03af \u03c0\u03c1\u03cc\u03c3\u03b2\u03b1\u03c3\u03b7\u03c2 \u03b1\u03c0\u03ad\u03c4\u03c5\u03c7\u03b5. \u03a7\u03c1\u03b7\u03c3\u03b9\u03bc\u03bf\u03c0\u03bf\u03b9\u03ae\u03c3\u03c4\u03b5 \u03c4\u03bf\u03bd \u03ba\u03c9\u03b4\u03b9\u03ba\u03cc \u03c3\u03b1\u03c2.",
+                "\u039f browser \u03b1\u03c0\u03ad\u03ba\u03bb\u03b5\u03b9\u03c3\u03b5 \u03b1\u03bc\u03ad\u03c3\u03c9\u03c2 \u03c4\u03bf Passkey. \u0395\u03bb\u03ad\u03b3\u03be\u03c4\u03b5 \u03b3\u03b9\u03b1 \u03b5\u03b9\u03ba\u03bf\u03bd\u03af\u03b4\u03b9\u03bf \u03c0\u03c1\u03bf\u03b5\u03b9\u03b4\u03bf\u03c0\u03bf\u03af\u03b7\u03c3\u03b7\u03c2 (\u26a0\ufe0f). \u03a3\u03b5 Android \u03bc\u03b5\u03c4\u03ac \u03c4\u03b7\u03bd \u03b5\u03b3\u03ba\u03b1\u03c4\u03ac\u03c3\u03c4\u03b1\u03c3\u03b7 Root CA, \u03b1\u03bd\u03bf\u03af\u03be\u03c4\u03b5 \u03a1\u03c5\u03b8\u03bc\u03af\u03c3\u03b5\u03b9\u03c2 \u2192 \u0395\u03c6\u03b1\u03c1\u03bc\u03bf\u03b3\u03ad\u03c2 \u2192 Chrome \u2192 \u0391\u03bd\u03b1\u03b3\u03ba\u03b1\u03c3\u03c4\u03b9\u03ba\u03ae \u03b4\u03b9\u03b1\u03ba\u03bf\u03c0\u03ae, \u03b1\u03bd\u03bf\u03af\u03be\u03c4\u03b5 \u03be\u03b1\u03bd\u03ac \u03c3\u03b5 \u03bd\u03ad\u03b1 \u03ba\u03b1\u03c1\u03c4\u03ad\u03bb\u03b1 \u03ba\u03b1\u03b9 \u03b4\u03bf\u03ba\u03b9\u03bc\u03ac\u03c3\u03c4\u03b5 \u03be\u03b1\u03bd\u03ac.",
                 "\u03a3\u03cd\u03bd\u03b4\u03b5\u03c3\u03b7 \u03bc\u03b5",
                 "\u0397 \u03c5\u03c0\u03b7\u03c1\u03b5\u03c3\u03af\u03b1 SSO \u03b4\u03b5\u03bd \u03b5\u03af\u03bd\u03b1\u03b9 \u03b4\u03b9\u03b1\u03b8\u03ad\u03c3\u03b9\u03bc\u03b7. \u03a3\u03c5\u03bd\u03b4\u03b5\u03b8\u03b5\u03af\u03c4\u03b5 \u03bc\u03b5 \u03c4\u03bf\u03c0\u03b9\u03ba\u03cc \u03ba\u03c9\u03b4\u03b9\u03ba\u03cc \u03ae Passkey.",
                 "\u0395\u03bd\u03b7\u03bc\u03ad\u03c1\u03c9\u03c3\u03b7 \u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03cd OSCAR",
