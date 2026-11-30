@@ -383,7 +383,7 @@ public class OscarServiceSecurityHardeningTest {
         System.setProperty("oscar.data.tmpdir", dataTmp.toString());
 
         Path resolved = PolicyPackManager.resolveSafeTempDir(root.resolve("policy-storage"));
-        assertEquals(dataTmp.toAbsolutePath().normalize(), resolved);
+        assertEquals(dataTmp.resolve("oscar-ext-staging").toAbsolutePath().normalize(), resolved);
         assertTrue(Files.isDirectory(resolved));
 
         // Verify zip policy extraction succeeds using the private temp dir
