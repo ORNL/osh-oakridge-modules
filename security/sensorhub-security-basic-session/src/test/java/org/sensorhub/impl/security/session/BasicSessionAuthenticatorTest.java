@@ -391,12 +391,13 @@ public class BasicSessionAuthenticatorTest
         Cookie opCookie = new Cookie("OSCAR_SESSION",
             extractCookieValue(opLogin.setCookies.get(0), "OSCAR_SESSION"));
 
-        // Complete forced password change
+        // Complete forced password change (same-origin browser POST)
         ResponseCapture pwChange = new ResponseCapture();
         auth.validateRequest(createRequest(
             "POST", "/login/password-change",
             Map.of("newPassword", "OperatorPermanent!99", "confirmPassword", "OperatorPermanent!99", "continue", "/"),
-            new Cookie[] {opCookie}, Map.of("Host", "portal.example.test")), pwChange.proxy(), true);
+            new Cookie[] {opCookie},
+            Map.of("Host", "portal.example.test", "Origin", "https://portal.example.test")), pwChange.proxy(), true);
         assertEquals("/", pwChange.redirectLocation);
 
         // Operator cannot access /admin/overview (403 Forbidden)
@@ -620,9 +621,9 @@ public class BasicSessionAuthenticatorTest
         assertEquals("admin", promotedJson.get("primaryRole").getAsString());
         assertTrue(promotedJson.get("isAdmin").getAsBoolean());
 
-        // 3. Local admin account role is never downgraded by X-Authentik-Groups
+        // 3. External SSO username colliding with an existing local admin account MUST be rejected (403)
         ResponseCapture localAdminTunnel = new ResponseCapture();
-        auth.validateRequest(createRequest(
+        Authentication localCollisionResult = auth.validateRequest(createRequest(
             "GET", "/sensorhub/session", Map.of(), null,
             Map.of(
                 "Host", "portal.example.test",
@@ -630,9 +631,9 @@ public class BasicSessionAuthenticatorTest
                 "X-Authentik-Username", "admin",
                 "X-Authentik-Groups", "unmapped-group")),
             localAdminTunnel.proxy(), true);
-        assertEquals(200, localAdminTunnel.status);
-        JsonObject localAdminJson = JsonParser.parseString(localAdminTunnel.bodyUtf8()).getAsJsonObject();
-        assertEquals("admin", localAdminJson.get("primaryRole").getAsString());
+        assertEquals(Authentication.SEND_FAILURE, localCollisionResult);
+        assertEquals(403, localAdminTunnel.status);
+        assertTrue(localAdminTunnel.setCookies.isEmpty());
 
         // 4. External SSO console URL validation accepts https:// and rejects non-https schemes
         assertEquals("https://auth.hub.example.org/if/admin/",
