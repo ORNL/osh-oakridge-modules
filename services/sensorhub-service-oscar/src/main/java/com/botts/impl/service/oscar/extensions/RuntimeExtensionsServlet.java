@@ -398,7 +398,10 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
             sendJsonError(resp, OscarServletSecurity.SC_PAYLOAD_TOO_LARGE, ptle.getMessage());
         } catch (SecurityException se) {
             logger.warn("Security policy rejected runtime extension upload on {}: {}", sub, se.getMessage());
-            sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, se.getMessage());
+            int status = "/trusted-certs/upload".equals(sub)
+                    ? HttpServletResponse.SC_BAD_REQUEST
+                    : HttpServletResponse.SC_FORBIDDEN;
+            sendJsonError(resp, status, se.getMessage());
         } catch (IllegalArgumentException iae) {
             logger.warn("Invalid runtime extension request on {}: {}", sub, iae.getMessage());
             sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, iae.getMessage());

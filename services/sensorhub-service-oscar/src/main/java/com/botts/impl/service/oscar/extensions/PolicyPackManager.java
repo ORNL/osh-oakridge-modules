@@ -360,7 +360,7 @@ public final class PolicyPackManager {
     public static Path resolveSafeTempDir(Path fallbackDir) throws IOException {
         String configured = System.getProperty("oscar.data.tmpdir");
         Path dir = (configured != null && !configured.isBlank())
-                ? Paths.get(configured.trim()).toAbsolutePath().normalize()
+                ? Paths.get(configured.trim()).toAbsolutePath().normalize().resolve("oscar-ext-staging")
                 : fallbackDir.toAbsolutePath().normalize().resolve(".tmp");
         EmlArchiveExtractor.ensurePrivateDirectory(dir);
         return dir;
