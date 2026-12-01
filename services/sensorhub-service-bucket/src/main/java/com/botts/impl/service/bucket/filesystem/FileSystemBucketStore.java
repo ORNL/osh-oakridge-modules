@@ -743,59 +743,139 @@ public class FileSystemBucketStore implements IBucketStore {
             return;
         }
 
-        List<WalkEntry> entries = new ArrayList<>();
-        try (Stream<Path> children = Files.list(dir)) {
-            for (Path child : (Iterable<Path>) children::iterator) {
-                if (Files.isSymbolicLink(child)) {
-                    continue;
-                }
-                BasicFileAttributes attrs;
-                try {
-                    attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                } catch (NoSuchFileException vanished) {
-                    continue;
-                }
+        // Enumerate raw entry names via DirectoryStream without invoking per-entry lstat()
+        // across potentially hundreds of thousands of sibling directories (e.g. Year-10
+        // retained-media/v1/events/<eventId>/). Only lstat() the entries we actually visit
+        // after lexicographical sorting and cursor/prefix pruning.
+        List<String> names = new ArrayList<>();
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path child : stream) {
                 String name = child.getFileName().toString();
                 String childRel = dirRel.isEmpty() ? name : (dirRel + "/" + name);
-                if (attrs.isDirectory()) {
-                    String dirKey = childRel + "/";
-                    if (!prefix.isEmpty() && !dirKey.startsWith(prefix) && !prefix.startsWith(dirKey)) {
-                        continue;
-                    }
-                    if (!cursor.isEmpty() && !cursor.startsWith(dirKey) && dirKey.compareTo(cursor) <= 0) {
-                        continue;
-                    }
-                    entries.add(new WalkEntry(child, childRel, dirKey, true));
-                } else if (attrs.isRegularFile()) {
-                    if (isPartialObjectKey(childRel)) {
-                        continue;
-                    }
-                    if (!prefix.isEmpty() && !childRel.startsWith(prefix)) {
-                        continue;
-                    }
-                    if (!suffix.isEmpty() && !childRel.endsWith(suffix)) {
-                        continue;
-                    }
-                    if (!cursor.isEmpty() && childRel.compareTo(cursor) <= 0) {
-                        continue;
-                    }
-                    entries.add(new WalkEntry(child, childRel, childRel, false));
+                String dirKey = childRel + "/";
+                if (!prefix.isEmpty()
+                        && !childRel.startsWith(prefix)
+                        && !dirKey.startsWith(prefix)
+                        && !prefix.startsWith(dirKey)) {
+                    continue;
                 }
+                if (!cursor.isEmpty()
+                        && !cursor.startsWith(dirKey)
+                        && dirKey.compareTo(cursor) <= 0
+                        && childRel.compareTo(cursor) <= 0) {
+                    continue;
+                }
+                names.add(name);
             }
         } catch (NoSuchFileException vanishedDir) {
             return;
         }
 
-        entries.sort(Comparator.comparing(WalkEntry::sortKey));
-        for (WalkEntry entry : entries) {
-            if (collected.size() >= collectCap) {
-                return;
+        names.sort(Comparator.naturalOrder());
+
+        int i = 0;
+        int n = names.size();
+        while (i < n && collected.size() < collectCap) {
+            // Preserve exact sortKey ordering ("foo.txt" < "foo/" because '.' (46) < '/' (47)):
+            // whenever subsequent names share names[i] as a prefix followed by a character < '/',
+            // resolve attributes for just that tiny prefix cluster and sort by exact sortKey.
+            String baseName = names.get(i);
+            int clusterEnd = i + 1;
+            while (clusterEnd < n) {
+                String candidate = names.get(clusterEnd);
+                if (candidate.startsWith(baseName)
+                        && candidate.length() > baseName.length()
+                        && candidate.charAt(baseName.length()) < '/') {
+                    clusterEnd++;
+                } else {
+                    break;
+                }
             }
-            if (entry.directory()) {
-                walkLexicographicalPage(entry.path(), entry.relKey(), prefix, suffix, cursor, collectCap, collected);
+
+            if (clusterEnd == i + 1) {
+                WalkEntry entry = resolveWalkEntry(dir, dirRel, baseName, prefix, suffix, cursor);
+                if (entry != null) {
+                    visitWalkEntry(entry, prefix, suffix, cursor, collectCap, collected);
+                }
             } else {
-                collected.add(entry.relKey());
+                List<WalkEntry> cluster = new ArrayList<>(clusterEnd - i);
+                for (int k = i; k < clusterEnd; k++) {
+                    WalkEntry entry = resolveWalkEntry(dir, dirRel, names.get(k), prefix, suffix, cursor);
+                    if (entry != null) {
+                        cluster.add(entry);
+                    }
+                }
+                cluster.sort(Comparator.comparing(WalkEntry::sortKey));
+                for (WalkEntry entry : cluster) {
+                    if (collected.size() >= collectCap) {
+                        return;
+                    }
+                    visitWalkEntry(entry, prefix, suffix, cursor, collectCap, collected);
+                }
             }
+            i = clusterEnd;
+        }
+    }
+
+    private static WalkEntry resolveWalkEntry(
+            Path dir,
+            String dirRel,
+            String name,
+            String prefix,
+            String suffix,
+            String cursor
+    ) throws IOException {
+        Path child = dir.resolve(name);
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException vanished) {
+            return null;
+        }
+        if (attrs.isSymbolicLink()) {
+            return null;
+        }
+        String childRel = dirRel.isEmpty() ? name : (dirRel + "/" + name);
+        if (attrs.isDirectory()) {
+            String dirKey = childRel + "/";
+            if (!prefix.isEmpty() && !dirKey.startsWith(prefix) && !prefix.startsWith(dirKey)) {
+                return null;
+            }
+            if (!cursor.isEmpty() && !cursor.startsWith(dirKey) && dirKey.compareTo(cursor) <= 0) {
+                return null;
+            }
+            return new WalkEntry(child, childRel, dirKey, true);
+        }
+        if (attrs.isRegularFile()) {
+            if (isPartialObjectKey(childRel)) {
+                return null;
+            }
+            if (!prefix.isEmpty() && !childRel.startsWith(prefix)) {
+                return null;
+            }
+            if (!suffix.isEmpty() && !childRel.endsWith(suffix)) {
+                return null;
+            }
+            if (!cursor.isEmpty() && childRel.compareTo(cursor) <= 0) {
+                return null;
+            }
+            return new WalkEntry(child, childRel, childRel, false);
+        }
+        return null;
+    }
+
+    private static void visitWalkEntry(
+            WalkEntry entry,
+            String prefix,
+            String suffix,
+            String cursor,
+            int collectCap,
+            List<String> collected
+    ) throws IOException {
+        if (entry.directory()) {
+            walkLexicographicalPage(entry.path(), entry.relKey(), prefix, suffix, cursor, collectCap, collected);
+        } else {
+            collected.add(entry.relKey());
         }
     }
 
