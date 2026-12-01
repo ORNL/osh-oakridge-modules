@@ -55,3 +55,7 @@ El **Sistema de sensores de carril** crea un contenedor principal para un monito
     <track kind="captions" src="/video-guides/captions/17-vehicle-ocr-and-adjudication.vtt" srclang="en" label="English" default>
   </video>
 </details>
+
+## Reintento de OCR de vehículos con rotación
+
+En OCR de vehículos, `uprightContainerConfidence` (Confianza antes del reintento con rotación) tiene un valor predeterminado de `0.85` y admite valores de `0.0` a `1.0`. Un valor mayor reintenta a 180 grados más lecturas inciertas de contenedores en posición normal. Se aplica a DBNet integrado en ambas resoluciones y de forma independiente por carril; no cambia la aceptación de candidatos ni los umbrales del modelo rápido o de parada anticipada entre fotogramas. Los motores personalizados pueden ignorarlo. Las configuraciones guardadas sin este campo conservan el valor predeterminado. Guarde y aplique la configuración del carril mediante el procedimiento habitual de Admin.

@@ -57,3 +57,7 @@ The **Lane Sensor System** creates a parent lane container for one Radiation Por
     <track kind="captions" src="/video-guides/captions/17-vehicle-ocr-and-adjudication.vtt" srclang="en" label="English" default>
   </video>
 </details>
+
+## Vehicle OCR rotation retry
+
+In Vehicle OCR, `uprightContainerConfidence` (Upright Confidence Before Rotation Retry) defaults to `0.85` and accepts values from `0.0` to `1.0`. A higher value retries more uncertain upright container reads at 180 degrees. This setting applies to the built-in DBNet path at both resolutions, independently for each lane; it does not change candidate acceptance, fast-model, or multi-frame early-stop thresholds. Custom engine plugins may ignore it. Existing saved configurations keep the default when the field is absent. Save and apply the lane configuration using the usual Admin workflow.
