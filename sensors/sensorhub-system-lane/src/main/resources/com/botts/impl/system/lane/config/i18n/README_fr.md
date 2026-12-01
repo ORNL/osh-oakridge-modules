@@ -55,3 +55,7 @@ Le **Système de capteurs de voie** crée un système parent regroupant un porti
     <track kind="captions" src="/video-guides/captions/17-vehicle-ocr-and-adjudication.vtt" srclang="en" label="English" default>
   </video>
 </details>
+
+## Nouvelle tentative OCR des véhicules avec rotation
+
+Dans OCR des véhicules, `uprightContainerConfidence` (Confiance avant nouvelle tentative avec rotation) vaut `0.85` par défaut et accepte les valeurs de `0.0` à `1.0`. Une valeur supérieure relance à 180 degrés davantage de lectures incertaines de conteneurs en position normale. Ce réglage concerne DBNet intégré aux deux résolutions, indépendamment pour chaque voie ; il ne modifie pas la validation des candidats ni les seuils du modèle rapide ou de fin anticipée entre images. Les moteurs personnalisés peuvent ignorer ce réglage. Les configurations enregistrées sans ce champ conservent la valeur par défaut. Enregistrez et appliquez la configuration de la voie selon la procédure Admin habituelle.

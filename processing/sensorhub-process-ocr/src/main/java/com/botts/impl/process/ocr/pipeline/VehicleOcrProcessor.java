@@ -467,7 +467,8 @@ public class VehicleOcrProcessor implements AutoCloseable {
                         && state.job.settings().readContainerIds()
                         && !governor.isElevatedLoad()
                         && (workQueue == null || workQueue.size() < 4),
-                ecoMode);
+                ecoMode,
+                state.job.settings().uprightContainerConfidence());
 
         if (closed.get() || !state.isActive() || frameInputs.isEmpty())
             return;
