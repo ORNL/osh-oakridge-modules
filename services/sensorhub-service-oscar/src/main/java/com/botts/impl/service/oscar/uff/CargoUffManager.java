@@ -10,12 +10,14 @@ import com.botts.impl.service.oscar.Constants;
 import com.botts.impl.service.oscar.uff.UffSmbConnector.ParsedSmbEndpoint;
 import com.botts.impl.service.oscar.uff.UffSmbConnector.RemoteUffFileEntry;
 import com.botts.impl.service.oscar.uff.UffSmbConnector.SmbSessionHandle;
+import com.botts.impl.service.oscar.uff.UffSmbConnector.UffDiscoveryResult;
 import com.botts.impl.service.oscar.uff.WcoUffModels.UffCaseMetadata;
 import com.botts.impl.service.oscar.uff.WcoUffModels.UffSearchMatch;
 import com.botts.impl.service.oscar.vehicle.VehicleIncidentAggregator;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.reflect.TypeToken;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonWriter;
 import org.sensorhub.impl.utils.rad.eml.EmlArchiveExtractor;
 import org.slf4j.Logger;
 
@@ -26,12 +28,18 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.lang.reflect.Type;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -51,7 +59,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * Upgrade-safe runtime manager for WCO {@code UFF 2.0} &amp; {@code UFF 3.0.0} Cargo NII
@@ -74,7 +88,8 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class CargoUffManager {
 
     private static final String CONFIG_FILE_NAME = "uff-config.json";
-    private static final String INDEX_CACHE_FILE_NAME = "index-cache.json";
+    private static final String INDEX_CACHE_GZ_FILE_NAME = "index-cache.json.gz";
+    private static final String LEGACY_INDEX_CACHE_FILE_NAME = "index-cache.json";
     private static final String SECRET_KEY_FILE_NAME = ".uff-secret.key";
 
     private static final long INDEX_FRESHNESS_TTL_MS = 15_000L;
@@ -83,6 +98,7 @@ public final class CargoUffManager {
     private static final int MAX_EXTRACT_MANIFEST_BYTES = 32 * 1024 * 1024;
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
+    private static final Gson CACHE_GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final SecureRandom RNG = new SecureRandom();
 
     public static final class PersistedUffConfig {
@@ -110,6 +126,11 @@ public final class CargoUffManager {
     private final Logger logger;
     private final java.util.function.Supplier<IBucketStore> bucketStoreSupplier;
     private final ReentrantLock refreshLock = new ReentrantLock();
+    private final Object executorLock = new Object();
+    private ExecutorService indexExecutor;
+    private final AtomicBoolean indexingInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean pendingRerun = new AtomicBoolean(false);
+    private volatile boolean pendingForceRerun = false;
 
     private volatile PersistedUffConfig currentConfig = new PersistedUffConfig();
     private final Map<String, CachedEntryRecord> cacheByRelPath = new ConcurrentHashMap<>();
@@ -118,6 +139,9 @@ public final class CargoUffManager {
     private volatile long lastRefreshDurationMs = 0L;
     private volatile String lastError = "";
     private volatile String lastRefreshAtIso = "";
+    private volatile boolean lastDiscoveryTruncated = false;
+    private volatile int lastDiscoveredTotal = 0;
+    private volatile int lastMaxFilesLimit = UffSmbConnector.resolveMaxDiscoveredFiles();
 
     public CargoUffManager(
             Path uffDir,
@@ -157,10 +181,16 @@ public final class CargoUffManager {
         if (!cfg.enabled) {
             return out;
         }
+        boolean indexing = indexingInProgress.get();
         out.put("sourceType", cfg.sourceType);
         out.put("correlationWindowMinutes", cfg.correlationWindowMinutes);
         out.put("allowFuzzyOcrMatch", cfg.allowFuzzyOcrMatch);
         out.put("indexedCount", indexByUuid.size());
+        out.put("indexing", indexing);
+        out.put("refreshInProgress", indexing);
+        out.put("truncated", lastDiscoveryTruncated);
+        out.put("discoveredTotal", lastDiscoveredTotal);
+        out.put("maxIndexedFiles", lastMaxFilesLimit);
         out.put("scanners", collectScannerIds(indexByUuid.values()));
         out.put("lastRefreshAt", lastRefreshAtIso);
         out.put("lastError", lastError);
@@ -168,6 +198,10 @@ public final class CargoUffManager {
     }
 
     public Map<String, Object> getAdminStatus() {
+        return getAdminStatus(false);
+    }
+
+    public Map<String, Object> getAdminStatus(boolean refreshTriggered) {
         PersistedUffConfig cfg = this.currentConfig;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("enabled", cfg.enabled);
@@ -187,9 +221,15 @@ public final class CargoUffManager {
         var allCases = indexByUuid.values();
         long uff2 = allCases.stream().filter(c -> c.uffVersion().startsWith("2")).count();
         long uff3 = allCases.stream().filter(c -> c.uffVersion().startsWith("3")).count();
+        boolean indexing = cfg.enabled && (refreshTriggered || indexingInProgress.get());
         out.put("indexedCount", allCases.size());
         out.put("uff2Count", uff2);
         out.put("uff3Count", uff3);
+        out.put("indexing", indexing);
+        out.put("refreshInProgress", indexing);
+        out.put("truncated", lastDiscoveryTruncated);
+        out.put("discoveredTotal", lastDiscoveredTotal);
+        out.put("maxIndexedFiles", lastMaxFilesLimit);
         out.put("scanners", collectScannerIds(allCases));
         out.put("lastRefreshAt", lastRefreshAtIso);
         out.put("lastRefreshDurationMs", lastRefreshDurationMs);
@@ -209,6 +249,65 @@ public final class CargoUffManager {
             boolean clearPassword,
             Integer correlationWindowMinutes,
             Boolean allowFuzzyOcrMatch
+    ) throws Exception {
+        return updateConfig(
+                enabled,
+                sourceType,
+                shareUrl,
+                subPath,
+                localPath,
+                domain,
+                username,
+                newPasswordOrNull,
+                clearPassword,
+                correlationWindowMinutes,
+                allowFuzzyOcrMatch,
+                false
+        );
+    }
+
+    public synchronized Map<String, Object> updateConfigAsync(
+            boolean enabled,
+            String sourceType,
+            String shareUrl,
+            String subPath,
+            String localPath,
+            String domain,
+            String username,
+            String newPasswordOrNull,
+            boolean clearPassword,
+            Integer correlationWindowMinutes,
+            Boolean allowFuzzyOcrMatch
+    ) throws Exception {
+        return updateConfig(
+                enabled,
+                sourceType,
+                shareUrl,
+                subPath,
+                localPath,
+                domain,
+                username,
+                newPasswordOrNull,
+                clearPassword,
+                correlationWindowMinutes,
+                allowFuzzyOcrMatch,
+                true
+        );
+    }
+
+    public synchronized Map<String, Object> updateConfig(
+            boolean enabled,
+            String sourceType,
+            String shareUrl,
+            String subPath,
+            String localPath,
+            String domain,
+            String username,
+            String newPasswordOrNull,
+            boolean clearPassword,
+            Integer correlationWindowMinutes,
+            Boolean allowFuzzyOcrMatch,
+            boolean asyncRefresh
     ) throws Exception {
         PersistedUffConfig next = new PersistedUffConfig();
         next.enabled = enabled;
@@ -251,25 +350,132 @@ public final class CargoUffManager {
         this.currentConfig = next;
         this.lastRefreshCompletedMs = 0L;
 
+        boolean refreshTriggered = false;
         if (next.enabled) {
-            refreshIndex(true);
+            if (asyncRefresh) {
+                refreshTriggered = triggerAsyncRefresh(true);
+            } else {
+                refreshIndex(true);
+            }
         } else {
             this.lastError = "";
+            shutdownIndexExecutor();
         }
-        return getAdminStatus();
+        return getAdminStatus(refreshTriggered);
     }
 
     public synchronized Map<String, Object> resetToDisabled() throws IOException {
-        Files.deleteIfExists(uffDir.resolve(CONFIG_FILE_NAME));
-        Files.deleteIfExists(uffDir.resolve(INDEX_CACHE_FILE_NAME));
         this.currentConfig = new PersistedUffConfig();
+        shutdownIndexExecutor();
+        Files.deleteIfExists(uffDir.resolve(CONFIG_FILE_NAME));
+        Files.deleteIfExists(uffDir.resolve(INDEX_CACHE_GZ_FILE_NAME));
+        Files.deleteIfExists(uffDir.resolve(LEGACY_INDEX_CACHE_FILE_NAME));
         this.cacheByRelPath.clear();
         this.indexByUuid = Map.of();
         this.lastRefreshCompletedMs = 0L;
         this.lastRefreshDurationMs = 0L;
         this.lastRefreshAtIso = "";
         this.lastError = "";
+        this.lastDiscoveryTruncated = false;
+        this.lastDiscoveredTotal = 0;
+        this.lastMaxFilesLimit = UffSmbConnector.resolveMaxDiscoveredFiles();
         return getAdminStatus();
+    }
+
+    public synchronized void shutdown() {
+        shutdownIndexExecutor();
+    }
+
+    public boolean isIndexingInProgress() {
+        return indexingInProgress.get();
+    }
+
+    public boolean triggerAsyncRefresh(boolean force) {
+        PersistedUffConfig cfg = this.currentConfig;
+        if (!cfg.enabled) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (!force && (now - lastRefreshCompletedMs) < INDEX_FRESHNESS_TTL_MS && !indexByUuid.isEmpty()) {
+            return false;
+        }
+        if (!indexingInProgress.compareAndSet(false, true)) {
+            if (force) {
+                pendingForceRerun = true;
+                pendingRerun.set(true);
+            }
+            return true;
+        }
+        ExecutorService exec = getOrCreateIndexExecutor();
+        if (exec == null) {
+            indexingInProgress.set(false);
+            return false;
+        }
+        try {
+            exec.submit(() -> runCoalescedBackgroundRefresh(force));
+            return true;
+        } catch (RejectedExecutionException rejected) {
+            indexingInProgress.set(false);
+            return false;
+        }
+    }
+
+    private void runCoalescedBackgroundRefresh(boolean initialForce) {
+        boolean runForce = initialForce;
+        try {
+            while (true) {
+                if (!this.currentConfig.enabled || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                try {
+                    refreshIndex(runForce);
+                } catch (Exception e) {
+                    logger.warn("Cargo UFF background refresh reported warning: {}", e.getMessage());
+                }
+                if (pendingRerun.compareAndSet(true, false)) {
+                    runForce = pendingForceRerun;
+                    pendingForceRerun = false;
+                } else {
+                    break;
+                }
+            }
+        } finally {
+            indexingInProgress.set(false);
+            if (pendingRerun.compareAndSet(true, false) && this.currentConfig.enabled) {
+                boolean nextForce = pendingForceRerun;
+                pendingForceRerun = false;
+                triggerAsyncRefresh(nextForce);
+            }
+        }
+    }
+
+    private ExecutorService getOrCreateIndexExecutor() {
+        synchronized (executorLock) {
+            if (!this.currentConfig.enabled) {
+                return null;
+            }
+            if (indexExecutor == null || indexExecutor.isShutdown()) {
+                indexExecutor = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "OSCAR-uff-indexer");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            return indexExecutor;
+        }
+    }
+
+    private void shutdownIndexExecutor() {
+        pendingRerun.set(false);
+        pendingForceRerun = false;
+        ExecutorService toStop;
+        synchronized (executorLock) {
+            toStop = indexExecutor;
+            indexExecutor = null;
+        }
+        if (toStop != null) {
+            toStop.shutdownNow();
+        }
     }
 
     /**
@@ -307,6 +513,7 @@ public final class CargoUffManager {
             effPass = "";
         }
 
+        UffDiscoveryResult discovery;
         List<RemoteUffFileEntry> discovered;
         String targetDisplay;
         UffCaseMetadata sampleParsed = null;
@@ -314,7 +521,8 @@ public final class CargoUffManager {
         if ("local".equals(effType)) {
             Path root = UffSmbConnector.validateSafeLocalRoot(effLocalPath);
             targetDisplay = root.toString();
-            discovered = UffSmbConnector.listLocalUffFiles(root);
+            discovery = UffSmbConnector.discoverLocalUffFiles(root);
+            discovered = discovery.entries();
             if (!discovered.isEmpty()) {
                 RemoteUffFileEntry first = discovered.get(0);
                 Path f = UffSmbConnector.resolveContainedLocalUffFile(root, first.relativePath());
@@ -327,7 +535,8 @@ public final class CargoUffManager {
             ParsedSmbEndpoint ep = UffSmbConnector.parseSmbTarget(effShareUrl, effSubPath);
             targetDisplay = ep.displayShareUrl();
             try (SmbSessionHandle handle = UffSmbConnector.connectSmb(ep, effDomain, effUser, effPass)) {
-                discovered = UffSmbConnector.listSmbUffFiles(handle);
+                discovery = UffSmbConnector.discoverSmbUffFiles(handle);
+                discovered = discovery.entries();
                 if (!discovered.isEmpty()) {
                     RemoteUffFileEntry first = discovered.get(0);
                     try (UffSeekableSource src = UffSmbConnector.openSmbUffFile(handle, first.relativePath(), first.sizeBytes(), false)) {
@@ -344,6 +553,9 @@ public final class CargoUffManager {
         res.put("sourceType", effType);
         res.put("target", targetDisplay);
         res.put("discoveredUffCount", discovered.size());
+        res.put("truncated", discovery.truncated());
+        res.put("discoveredTotal", discovery.discoveredTotal());
+        res.put("maxIndexedFiles", discovery.maxFilesLimit());
         res.put("latencyMs", elapsedMs);
         if (sampleParsed != null) {
             res.put("sampleUffUuid", sampleParsed.uffUuid());
@@ -377,10 +589,12 @@ public final class CargoUffManager {
             Map<String, UffCaseMetadata> nextByUuid = new LinkedHashMap<>();
             Set<String> liveRelPaths = new LinkedHashSet<>();
             boolean cacheDirty = false;
+            UffDiscoveryResult discovery;
 
             if ("local".equals(cfg.sourceType)) {
                 Path root = UffSmbConnector.validateSafeLocalRoot(cfg.localPath);
-                List<RemoteUffFileEntry> entries = UffSmbConnector.listLocalUffFiles(root);
+                discovery = UffSmbConnector.discoverLocalUffFiles(root);
+                List<RemoteUffFileEntry> entries = discovery.entries();
                 for (RemoteUffFileEntry entry : entries) {
                     liveRelPaths.add(entry.relativePath());
                     CachedEntryRecord existing = cacheByRelPath.get(entry.relativePath());
@@ -414,7 +628,8 @@ public final class CargoUffManager {
                 ParsedSmbEndpoint ep = UffSmbConnector.parseSmbTarget(cfg.shareUrl, cfg.subPath);
                 String pass = decryptSecret(cfg.encryptedPassword);
                 try (SmbSessionHandle handle = UffSmbConnector.connectSmb(ep, cfg.domain, cfg.username, pass)) {
-                    List<RemoteUffFileEntry> entries = UffSmbConnector.listSmbUffFiles(handle);
+                    discovery = UffSmbConnector.discoverSmbUffFiles(handle);
+                    List<RemoteUffFileEntry> entries = discovery.entries();
                     for (RemoteUffFileEntry entry : entries) {
                         liveRelPaths.add(entry.relativePath());
                         CachedEntryRecord existing = cacheByRelPath.get(entry.relativePath());
@@ -449,6 +664,9 @@ public final class CargoUffManager {
                 cacheDirty = true;
             }
             this.indexByUuid = Map.copyOf(nextByUuid);
+            this.lastDiscoveryTruncated = discovery.truncated();
+            this.lastDiscoveredTotal = discovery.discoveredTotal();
+            this.lastMaxFilesLimit = discovery.maxFilesLimit();
             this.lastRefreshCompletedMs = System.currentTimeMillis();
             this.lastRefreshDurationMs = TimeUnitNanosToMillis(System.nanoTime() - t0);
             this.lastRefreshAtIso = Instant.ofEpochMilli(this.lastRefreshCompletedMs).toString();
@@ -483,10 +701,9 @@ public final class CargoUffManager {
             return resp;
         }
 
-        try {
-            refreshIndex(false);
-        } catch (IOException e) {
-            logger.warn("Cargo UFF incremental refresh reported warning (serving cached index): {}", e.getMessage());
+        long now = System.currentTimeMillis();
+        if ((now - lastRefreshCompletedMs) >= INDEX_FRESHNESS_TTL_MS || indexByUuid.isEmpty()) {
+            triggerAsyncRefresh(false);
         }
 
         int limit = limitOverride != null ? Math.max(1, Math.min(200, limitOverride)) : 60;
@@ -575,6 +792,10 @@ public final class CargoUffManager {
 
         resp.put("matches", matches);
         resp.put("totalIndexed", indexByUuid.size());
+        resp.put("indexing", indexingInProgress.get());
+        resp.put("truncated", lastDiscoveryTruncated);
+        resp.put("discoveredTotal", lastDiscoveredTotal);
+        resp.put("maxIndexedFiles", lastMaxFilesLimit);
         resp.put("scanners", collectScannerIds(indexByUuid.values()));
         resp.put("lastError", lastError);
         return resp;
@@ -952,36 +1173,74 @@ public final class CargoUffManager {
     }
 
     private void loadIndexCacheFromDisk() {
-        Path cacheFile = uffDir.resolve(INDEX_CACHE_FILE_NAME);
-        if (!Files.isRegularFile(cacheFile)) {
+        Path gzCacheFile = uffDir.resolve(INDEX_CACHE_GZ_FILE_NAME);
+        if (Files.isRegularFile(gzCacheFile, LinkOption.NOFOLLOW_LINKS)) {
+            try (var in = new GZIPInputStream(new BufferedInputStream(Files.newInputStream(gzCacheFile, LinkOption.NOFOLLOW_LINKS)));
+                 var reader = new JsonReader(new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8)))) {
+                readIndexCacheStream(reader);
+                return;
+            } catch (Exception e) {
+                logger.warn("Ignoring unreadable gzip Cargo UFF index cache at {}: {}", gzCacheFile, e.getMessage());
+            }
+        }
+        Path legacyCacheFile = uffDir.resolve(LEGACY_INDEX_CACHE_FILE_NAME);
+        if (!Files.isRegularFile(legacyCacheFile, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
-        try {
-            String json = Files.readString(cacheFile, StandardCharsets.UTF_8);
-            Type listType = new TypeToken<List<CachedEntryRecord>>() {}.getType();
-            List<CachedEntryRecord> records = GSON.fromJson(json, listType);
-            if (records == null) {
-                return;
-            }
-            Map<String, UffCaseMetadata> byUuid = new HashMap<>();
-            for (CachedEntryRecord rec : records) {
-                if (rec != null && rec.relativePath() != null && rec.metadata() != null) {
-                    cacheByRelPath.put(rec.relativePath(), rec);
-                    byUuid.put(rec.metadata().uffUuid(), rec.metadata());
-                }
-            }
-            this.indexByUuid = Map.copyOf(byUuid);
+        try (var reader = new JsonReader(new BufferedReader(new InputStreamReader(
+                Files.newInputStream(legacyCacheFile, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8)))) {
+            readIndexCacheStream(reader);
         } catch (Exception e) {
-            logger.warn("Ignoring unreadable Cargo UFF index cache at {}: {}", cacheFile, e.getMessage());
+            logger.warn("Ignoring unreadable Cargo UFF index cache at {}: {}", legacyCacheFile, e.getMessage());
         }
     }
 
+    private void readIndexCacheStream(JsonReader reader) throws IOException {
+        Map<String, UffCaseMetadata> byUuid = new HashMap<>();
+        reader.beginArray();
+        while (reader.hasNext()) {
+            CachedEntryRecord rec = CACHE_GSON.fromJson(reader, CachedEntryRecord.class);
+            if (rec != null && rec.relativePath() != null && rec.metadata() != null) {
+                cacheByRelPath.put(rec.relativePath(), rec);
+                byUuid.put(rec.metadata().uffUuid(), rec.metadata());
+            }
+        }
+        reader.endArray();
+        this.indexByUuid = Map.copyOf(byUuid);
+    }
+
     private void saveIndexCacheToDisk() {
+        Path dest = uffDir.resolve(INDEX_CACHE_GZ_FILE_NAME);
+        Path tmp = dest.resolveSibling("." + dest.getFileName() + ".tmp." + System.nanoTime());
         try {
             EmlArchiveExtractor.ensurePrivateDirectory(uffDir);
-            List<CachedEntryRecord> snapshot = new ArrayList<>(cacheByRelPath.values());
-            writeAtomicallyPrivate(uffDir.resolve(INDEX_CACHE_FILE_NAME), GSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8));
+            try (var rawOut = Files.newOutputStream(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                 var gzOut = new GZIPOutputStream(new BufferedOutputStream(rawOut, 32 * 1024));
+                 var writer = new BufferedWriter(new OutputStreamWriter(gzOut, StandardCharsets.UTF_8), 32 * 1024);
+                 var jw = new JsonWriter(writer)) {
+                jw.setHtmlSafe(false);
+                jw.beginArray();
+                for (CachedEntryRecord rec : cacheByRelPath.values()) {
+                    CACHE_GSON.toJson(rec, CachedEntryRecord.class, jw);
+                }
+                jw.endArray();
+                jw.flush();
+            }
+            try {
+                Files.setPosixFilePermissions(tmp, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+            } catch (UnsupportedOperationException ignored) {
+            }
+            try {
+                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.deleteIfExists(uffDir.resolve(LEGACY_INDEX_CACHE_FILE_NAME));
         } catch (Exception e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
             logger.warn("Unable to persist Cargo UFF index cache: {}", e.getMessage());
         }
     }

@@ -541,8 +541,8 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         if (!identityStore.isUserActive(username))
             return null;
 
-        PersistedSession created = createSession(request, response, username, true);
-        identityStore.recordAuthSuccess(clientIp(request), username);
+        PersistedSession created = recordAuthSuccessAndCreateSession(
+                request, response, clientIp(request), username, true);
         return new TunnelAuthResult(new UserAuthentication(AUTH_METHOD, withoutCredentials(username)), created);
     }
 
@@ -609,10 +609,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             return Authentication.SEND_FAILURE;
         }
 
-        identityStore.recordAuthSuccess(remoteIp, username);
         UserIdentity identity = withoutCredentials(username);
         if (outcome == LocalVerifyOutcome.VERIFIED_FRESH) {
-            createSession(request, response, username, allowKeepSignedIn);
+            recordAuthSuccessAndCreateSession(request, response, remoteIp, username, allowKeepSignedIn);
             log.debug("Created authentication session for user '{}'", username);
         }
         return new UserAuthentication(AUTH_METHOD, identity);
@@ -822,8 +821,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             return;
         }
 
-        identityStore.recordAuthSuccess(remoteIp, username);
-        createSession(request, response, username, keepSignedIn);
+        recordAuthSuccessAndCreateSession(request, response, remoteIp, username, keepSignedIn);
         log.debug("Created authentication session for user '{}'", username);
 
         UserProfileRecord profile = identityStore.getProfile(username);
@@ -1353,10 +1351,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                     false);
 
             identityStore.recordPasskeyAssertion(match.user().userId, credentialId, verified);
-            identityStore.recordAuthSuccess(remoteIp, match.user().userId);
 
             boolean keepSignedIn = allowKeepSignedIn && getJsonBoolean(body, "keepSignedIn", pending.keepSignedIn());
-            createSession(request, response, match.user().userId, keepSignedIn);
+            recordAuthSuccessAndCreateSession(request, response, remoteIp, match.user().userId, keepSignedIn);
 
             String target = redirectTarget(getJsonString(body, "continue"));
             if (target == null)
@@ -1438,8 +1435,8 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 return;
             }
 
-            identityStore.recordAuthSuccess(clientIp(request), profile.userId);
-            createSession(request, response, profile.userId, pending.keepSignedIn());
+            recordAuthSuccessAndCreateSession(
+                    request, response, clientIp(request), profile.userId, pending.keepSignedIn());
             response.sendRedirect(response.encodeRedirectURL(pending.redirectTarget()));
         } catch (OscarIdentityStore.LocalAccountCollisionException collision) {
             log.warn("OIDC callback rejected due to local account collision: {}", collision.getMessage());
@@ -2912,6 +2909,19 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         String previousToken = readSessionCookie(request);
         boolean persistentCookie = allowKeepSignedIn && keepSignedIn;
         String token = identityStore.createSession(previousToken, username, persistentCookie);
+        setSessionCookie(response, token, persistentCookie);
+        return identityStore.validateAndTouchSession(token, idleTimeoutMillis, absoluteTimeoutMillis);
+    }
+
+    private PersistedSession recordAuthSuccessAndCreateSession(HttpServletRequest request,
+                                                               HttpServletResponse response,
+                                                               String remoteIp,
+                                                               String username,
+                                                               boolean keepSignedIn) {
+        String previousToken = readSessionCookie(request);
+        boolean persistentCookie = allowKeepSignedIn && keepSignedIn;
+        String token = identityStore.recordAuthSuccessAndCreateSession(
+                remoteIp, previousToken, username, persistentCookie);
         setSessionCookie(response, token, persistentCookie);
         return identityStore.validateAndTouchSession(token, idleTimeoutMillis, absoluteTimeoutMillis);
     }

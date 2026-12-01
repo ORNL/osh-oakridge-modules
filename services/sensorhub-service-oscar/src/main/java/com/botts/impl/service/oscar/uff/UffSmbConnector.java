@@ -20,10 +20,12 @@ import com.hierynomus.smbj.share.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -41,7 +43,16 @@ import java.util.concurrent.TimeUnit;
 public final class UffSmbConnector {
 
     private static final int MAX_SCAN_DEPTH = 6;
-    private static final int MAX_DISCOVERED_FILES = 10_000;
+    public static final int DEFAULT_MAX_DISCOVERED_FILES = 50_000;
+    public static final int MIN_DISCOVERED_FILES = 1_000;
+    public static final int MAX_DISCOVERED_FILES_UPPER = 100_000;
+    public static final String ENV_MAX_INDEXED_FILES = "OSCAR_UFF_MAX_INDEXED_FILES";
+    public static final String PROP_MAX_INDEXED_FILES = "oscar.uff.maxIndexedFiles";
+
+    private static final Comparator<RemoteUffFileEntry> NEWEST_UFF_FIRST = Comparator
+            .comparingLong(RemoteUffFileEntry::mtimeMillis).reversed()
+            .thenComparing(RemoteUffFileEntry::fileName, String.CASE_INSENSITIVE_ORDER.reversed())
+            .thenComparing(RemoteUffFileEntry::fileName, Comparator.reverseOrder());
 
     private static final Set<String> FORBIDDEN_LOCAL_PREFIXES = Set.of(
             "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/run/secrets"
@@ -53,6 +64,28 @@ public final class UffSmbConnector {
             long sizeBytes,
             long mtimeMillis
     ) {}
+
+    public record UffDiscoveryResult(
+            List<RemoteUffFileEntry> entries,
+            boolean truncated,
+            int maxFilesLimit,
+            int discoveredTotal
+    ) {}
+
+    private record SmbDirCandidate(String name, String childSmb, String childRel) {}
+
+    private record LocalDirCandidate(String name, Path path) {}
+
+    private static final class DiscoveryAccumulator {
+        final List<RemoteUffFileEntry> out = new ArrayList<>();
+        final int maxFiles;
+        boolean truncated = false;
+        int discoveredTotal = 0;
+
+        DiscoveryAccumulator(int maxFiles) {
+            this.maxFiles = maxFiles;
+        }
+    }
 
     public record ParsedSmbEndpoint(
             String host,
@@ -218,8 +251,35 @@ public final class UffSmbConnector {
         }
     }
 
+    public static int resolveMaxDiscoveredFiles() {
+        String raw = System.getProperty(PROP_MAX_INDEXED_FILES);
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv(ENV_MAX_INDEXED_FILES);
+        }
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_MAX_DISCOVERED_FILES;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return Math.max(MIN_DISCOVERED_FILES, Math.min(MAX_DISCOVERED_FILES_UPPER, parsed));
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_MAX_DISCOVERED_FILES;
+        }
+    }
+
     public static List<RemoteUffFileEntry> listSmbUffFiles(SmbSessionHandle handle) throws IOException {
-        List<RemoteUffFileEntry> results = new ArrayList<>();
+        return discoverSmbUffFiles(handle).entries();
+    }
+
+    public static UffDiscoveryResult discoverSmbUffFiles(SmbSessionHandle handle) throws IOException {
+        return discoverSmbUffFiles(handle, resolveMaxDiscoveredFiles());
+    }
+
+    public static UffDiscoveryResult discoverSmbUffFiles(SmbSessionHandle handle, int maxFiles) throws IOException {
+        if (maxFiles < 1) {
+            throw new IllegalArgumentException("maxFiles must be positive");
+        }
+        DiscoveryAccumulator acc = new DiscoveryAccumulator(maxFiles);
         String baseSub = handle.endpoint().subPath();
         String startSmbDir = baseSub.isEmpty() ? "" : baseSub.replace('/', '\\');
         try {
@@ -227,13 +287,13 @@ public final class UffSmbConnector {
                 throw new IOException("SMB subfolder does not exist on share '"
                         + handle.endpoint().shareName() + "': " + baseSub);
             }
-            walkSmbFolder(handle.share(), startSmbDir, "", 0, results);
+            walkSmbFolder(handle.share(), startSmbDir, "", 0, acc);
         } catch (IOException ioe) {
             throw ioe;
         } catch (Exception e) {
             throw new IOException("Failed listing SMB directory " + handle.endpoint().displayShareUrl() + ": " + e.getMessage(), e);
         }
-        return results;
+        return new UffDiscoveryResult(List.copyOf(acc.out), acc.truncated, maxFiles, acc.discoveredTotal);
     }
 
     private static void walkSmbFolder(
@@ -241,11 +301,18 @@ public final class UffSmbConnector {
             String smbFolderPath,
             String relPrefix,
             int depth,
-            List<RemoteUffFileEntry> out
+            DiscoveryAccumulator acc
     ) {
-        if (depth > MAX_SCAN_DEPTH || out.size() >= MAX_DISCOVERED_FILES) {
+        if (depth > MAX_SCAN_DEPTH || acc.truncated) {
             return;
         }
+        if (acc.out.size() >= acc.maxFiles) {
+            acc.truncated = true;
+            return;
+        }
+
+        List<SmbDirCandidate> dirs = new ArrayList<>();
+        List<RemoteUffFileEntry> uffFiles = new ArrayList<>();
         for (FileIdBothDirectoryInformation item : share.list(smbFolderPath)) {
             String name = item.getFileName();
             if (name == null || name.isEmpty() || ".".equals(name) || "..".equals(name) || name.startsWith(".")) {
@@ -261,13 +328,37 @@ public final class UffSmbConnector {
             String childSmb = smbFolderPath.isEmpty() ? name : smbFolderPath + "\\" + name;
 
             if (isDir) {
-                walkSmbFolder(share, childSmb, childRel, depth + 1, out);
+                dirs.add(new SmbDirCandidate(name, childSmb, childRel));
             } else if (lower.endsWith(".uff") && item.getEndOfFile() >= 22L) {
                 long mtimeMs = item.getLastWriteTime() != null ? item.getLastWriteTime().toEpochMillis() : 0L;
-                out.add(new RemoteUffFileEntry(name, childRel, item.getEndOfFile(), mtimeMs));
-                if (out.size() >= MAX_DISCOVERED_FILES) {
-                    return;
-                }
+                uffFiles.add(new RemoteUffFileEntry(name, childRel, item.getEndOfFile(), mtimeMs));
+            }
+        }
+
+        uffFiles.sort(NEWEST_UFF_FIRST);
+        for (RemoteUffFileEntry entry : uffFiles) {
+            acc.discoveredTotal++;
+            if (acc.out.size() < acc.maxFiles) {
+                acc.out.add(entry);
+            } else {
+                acc.truncated = true;
+                return;
+            }
+        }
+
+        if (depth + 1 > MAX_SCAN_DEPTH || dirs.isEmpty()) {
+            return;
+        }
+        dirs.sort(Comparator.comparing(SmbDirCandidate::name, String.CASE_INSENSITIVE_ORDER.reversed())
+                .thenComparing(SmbDirCandidate::name, Comparator.reverseOrder()));
+        for (SmbDirCandidate dir : dirs) {
+            if (acc.out.size() >= acc.maxFiles) {
+                acc.truncated = true;
+                return;
+            }
+            walkSmbFolder(share, dir.childSmb(), dir.childRel(), depth + 1, acc);
+            if (acc.truncated) {
+                return;
             }
         }
     }
@@ -338,15 +429,32 @@ public final class UffSmbConnector {
     }
 
     public static List<RemoteUffFileEntry> listLocalUffFiles(Path rootDir) throws IOException {
-        List<RemoteUffFileEntry> results = new ArrayList<>();
-        walkLocalFolder(rootDir, rootDir, 0, results);
-        return results;
+        return discoverLocalUffFiles(rootDir).entries();
     }
 
-    private static void walkLocalFolder(Path rootDir, Path dir, int depth, List<RemoteUffFileEntry> out) throws IOException {
-        if (depth > MAX_SCAN_DEPTH || out.size() >= MAX_DISCOVERED_FILES) {
+    public static UffDiscoveryResult discoverLocalUffFiles(Path rootDir) throws IOException {
+        return discoverLocalUffFiles(rootDir, resolveMaxDiscoveredFiles());
+    }
+
+    public static UffDiscoveryResult discoverLocalUffFiles(Path rootDir, int maxFiles) throws IOException {
+        if (maxFiles < 1) {
+            throw new IllegalArgumentException("maxFiles must be positive");
+        }
+        DiscoveryAccumulator acc = new DiscoveryAccumulator(maxFiles);
+        walkLocalFolder(rootDir, rootDir, 0, acc);
+        return new UffDiscoveryResult(List.copyOf(acc.out), acc.truncated, maxFiles, acc.discoveredTotal);
+    }
+
+    private static void walkLocalFolder(Path rootDir, Path dir, int depth, DiscoveryAccumulator acc) throws IOException {
+        if (depth > MAX_SCAN_DEPTH || acc.truncated) {
             return;
         }
+        if (acc.out.size() >= acc.maxFiles) {
+            acc.truncated = true;
+            return;
+        }
+        List<LocalDirCandidate> dirs = new ArrayList<>();
+        List<RemoteUffFileEntry> uffFiles = new ArrayList<>();
         try (var stream = Files.list(dir)) {
             for (Path child : (Iterable<Path>) stream::iterator) {
                 if (Files.isSymbolicLink(child)) {
@@ -360,16 +468,40 @@ public final class UffSmbConnector {
                 if (lower.endsWith(".tmp") || lower.endsWith(".partial") || lower.contains(".partial.")) {
                     continue;
                 }
-                BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class);
+                BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                 if (attrs.isDirectory()) {
-                    walkLocalFolder(rootDir, child, depth + 1, out);
+                    dirs.add(new LocalDirCandidate(name, child));
                 } else if (attrs.isRegularFile() && lower.endsWith(".uff") && attrs.size() >= 22L) {
                     String rel = rootDir.relativize(child).toString().replace('\\', '/');
-                    out.add(new RemoteUffFileEntry(name, rel, attrs.size(), attrs.lastModifiedTime().toMillis()));
-                    if (out.size() >= MAX_DISCOVERED_FILES) {
-                        return;
-                    }
+                    uffFiles.add(new RemoteUffFileEntry(name, rel, attrs.size(), attrs.lastModifiedTime().toMillis()));
                 }
+            }
+        }
+
+        uffFiles.sort(NEWEST_UFF_FIRST);
+        for (RemoteUffFileEntry entry : uffFiles) {
+            acc.discoveredTotal++;
+            if (acc.out.size() < acc.maxFiles) {
+                acc.out.add(entry);
+            } else {
+                acc.truncated = true;
+                return;
+            }
+        }
+
+        if (depth + 1 > MAX_SCAN_DEPTH || dirs.isEmpty()) {
+            return;
+        }
+        dirs.sort(Comparator.comparing(LocalDirCandidate::name, String.CASE_INSENSITIVE_ORDER.reversed())
+                .thenComparing(LocalDirCandidate::name, Comparator.reverseOrder()));
+        for (LocalDirCandidate childDir : dirs) {
+            if (acc.out.size() >= acc.maxFiles) {
+                acc.truncated = true;
+                return;
+            }
+            walkLocalFolder(rootDir, childDir.path(), depth + 1, acc);
+            if (acc.truncated) {
+                return;
             }
         }
     }

@@ -127,6 +127,117 @@ public class CargoUffIntegrationTest {
     }
 
     @Test
+    public void newestFirstDiscoveryConfigurableCapGzipCacheAndAsyncRefreshWorkCleanly() throws Exception {
+        // 1. Cap resolution default + clamping [1_000, 100_000]
+        String prevProp = System.getProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES);
+        try {
+            System.clearProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES);
+            assertEquals(UffSmbConnector.DEFAULT_MAX_DISCOVERED_FILES, UffSmbConnector.resolveMaxDiscoveredFiles());
+            System.setProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES, "50");
+            assertEquals(UffSmbConnector.MIN_DISCOVERED_FILES, UffSmbConnector.resolveMaxDiscoveredFiles());
+            System.setProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES, "500000");
+            assertEquals(UffSmbConnector.MAX_DISCOVERED_FILES_UPPER, UffSmbConnector.resolveMaxDiscoveredFiles());
+            System.setProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES, "75000");
+            assertEquals(75_000, UffSmbConnector.resolveMaxDiscoveredFiles());
+        } finally {
+            if (prevProp == null) {
+                System.clearProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES);
+            } else {
+                System.setProperty(UffSmbConnector.PROP_MAX_INDEXED_FILES, prevProp);
+            }
+        }
+
+        // 2. Newest-first directory traversal (2026/12 before 2022/01) + truncation flag at cap
+        Path tempDir = tempFolder.getRoot().toPath();
+        Path nasRoot = tempDir.resolve("newest-first-nas");
+        Path dir2022 = Files.createDirectories(nasRoot.resolve("2022/01/SCAN-A"));
+        Path dir2025 = Files.createDirectories(nasRoot.resolve("2025/06/SCAN-A"));
+        Path dir2026 = Files.createDirectories(nasRoot.resolve("2026/12/SCAN-A"));
+
+        String u1 = "11111111-1111-4111-8111-111111111111";
+        String u2 = "22222222-2222-4222-8222-222222222222";
+        String u3 = "33333333-3333-4333-8333-333333333333";
+        String u4 = "44444444-4444-4444-8444-444444444444";
+        writeSampleUff2Sparse(dir2022.resolve(u1 + ".uff"), u1);
+        writeSampleUff2Sparse(dir2025.resolve(u2 + ".uff"), u2);
+        writeSampleUff2Sparse(dir2026.resolve(u3 + ".uff"), u3);
+        writeSampleUff2Sparse(dir2026.resolve(u4 + ".uff"), u4);
+
+        UffSmbConnector.UffDiscoveryResult capped = UffSmbConnector.discoverLocalUffFiles(nasRoot, 3);
+        assertTrue("Cap of 3 across 4 archives must report truncated=true", capped.truncated());
+        assertEquals(3, capped.entries().size());
+        assertEquals(3, capped.maxFilesLimit());
+        assertTrue("2026/12 archives must be discovered before older 2022/01 archives",
+                capped.entries().get(0).relativePath().startsWith("2026/12/"));
+        assertTrue(capped.entries().get(1).relativePath().startsWith("2026/12/"));
+        assertTrue(capped.entries().get(2).relativePath().startsWith("2025/06/"));
+        assertFalse("Oldest 2022 archive must be excluded when capped at 3",
+                capped.entries().stream().anyMatch(e -> e.relativePath().startsWith("2022/")));
+
+        // 3. Streaming gzip cache persistence (.json.gz), reload, and legacy fallback
+        Path uffStateDir = tempDir.resolve("gzip-uff-state");
+        CargoUffManager manager = new CargoUffManager(
+                uffStateDir,
+                LoggerFactory.getLogger(CargoUffIntegrationTest.class),
+                () -> null
+        );
+        try {
+            Map<String, Object> syncStatus = manager.updateConfig(
+                    true, "local", "", "", nasRoot.toString(), "", "", null, false, 60, true);
+            assertEquals(4, syncStatus.get("indexedCount"));
+            assertEquals(Boolean.FALSE, syncStatus.get("truncated"));
+            assertEquals(4, syncStatus.get("discoveredTotal"));
+            assertTrue("Compact gzip cache index-cache.json.gz must be written",
+                    Files.isRegularFile(uffStateDir.resolve("index-cache.json.gz")));
+            assertFalse("Legacy pretty index-cache.json should not be created",
+                    Files.exists(uffStateDir.resolve("index-cache.json")));
+
+            // Reload from gzip cache on fresh manager without touching NAS
+            CargoUffManager reloaded = new CargoUffManager(
+                    uffStateDir,
+                    LoggerFactory.getLogger(CargoUffIntegrationTest.class),
+                    () -> null
+            );
+            reloaded.restoreOnStartup();
+            assertEquals(4, reloaded.getAdminStatus().get("indexedCount"));
+
+            // Legacy index-cache.json fallback when .json.gz is absent
+            Path legacyDir = tempDir.resolve("legacy-uff-state");
+            Files.createDirectories(legacyDir);
+            Files.copy(uffStateDir.resolve("uff-config.json"), legacyDir.resolve("uff-config.json"));
+            try (var gzIn = new java.util.zip.GZIPInputStream(Files.newInputStream(uffStateDir.resolve("index-cache.json.gz")))) {
+                Files.write(legacyDir.resolve("index-cache.json"), gzIn.readAllBytes());
+            }
+            CargoUffManager legacyReloaded = new CargoUffManager(
+                    legacyDir,
+                    LoggerFactory.getLogger(CargoUffIntegrationTest.class),
+                    () -> null
+            );
+            legacyReloaded.restoreOnStartup();
+            assertEquals("Legacy uncompressed index-cache.json must still load seamlessly",
+                    4, legacyReloaded.getAdminStatus().get("indexedCount"));
+            legacyReloaded.shutdown();
+
+            // Async config update returns immediately and completes on background daemon thread
+            Map<String, Object> asyncStatus = reloaded.updateConfigAsync(
+                    true, "local", "", "", nasRoot.toString(), "", "", null, false, 60, true);
+            assertEquals(Boolean.TRUE, asyncStatus.get("enabled"));
+            assertEquals(Boolean.TRUE, asyncStatus.get("indexing"));
+            assertEquals(Boolean.TRUE, asyncStatus.get("refreshInProgress"));
+
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (reloaded.isIndexingInProgress() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse("Background async UFF refresh should finish promptly", reloaded.isIndexingInProgress());
+            assertEquals(4, reloaded.getAdminStatus().get("indexedCount"));
+            reloaded.shutdown();
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    @Test
     public void parsesSmbUncAndUriVariantsAndVerifiesLiveLabSmbIfAvailable() throws Exception {
         Path tempDir = tempFolder.getRoot().toPath();
         UffSmbConnector.ParsedSmbEndpoint unc = UffSmbConnector.parseSmbTarget(

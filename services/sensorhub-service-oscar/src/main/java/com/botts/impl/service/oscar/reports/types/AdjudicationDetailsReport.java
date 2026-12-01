@@ -91,21 +91,28 @@ public class AdjudicationDetailsReport extends Report {
         long spectroscopicSecondaryCount = 0L;
         Set<String> activeIsotopesAcrossScope = new LinkedHashSet<>();
 
+        long totalOmittedDetailRows = 0L;
+        boolean pdfFormat = (format == ReportFormat.PDF);
         for (String laneUid : targetLanes) {
             ReportDataAggregator.AdjudicationLaneSummary summary =
-                    ReportDataAggregator.aggregateAdjudicationsForLane(module, laneUid, start, end);
-            detailsByLane.put(laneUid, summary.detailRows());
-            allRecords.addAll(summary.structuredRecords());
-            grandTotalRecords += summary.totalRecords();
-
-            for (ReportDataAggregator.AdjudicationDetailRecord rec : summary.structuredRecords()) {
-                if ("COMPLETED".equalsIgnoreCase(rec.secondaryInspectionStatus())) {
-                    secondaryCompletedCount++;
-                }
-                if (ReportDataAggregator.isSpectroscopicSecondaryRecord(rec)) {
-                    spectroscopicSecondaryCount++;
-                }
+                    ReportDataAggregator.aggregateAdjudicationsForLane(
+                            module,
+                            laneUid,
+                            start,
+                            end,
+                            ReportDataAggregator.MAX_PDF_DETAIL_ROWS,
+                            pdfFormat,
+                            !pdfFormat
+                    );
+            if (pdfFormat) {
+                detailsByLane.put(laneUid, summary.detailRows());
+            } else {
+                allRecords.addAll(summary.structuredRecords());
             }
+            grandTotalRecords += summary.totalRecords();
+            secondaryCompletedCount += summary.secondaryCompletedCount();
+            spectroscopicSecondaryCount += summary.spectroscopicSecondaryCount();
+            totalOmittedDetailRows += summary.omittedDetailRowCount();
 
             for (ReportDataAggregator.DispositionCodeSpec spec : summary.dispositionSpecs()) {
                 long c = summary.countsByCode().getOrDefault(spec.code(), 0L);
@@ -169,7 +176,8 @@ public class AdjudicationDetailsReport extends Report {
                         spectroscopicSecondaryCount,
                         activeIsotopesAcrossScope,
                         detailsByLane,
-                        multilineLaneLabels
+                        multilineLaneLabels,
+                        totalOmittedDetailRows
                 );
             }
         } catch (IOException e) {
@@ -193,7 +201,8 @@ public class AdjudicationDetailsReport extends Report {
             long spectroscopicSecondaryCount,
             Set<String> activeIsotopesAcrossScope,
             Map<String, List<Map<String, String>>> detailsByLane,
-            Map<String, String> multilineLaneLabels
+            Map<String, String> multilineLaneLabels,
+            long totalOmittedDetailRows
     ) throws IOException {
         NumberFormat intFmt = NumberFormat.getIntegerInstance(Locale.US);
         String laneSubtitle = targetLanes.size() + (targetLanes.size() == 1 ? " lane" : " lanes")
@@ -245,6 +254,13 @@ public class AdjudicationDetailsReport extends Report {
                     )
             ));
 
+            if (totalOmittedDetailRows > 0L) {
+                pdf.drawCalloutBox("PDF detail rows are capped at "
+                        + intFmt.format(ReportDataAggregator.MAX_PDF_DETAIL_ROWS)
+                        + " records per lane (" + intFmt.format(totalOmittedDetailRows)
+                        + " additional records omitted from detail table). Summary KPI cards reflect all "
+                        + intFmt.format(grandTotalRecords) + " adjudication records.");
+            }
             pdf.drawSectionHeader(
                     "Adjudication Details",
                     "Complete operator and automated EML adjudication records",

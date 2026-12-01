@@ -78,6 +78,11 @@ import java.util.stream.Stream;
  */
 public final class ReportDataAggregator {
 
+    public static final int MAX_PDF_DETAIL_ROWS = 10_000;
+    private static final Instant MAX_SAFE_OBS_INSTANT = Instant.parse("2999-12-31T23:59:59Z");
+    private static final long PHENOMENON_LOOKBACK_PAD_SECONDS = 86_400L;
+    private static final long PHENOMENON_LOOKAHEAD_PAD_SECONDS = 3_600L;
+
     private static final String ADJUDICATED_OCCUPANCY_CQL = "adjudicatedIdsCount > 0";
     private static final String EML_NON_THREAT_ALARM_CQL =
             "(" + Utils.anyOccupancyAlarmCQL + ") AND " + ADJUDICATED_OCCUPANCY_CQL
@@ -234,8 +239,62 @@ public final class ReportDataAggregator {
             Map<Integer, Long> countsByCode,
             Map<String, Long> isotopeCountsBySymbol,
             List<Map<String, String>> detailRows,
-            List<AdjudicationDetailRecord> structuredRecords
-    ) {}
+            List<AdjudicationDetailRecord> structuredRecords,
+            long secondaryCompletedCount,
+            long spectroscopicSecondaryCount,
+            boolean detailRowsTruncated,
+            long omittedDetailRowCount
+    ) {
+        public AdjudicationLaneSummary(
+                String laneUid,
+                long totalRecords,
+                List<DispositionCodeSpec> dispositionSpecs,
+                Map<Integer, Long> countsByCode,
+                Map<String, Long> isotopeCountsBySymbol,
+                List<Map<String, String>> detailRows,
+                List<AdjudicationDetailRecord> structuredRecords
+        ) {
+            this(
+                    laneUid,
+                    totalRecords,
+                    dispositionSpecs,
+                    countsByCode,
+                    isotopeCountsBySymbol,
+                    detailRows,
+                    structuredRecords,
+                    countSecondaryCompleted(structuredRecords),
+                    countSpectroscopicSecondary(structuredRecords),
+                    false,
+                    0L
+            );
+        }
+
+        private static long countSecondaryCompleted(List<AdjudicationDetailRecord> records) {
+            if (records == null || records.isEmpty()) {
+                return 0L;
+            }
+            long count = 0L;
+            for (AdjudicationDetailRecord rec : records) {
+                if (rec != null && "COMPLETED".equalsIgnoreCase(rec.secondaryInspectionStatus())) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        private static long countSpectroscopicSecondary(List<AdjudicationDetailRecord> records) {
+            if (records == null || records.isEmpty()) {
+                return 0L;
+            }
+            long count = 0L;
+            for (AdjudicationDetailRecord rec : records) {
+                if (isSpectroscopicSecondaryRecord(rec)) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
 
     private record OccupancyIndices(int gammaIdx, int neutronIdx, int adjCountIdx) {}
 
@@ -736,45 +795,46 @@ public final class ReportDataAggregator {
                 boolean includeAllOccupancies = (eventType == EventReportType.ALARMS_OCCUPANCIES);
                 Set<BigId> occStreams = streams.occStreams();
                 boolean occCqlPushdown = !occStreams.isEmpty() && supportsCqlCountPushdown(module, occStreams);
+                long occEmlSuppressedTotal = 0L;
 
-                if (includeAllOccupancies && start != null && end != null && !occStreams.isEmpty()) {
+                if (includeAllOccupancies && !occStreams.isEmpty()) {
                     boolean hasAnyOccupancies = !occCqlPushdown
                             || countWithCql(db, occStreams, start, end, null) > 0L;
                     if (hasAnyOccupancies) {
-                        for (Map.Entry<LocalDate, ObservationMetrics> dayEntry : byUtcDate.entrySet()) {
-                            LocalDate day = dayEntry.getKey();
-                            Instant bucketMin = day.atStartOfDay(ZoneOffset.UTC).toInstant();
-                            if (bucketMin.isBefore(start)) {
-                                bucketMin = start;
-                            }
-                            Instant bucketMax = day.plusDays(1L).atStartOfDay(ZoneOffset.UTC).toInstant().minusNanos(1L);
-                            if (bucketMax.isAfter(end)) {
-                                bucketMax = end;
-                            }
-                            if (!bucketMin.isAfter(bucketMax)) {
-                                dayEntry.getValue().totalOccupancies += countOccupancies(
-                                        module,
-                                        db,
-                                        buildObsFilter(occStreams, bucketMin, bucketMax, null)
-                                );
-                            }
+                        long[] occEmlHolder = {0L};
+                        try (Stream<IObsData> stream = db.getObservationStore().select(
+                                buildObsFilter(occStreams, start, end, null))) {
+                            stream.forEach(obs -> {
+                                if (obs == null || obs.getResultTime() == null) {
+                                    return;
+                                }
+                                LocalDate day = LocalDate.ofInstant(obs.getResultTime(), ZoneOffset.UTC);
+                                ObservationMetrics m = byUtcDate.computeIfAbsent(day, d -> new ObservationMetrics());
+                                m.totalOccupancies++;
+                                DataBlock block = obs.getResult();
+                                if (block == null) {
+                                    return;
+                                }
+                                OccupancyIndices idx = streams.occIndices().getOrDefault(
+                                        obs.getDataStreamID(), new OccupancyIndices(5, 6, 9));
+                                boolean g = safeBoolean(block, idx.gammaIdx());
+                                boolean n = safeBoolean(block, idx.neutronIdx());
+                                if (g && n) {
+                                    m.gammaNeutronAlarm++;
+                                } else if (g) {
+                                    m.gammaAlarm++;
+                                } else if (n) {
+                                    m.neutronAlarm++;
+                                }
+                                if ((g || n) && hasEmlNonThreatMarker(block, idx)) {
+                                    m.emlSuppressed++;
+                                    occEmlHolder[0]++;
+                                }
+                            });
                         }
-                        LocalDate endDay = LocalDate.ofInstant(end, ZoneOffset.UTC);
-                        if (end.isAfter(start) && end.equals(endDay.atStartOfDay(ZoneOffset.UTC).toInstant())) {
-                            long exactBoundaryCount = countOccupancies(
-                                    module,
-                                    db,
-                                    buildObsFilter(occStreams, end, end, null)
-                            );
-                            if (exactBoundaryCount > 0L) {
-                                byUtcDate.computeIfAbsent(endDay, d -> new ObservationMetrics()).totalOccupancies += exactBoundaryCount;
-                            }
-                        }
+                        occEmlSuppressedTotal = occEmlHolder[0];
                     }
-                }
-
-                long occEmlSuppressedTotal = 0L;
-                if (!occStreams.isEmpty()) {
+                } else if (!occStreams.isEmpty()) {
                     boolean hasWindowAlarms = !occCqlPushdown
                             || countWithCql(db, occStreams, start, end, Utils.anyOccupancyAlarmCQL) > 0L;
                     if (hasWindowAlarms) {
@@ -891,6 +951,19 @@ public final class ReportDataAggregator {
             Instant start,
             Instant end
     ) {
+        return aggregateAdjudicationsForLane(module, laneUid, start, end, MAX_PDF_DETAIL_ROWS, true, true);
+    }
+
+    public static AdjudicationLaneSummary aggregateAdjudicationsForLane(
+            OSCARServiceModule module,
+            String laneUid,
+            Instant start,
+            Instant end,
+            int maxDetailRows,
+            boolean includeDetailMaps,
+            boolean includeStructuredRecords
+    ) {
+        int effectiveMaxDetailRows = Math.max(0, maxDetailRows);
         Map<Integer, DispositionCodeSpec> specByCode = new LinkedHashMap<>();
         for (DispositionCodeSpec builtin : BUILTIN_DISPOSITION_CODES) {
             specByCode.put(builtin.code(), builtin);
@@ -934,144 +1007,199 @@ public final class ReportDataAggregator {
             isotopeCounts.put(symbol, 0L);
         }
 
-        List<Map<String, String>> detailRows = new ArrayList<>();
-        List<AdjudicationDetailRecord> structuredRecords = new ArrayList<>();
-        long totalRecords = 0L;
+        List<Map<String, String>> detailRows = includeDetailMaps ? new ArrayList<>() : List.of();
+        List<AdjudicationDetailRecord> structuredRecords = includeStructuredRecords ? new ArrayList<>() : List.of();
+        long[] totalRecordsHolder = {0L};
+        long[] secondaryCompletedHolder = {0L};
+        long[] spectroscopicSecondaryHolder = {0L};
+        long[] omittedDetailRowsHolder = {0L};
+        int[] seqHolder = {1};
+        int[] retainedDetailCount = {0};
 
         if (module != null && module.getParentHub() != null && laneUid != null && !laneUid.isBlank()) {
-            Iterator<ICommandStatus> it = Utils.queryCommandStatus(module, laneUid, start, end);
-            int seq = 1;
-            while (it.hasNext()) {
-                ICommandStatus entry = it.next();
-                if (entry == null || entry.getResult() == null || entry.getResult().getInlineRecords() == null) {
-                    continue;
-                }
-                List<DataBlock> blocks = entry.getResult().getInlineRecords().stream().toList();
-                if (blocks.isEmpty() || blocks.get(0) == null) {
-                    continue;
-                }
+            try (Stream<ICommandStatus> statusStream = Utils.streamCommandStatus(module, laneUid, start, end)) {
+                statusStream.forEach(entry -> {
+                    if (entry == null || entry.getResult() == null || entry.getResult().getInlineRecords() == null) {
+                        return;
+                    }
+                    Iterator<DataBlock> blockIt = entry.getResult().getInlineRecords().iterator();
+                    if (!blockIt.hasNext()) {
+                        return;
+                    }
+                    DataBlock block = blockIt.next();
+                    if (block == null) {
+                        return;
+                    }
 
-                DataBlock block = blocks.get(0);
-                try {
-                    int index = 0;
-                    String username = nonNull(block.getStringValue(index++));
-                    String feedback = nonNull(block.getStringValue(index++));
-                    int code = block.getIntValue(index++);
-                    int isotopeCount = Math.max(0, block.getIntValue(index++));
+                    try {
+                        int index = 0;
+                        String username = nonNull(block.getStringValue(index++));
+                        String feedback = nonNull(block.getStringValue(index++));
+                        int code = block.getIntValue(index++);
+                        int isotopeCount = Math.max(0, block.getIntValue(index++));
 
-                    List<String> recordIsotopes = new ArrayList<>(isotopeCount);
-                    for (int i = 0; i < isotopeCount; i++) {
-                        String iso = nonNull(block.getStringValue(index++));
-                        if (!iso.isBlank()) {
-                            recordIsotopes.add(iso);
+                        List<String> recordIsotopes = new ArrayList<>(isotopeCount);
+                        for (int i = 0; i < isotopeCount; i++) {
+                            String iso = nonNull(block.getStringValue(index++));
+                            if (!iso.isBlank()) {
+                                recordIsotopes.add(iso);
+                            }
                         }
-                    }
 
-                    String secondaryStatus = nonNull(block.getStringValue(index++));
-                    int fileCount = Math.max(0, block.getIntValue(index++));
-                    List<String> filePaths = new ArrayList<>(fileCount);
-                    for (int i = 0; i < fileCount; i++) {
-                        String fp = nonNull(block.getStringValue(index++));
-                        if (!fp.isBlank()) {
-                            filePaths.add(fp);
+                        String secondaryStatus = nonNull(block.getStringValue(index++));
+                        int fileCount = Math.max(0, block.getIntValue(index++));
+                        List<String> filePaths = new ArrayList<>(fileCount);
+                        boolean hasSpecFile = false;
+                        for (int i = 0; i < fileCount; i++) {
+                            String fp = nonNull(block.getStringValue(index++));
+                            if (!fp.isBlank()) {
+                                filePaths.add(fp);
+                                if (!hasSpecFile && isSpectroscopicFilePath(fp)) {
+                                    hasSpecFile = true;
+                                }
+                            }
                         }
-                    }
 
-                    String occupancyObsId = nonNull(block.getStringValue(index++));
-                    String vehicleId = nonNull(block.getStringValue(index));
+                        String occupancyObsId = nonNull(block.getStringValue(index++));
+                        String vehicleId = nonNull(block.getStringValue(index));
 
-                    totalRecords++;
-
-                    if (!specByCode.containsKey(code)) {
-                        String dynamicLabel = "Code " + code + ": Custom Disposition";
-                        specByCode.put(code, new DispositionCodeSpec(code, dynamicLabel, "Custom"));
-                    }
-                    countsByCode.merge(code, 1L, Long::sum);
-
-                    for (String recordedIso : recordIsotopes) {
-                        String normalizedKey = normalizeIsotopeSymbol(recordedIso);
-                        if (!normalizedKey.isEmpty()) {
-                            isotopeCounts.merge(normalizedKey, 1L, Long::sum);
+                        totalRecordsHolder[0]++;
+                        if ("COMPLETED".equalsIgnoreCase(secondaryStatus)) {
+                            secondaryCompletedHolder[0]++;
+                            if (hasSpecFile) {
+                                spectroscopicSecondaryHolder[0]++;
+                            }
                         }
+
+                        if (!specByCode.containsKey(code)) {
+                            String dynamicLabel = "Code " + code + ": Custom Disposition";
+                            specByCode.put(code, new DispositionCodeSpec(code, dynamicLabel, "Custom"));
+                        }
+                        countsByCode.merge(code, 1L, Long::sum);
+
+                        for (String recordedIso : recordIsotopes) {
+                            String normalizedKey = normalizeIsotopeSymbol(recordedIso);
+                            if (!normalizedKey.isEmpty()) {
+                                isotopeCounts.merge(normalizedKey, 1L, Long::sum);
+                            }
+                        }
+
+                        if (!includeDetailMaps && !includeStructuredRecords) {
+                            return;
+                        }
+                        if (effectiveMaxDetailRows > 0 && retainedDetailCount[0] >= effectiveMaxDetailRows) {
+                            omittedDetailRowsHolder[0]++;
+                            return;
+                        }
+
+                        DispositionCodeSpec matchedSpec = specByCode.get(code);
+                        String formattedCode = (matchedSpec != null && !matchedSpec.label().isBlank())
+                                ? ((code == Adjudication.EML_NON_THREAT_CODE || code == Adjudication.EXTENDED_OCCUPANCY_GAMMA_CODE)
+                                    ? (code + " (" + matchedSpec.label() + ")")
+                                    : matchedSpec.label())
+                                : String.valueOf(code);
+
+                        String reportTimeStr = entry.getReportTime() != null
+                                ? UTC_DATETIME_SHORT_FMT.format(entry.getReportTime())
+                                : "-";
+                        String reportTimeIso = entry.getReportTime() != null
+                                ? DateTimeFormatter.ISO_INSTANT.format(entry.getReportTime())
+                                : "";
+
+                        int currentSeq = seqHolder[0]++;
+                        retainedDetailCount[0]++;
+
+                        if (includeDetailMaps) {
+                            String formattedIsotopes = recordIsotopes.isEmpty()
+                                    ? "None (0)"
+                                    : String.join(", ", recordIsotopes) + " (" + isotopeCount + ")";
+                            String formattedFiles = filePaths.isEmpty()
+                                    ? "None (0)"
+                                    : String.join(", ", filePaths) + " (" + fileCount + ")";
+
+                            Map<String, String> row = new LinkedHashMap<>();
+                            row.put("#", String.valueOf(currentSeq));
+                            row.put("Time (UTC)", reportTimeStr);
+                            row.put("Username", username.isEmpty() ? "-" : username);
+                            row.put("Feedback", feedback);
+                            row.put("Adjudication Code", formattedCode);
+                            row.put("Isotope Count", String.valueOf(isotopeCount));
+                            row.put("Isotopes", formattedIsotopes);
+                            row.put("Secondary Inspection Status", secondaryStatus.isEmpty() ? "-" : secondaryStatus);
+                            row.put("File Path Count", String.valueOf(fileCount));
+                            row.put("File Paths", formattedFiles);
+                            row.put("Occupancy Obs ID", occupancyObsId.isEmpty() ? "-" : occupancyObsId);
+                            row.put("Vehicle ID", vehicleId.isEmpty() ? "-" : vehicleId);
+                            detailRows.add(row);
+                        }
+
+                        if (includeStructuredRecords) {
+                            ParsedEmlFeedback parsedEml = parseEmlFeedback(feedback);
+                            structuredRecords.add(new AdjudicationDetailRecord(
+                                    laneUid,
+                                    currentSeq,
+                                    reportTimeIso,
+                                    reportTimeStr,
+                                    username.isEmpty() ? "-" : username,
+                                    code,
+                                    formattedCode,
+                                    matchedSpec != null ? matchedSpec.group() : "Other",
+                                    List.copyOf(recordIsotopes),
+                                    secondaryStatus.isEmpty() ? "-" : secondaryStatus,
+                                    vehicleId.isEmpty() ? "-" : vehicleId,
+                                    occupancyObsId.isEmpty() ? "-" : occupancyObsId,
+                                    parsedEml.operatorNotes(),
+                                    TableGenerator.formatAdjudicationFeedback(feedback),
+                                    parsedEml.emlDecision(),
+                                    parsedEml.emlSourceType(),
+                                    parsedEml.normProbPct(),
+                                    parsedEml.nonEmittingProbPct(),
+                                    parsedEml.threatProbPct(),
+                                    parsedEml.vehicleClass(),
+                                    parsedEml.vehicleLengthMeters(),
+                                    List.copyOf(filePaths)
+                            ));
+                        }
+                    } catch (Exception ignored) {
+                        // Skip malformed command status records safely without aborting the report
                     }
-
-                    DispositionCodeSpec matchedSpec = specByCode.get(code);
-                    String formattedCode = (matchedSpec != null && !matchedSpec.label().isBlank())
-                            ? ((code == Adjudication.EML_NON_THREAT_CODE || code == Adjudication.EXTENDED_OCCUPANCY_GAMMA_CODE)
-                                ? (code + " (" + matchedSpec.label() + ")")
-                                : matchedSpec.label())
-                            : String.valueOf(code);
-
-                    String reportTimeStr = entry.getReportTime() != null
-                            ? UTC_DATETIME_SHORT_FMT.format(entry.getReportTime())
-                            : "-";
-                    String reportTimeIso = entry.getReportTime() != null
-                            ? DateTimeFormatter.ISO_INSTANT.format(entry.getReportTime())
-                            : "";
-
-                    String formattedIsotopes = recordIsotopes.isEmpty()
-                            ? "None (0)"
-                            : String.join(", ", recordIsotopes) + " (" + isotopeCount + ")";
-                    String formattedFiles = filePaths.isEmpty()
-                            ? "None (0)"
-                            : String.join(", ", filePaths) + " (" + fileCount + ")";
-
-                    int currentSeq = seq++;
-                    ParsedEmlFeedback parsedEml = parseEmlFeedback(feedback);
-
-                    Map<String, String> row = new LinkedHashMap<>();
-                    row.put("#", String.valueOf(currentSeq));
-                    row.put("Time (UTC)", reportTimeStr);
-                    row.put("Username", username.isEmpty() ? "-" : username);
-                    row.put("Feedback", feedback);
-                    row.put("Adjudication Code", formattedCode);
-                    row.put("Isotope Count", String.valueOf(isotopeCount));
-                    row.put("Isotopes", formattedIsotopes);
-                    row.put("Secondary Inspection Status", secondaryStatus.isEmpty() ? "-" : secondaryStatus);
-                    row.put("File Path Count", String.valueOf(fileCount));
-                    row.put("File Paths", formattedFiles);
-                    row.put("Occupancy Obs ID", occupancyObsId.isEmpty() ? "-" : occupancyObsId);
-                    row.put("Vehicle ID", vehicleId.isEmpty() ? "-" : vehicleId);
-                    detailRows.add(row);
-
-                    structuredRecords.add(new AdjudicationDetailRecord(
-                            laneUid,
-                            currentSeq,
-                            reportTimeIso,
-                            reportTimeStr,
-                            username.isEmpty() ? "-" : username,
-                            code,
-                            formattedCode,
-                            matchedSpec != null ? matchedSpec.group() : "Other",
-                            List.copyOf(recordIsotopes),
-                            secondaryStatus.isEmpty() ? "-" : secondaryStatus,
-                            vehicleId.isEmpty() ? "-" : vehicleId,
-                            occupancyObsId.isEmpty() ? "-" : occupancyObsId,
-                            parsedEml.operatorNotes(),
-                            TableGenerator.formatAdjudicationFeedback(feedback),
-                            parsedEml.emlDecision(),
-                            parsedEml.emlSourceType(),
-                            parsedEml.normProbPct(),
-                            parsedEml.nonEmittingProbPct(),
-                            parsedEml.threatProbPct(),
-                            parsedEml.vehicleClass(),
-                            parsedEml.vehicleLengthMeters(),
-                            List.copyOf(filePaths)
-                    ));
-                } catch (Exception ignored) {
-                    // Skip malformed command status records safely without aborting the report
-                }
+                });
             }
+        }
+
+        boolean truncated = omittedDetailRowsHolder[0] > 0L;
+        if (truncated && includeDetailMaps) {
+            Map<String, String> overflowRow = new LinkedHashMap<>();
+            overflowRow.put("#", "...");
+            overflowRow.put("Time (UTC)", "-");
+            overflowRow.put("Username", "-");
+            overflowRow.put("Adjudication Code", "Truncated");
+            overflowRow.put("Isotope Count", "-");
+            overflowRow.put("Isotopes", "-");
+            overflowRow.put("Secondary Inspection Status", "-");
+            overflowRow.put("Feedback", "Showing first " + retainedDetailCount[0] + " of " + totalRecordsHolder[0]
+                    + " adjudication records (" + omittedDetailRowsHolder[0]
+                    + " additional records omitted to prevent memory exhaustion; KPI and disposition counts reflect all "
+                    + totalRecordsHolder[0] + " records).");
+            overflowRow.put("File Path Count", "-");
+            overflowRow.put("File Paths", "-");
+            overflowRow.put("Occupancy Obs ID", "-");
+            overflowRow.put("Vehicle ID", "-");
+            detailRows.add(overflowRow);
         }
 
         return new AdjudicationLaneSummary(
                 laneUid,
-                totalRecords,
+                totalRecordsHolder[0],
                 new ArrayList<>(specByCode.values()),
                 countsByCode,
                 isotopeCounts,
                 detailRows,
-                structuredRecords
+                structuredRecords,
+                secondaryCompletedHolder[0],
+                spectroscopicSecondaryHolder[0],
+                truncated,
+                omittedDetailRowsHolder[0]
         );
     }
 
@@ -1265,11 +1393,18 @@ public final class ReportDataAggregator {
                 tamperStreams, tamperStatusIdx, faultStreams, faultStateIdx);
     }
 
-    private static ObsFilter buildObsFilter(Collection<BigId> streamIds, Instant start, Instant end, String cql) {
+    static ObsFilter buildObsFilter(Collection<BigId> streamIds, Instant start, Instant end, String cql) {
         ObsFilter.Builder builder = new ObsFilter.Builder()
                 .withDataStreams(streamIds);
         if (start != null && end != null) {
             builder.withResultTimeDuring(start, end);
+            Instant phenStart = start.isBefore(Instant.EPOCH.plusSeconds(PHENOMENON_LOOKBACK_PAD_SECONDS))
+                    ? Instant.EPOCH
+                    : start.minusSeconds(PHENOMENON_LOOKBACK_PAD_SECONDS);
+            Instant phenEnd = end.isAfter(MAX_SAFE_OBS_INSTANT.minusSeconds(PHENOMENON_LOOKAHEAD_PAD_SECONDS))
+                    ? (end.isAfter(MAX_SAFE_OBS_INSTANT) ? MAX_SAFE_OBS_INSTANT : end)
+                    : end.plusSeconds(PHENOMENON_LOOKAHEAD_PAD_SECONDS);
+            builder.withPhenomenonTimeDuring(phenStart, phenEnd);
         }
         if (cql != null && !cql.isBlank()) {
             builder.withCQLFilter(cql);

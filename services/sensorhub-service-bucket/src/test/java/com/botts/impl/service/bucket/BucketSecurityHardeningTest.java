@@ -231,6 +231,58 @@ public class BucketSecurityHardeningTest {
 
         // Wildcard entries are stripped from BucketServlet allowlist
         assertTrue(BucketServlet.sanitizeAllowedCorsOrigins(List.of("*", "https://*.example.test", "")).isEmpty());
+
+        // --- Year-10 Safe Bucket Listing: high-cardinality internal buckets require ?prefix=... ---
+        HttpResponse<String> unscopedDaily = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(endpoint + "/dailyfiles"))
+                .header("Authorization", opAuth)
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals("Unscoped listing on high-cardinality dailyfiles bucket must return 400",
+                400, unscopedDaily.statusCode());
+        assertTrue(unscopedDaily.body().contains("prefix"));
+
+        // Seed 5 objects under dailyfiles/2026-12-01/ and paginate with ?prefix=...&limit=2&cursor=...
+        for (int i = 1; i <= 5; i++) {
+            HttpResponse<String> put = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint + "/dailyfiles/2026-12-01/file-" + i + ".txt"))
+                    .header("Authorization", adminAuth)
+                    .header("Content-Type", "text/plain")
+                    .PUT(HttpRequest.BodyPublishers.ofString("row-" + i))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertTrue(put.statusCode() == 200 || put.statusCode() == 201);
+        }
+
+        HttpResponse<String> page1 = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(endpoint + "/dailyfiles?prefix=2026-12-01/&limit=2"))
+                .header("Authorization", opAuth)
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, page1.statusCode());
+        assertEquals("true", page1.headers().firstValue("X-OSCAR-Truncated").orElse(""));
+        assertEquals("2", page1.headers().firstValue("X-OSCAR-Limit").orElse(""));
+        String cursor1 = page1.headers().firstValue("X-OSCAR-Next-Cursor").orElse("");
+        assertEquals("2026-12-01/file-2.txt", cursor1);
+        assertTrue(page1.body().trim().startsWith("["));
+        assertTrue(page1.body().contains("2026-12-01/file-1.txt"));
+        assertTrue(page1.body().contains("2026-12-01/file-2.txt"));
+        assertFalse(page1.body().contains("2026-12-01/file-3.txt"));
+
+        HttpResponse<String> page2 = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(endpoint + "/dailyfiles?prefix=2026-12-01/&limit=2&cursor=" + cursor1))
+                .header("Authorization", opAuth)
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, page2.statusCode());
+        assertEquals("true", page2.headers().firstValue("X-OSCAR-Truncated").orElse(""));
+        String cursor2 = page2.headers().firstValue("X-OSCAR-Next-Cursor").orElse("");
+        assertEquals("2026-12-01/file-4.txt", cursor2);
+
+        HttpResponse<String> page3 = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(endpoint + "/dailyfiles?prefix=2026-12-01/&limit=2&cursor=" + cursor2))
+                .header("Authorization", opAuth)
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, page3.statusCode());
+        assertEquals("false", page3.headers().firstValue("X-OSCAR-Truncated").orElse(""));
+        assertTrue(page3.headers().firstValue("X-OSCAR-Next-Cursor").isEmpty());
+        assertTrue(page3.body().contains("2026-12-01/file-5.txt"));
     }
 
     private static String basic(String user, String pass) {

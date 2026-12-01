@@ -288,9 +288,16 @@ public class SupportBundleHandlerTest {
         assertTrue(entries.containsKey("backend/modules.json"));
         assertTrue(entries.containsKey("backend/jvm-diagnostics.json"));
         assertTrue(entries.containsKey("backend/storage-summary.json"));
+        assertTrue(entries.containsKey("backend/ups-status.json"));
         assertTrue(entries.containsKey("backend/config.redacted.json"));
         assertTrue(entries.containsKey("backend/oscar.log"));
         assertTrue(entries.containsKey("backend/module-logs/lane-50.log"));
+
+        JsonObject upsJson = JsonParser.parseString(entries.get("backend/ups-status.json")).getAsJsonObject();
+        assertTrue(upsJson.has("configured"));
+        assertTrue(upsJson.has("status"));
+        JsonObject storageJson = JsonParser.parseString(entries.get("backend/storage-summary.json")).getAsJsonObject();
+        assertTrue(storageJson.has("ups"));
 
         // Verify zero secret leakage anywhere across all archive entries
         for (Map.Entry<String, String> entry : entries.entrySet()) {
@@ -327,6 +334,60 @@ public class SupportBundleHandlerTest {
         assertEquals(1, summary.getAsJsonObject("logs").get("errorLineCount").getAsInt());
         assertEquals(1, summary.getAsJsonObject("logs").get("warnLineCount").getAsInt());
         assertTrue(summary.getAsJsonObject("redaction").get("totalRedactions").getAsInt() >= 8);
+        assertTrue(summary.getAsJsonObject("storage").has("ups"));
+    }
+
+    @Test
+    public void embedsConfiguredUpsStatusInDedicatedEntryAndSummaryWithRedaction() throws Exception {
+        Path upsFile = temporaryFolder.newFile("bundle-ups-status.json").toPath();
+        Files.writeString(upsFile, """
+                {
+                  "configured": true,
+                  "status": "ON_BATTERY",
+                  "driver": "nut",
+                  "upsName": "site-ups",
+                  "model": "APC Smart-UPS 3000",
+                  "onBattery": true,
+                  "batteryChargePct": 72.5,
+                  "batteryRuntimeSeconds": 1140,
+                  "updatedAt": "2026-11-13T21:59:45Z",
+                  "message": "Alert sent to ops@ornl.gov with token=UpsSecretToken999"
+                }
+                """, StandardCharsets.UTF_8);
+
+        String prev = System.getProperty(UpsStatusInspector.STATUS_PATH_SYSPROP);
+        try {
+            System.setProperty(UpsStatusInspector.STATUS_PATH_SYSPROP, upsFile.toString());
+            HttpClient client = HttpClient.newHttpClient();
+            HttpResponse<byte[]> resp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint + BUNDLE_PATH + "?tailLines=100"))
+                    .header("Authorization", basicAuthorization())
+                    .GET()
+                    .build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, resp.statusCode());
+            Map<String, String> entries = unzipUtf8Entries(resp.body());
+            assertTrue(entries.containsKey("backend/ups-status.json"));
+
+            String upsText = entries.get("backend/ups-status.json");
+            assertFalse("Secret token in UPS message must be redacted", upsText.contains("UpsSecretToken999"));
+            assertFalse("Email in UPS message must be masked", upsText.contains("ops@ornl.gov"));
+
+            JsonObject upsJson = JsonParser.parseString(upsText).getAsJsonObject();
+            assertTrue(upsJson.get("configured").getAsBoolean());
+            assertEquals(UpsStatusInspector.STATUS_ON_BATTERY, upsJson.get("status").getAsString());
+            assertEquals("APC Smart-UPS 3000", upsJson.get("model").getAsString());
+
+            JsonObject summary = JsonParser.parseString(entries.get("summary.json")).getAsJsonObject();
+            JsonObject summaryUps = summary.getAsJsonObject("storage").getAsJsonObject("ups");
+            assertTrue(summaryUps.get("configured").getAsBoolean());
+            assertEquals(UpsStatusInspector.STATUS_ON_BATTERY, summaryUps.get("status").getAsString());
+        } finally {
+            if (prev == null) {
+                System.clearProperty(UpsStatusInspector.STATUS_PATH_SYSPROP);
+            } else {
+                System.setProperty(UpsStatusInspector.STATUS_PATH_SYSPROP, prev);
+            }
+        }
     }
 
     private static Map<String, String> unzipUtf8Entries(byte[] zipBytes) throws Exception {

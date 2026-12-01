@@ -258,9 +258,11 @@ public final class SupportBundleHandler implements IObjectHandler {
         Map<String, Object> jvmDiagnostics = collectJvmDiagnostics(redactionStats);
         entries.put("backend/jvm-diagnostics.json", jsonBytes(jvmDiagnostics));
 
-        // 3. Storage & readiness summary
-        Map<String, Object> storageSummary = collectStorageDiagnostics();
+        // 3. Storage & readiness summary + host UPS telemetry snapshot
+        JsonElement redactedUpsStatus = collectRedactedUpsStatus(redactionStats);
+        Map<String, Object> storageSummary = collectStorageDiagnostics(redactedUpsStatus);
         entries.put("backend/storage-summary.json", jsonBytes(storageSummary));
+        entries.put("backend/ups-status.json", jsonBytes(redactedUpsStatus));
 
         // 4. Sanitized SensorHub config.json (never reads secret files or keystores)
         String runtimeOscarVersion = resolveDefaultOscarVersion();
@@ -568,7 +570,13 @@ public final class SupportBundleHandler implements IObjectHandler {
         return map;
     }
 
-    private Map<String, Object> collectStorageDiagnostics() {
+    private JsonElement collectRedactedUpsStatus(SupportBundleRedactor.RedactionStats stats) {
+        Map<String, Object> upsMap = new UpsStatusInspector(
+                UpsStatusInspector.resolveConfiguredStatusPath(), clock).inspect().toMap();
+        return SupportBundleRedactor.redactJson(PRETTY_GSON.toJsonTree(upsMap), stats);
+    }
+
+    private Map<String, Object> collectStorageDiagnostics(JsonElement redactedUpsStatus) {
         Map<String, Object> storage = new LinkedHashMap<>();
         storage.put("stateDir", describeFilesystemPath(paths.stateDir()));
         storage.put("filesDir", describeFilesystemPath(paths.stateDir().resolve("files")));
@@ -590,6 +598,9 @@ public final class SupportBundleHandler implements IObjectHandler {
         storage.put("applicationReadiness", readiness);
         storage.put("gatewayTls", new GatewayTlsCertInspector(
                 GatewayTlsCertInspector.resolveConfiguredCertPath(), clock).inspect().toMap());
+        storage.put("ups", redactedUpsStatus != null
+                ? redactedUpsStatus
+                : new UpsStatusInspector(UpsStatusInspector.resolveConfiguredStatusPath(), clock).inspect().toMap());
         return storage;
     }
 

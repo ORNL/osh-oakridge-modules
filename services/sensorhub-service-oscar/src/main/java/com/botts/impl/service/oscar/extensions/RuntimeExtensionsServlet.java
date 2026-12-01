@@ -351,7 +351,7 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
                             Boolean fuzzy = body.has("allowFuzzyOcrMatch") && body.get("allowFuzzyOcrMatch").isJsonPrimitive()
                                     ? body.get("allowFuzzyOcrMatch").getAsBoolean()
                                     : null;
-                            manager.getCargoUffManager().updateConfig(
+                            Map<String, Object> uffStatus = manager.getCargoUffManager().updateConfigAsync(
                                     enabled,
                                     getString(body, "sourceType"),
                                     getString(body, "shareUrl"),
@@ -364,7 +364,9 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
                                     winMin,
                                     fuzzy
                             );
-                            sendJson(resp, HttpServletResponse.SC_OK, manager.getFullStatus(prefix));
+                            Map<String, Object> fullStatus = manager.getFullStatus(prefix);
+                            fullStatus.put("uff", uffStatus);
+                            sendJson(resp, HttpServletResponse.SC_OK, fullStatus);
                         }
                         case "test-connection" -> {
                             String rawPass = body.has("password") && body.get("password").isJsonPrimitive()
@@ -382,8 +384,10 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
                             sendJson(resp, HttpServletResponse.SC_OK, testResult);
                         }
                         case "refresh" -> {
-                            manager.getCargoUffManager().refreshIndex(true);
-                            sendJson(resp, HttpServletResponse.SC_OK, manager.getFullStatus(prefix));
+                            boolean triggered = manager.getCargoUffManager().triggerAsyncRefresh(true);
+                            Map<String, Object> fullStatus = manager.getFullStatus(prefix);
+                            fullStatus.put("uff", manager.getCargoUffManager().getAdminStatus(triggered));
+                            sendJson(resp, HttpServletResponse.SC_OK, fullStatus);
                         }
                         case "reset" -> {
                             manager.getCargoUffManager().resetToDisabled();
