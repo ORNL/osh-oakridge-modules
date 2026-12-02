@@ -585,7 +585,7 @@ public class VehicleOcrProcessor implements AutoCloseable {
                 return List.of();
             String encodedEvent = URLEncoder.encode(occupancyObsId, StandardCharsets.UTF_8);
             String prefix = RETAINED_EVENTS_PREFIX + encodedEvent + "/";
-            List<String> keys = bucketStore.listObjects(VIDEO_BUCKET, prefix);
+            List<String> keys = bucketStore.listObjects(VIDEO_BUCKET, prefix, "", 256);
             if (keys == null || keys.isEmpty())
                 return List.of();
 

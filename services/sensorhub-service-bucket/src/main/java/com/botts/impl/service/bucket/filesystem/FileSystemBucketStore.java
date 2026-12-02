@@ -304,8 +304,8 @@ public class FileSystemBucketStore implements IBucketStore {
 
     @Override
     public List<String> listBuckets() throws DataStoreException {
-        try {
-            return Files.list(rootDirectory)
+        try (Stream<Path> stream = Files.list(rootDirectory)) {
+            return stream
                     .filter(Files::isDirectory)
                     .map(p -> p.getFileName().toString())
                     .toList();
@@ -316,8 +316,8 @@ public class FileSystemBucketStore implements IBucketStore {
 
     @Override
     public long getNumBuckets() {
-        try {
-            return Files.list(rootDirectory)
+        try (Stream<Path> stream = Files.list(rootDirectory)) {
+            return stream
                     .filter(Files::isDirectory)
                     .count();
         } catch (IOException e) {

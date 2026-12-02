@@ -102,11 +102,15 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
             if (!requireAuthenticatedUser(req, resp)) {
                 return;
             }
+            String nearTime = req.getParameter("nearTime");
+            if (nearTime == null || nearTime.isBlank()) {
+                nearTime = req.getParameter("targetTimestamp");
+            }
             sendJson(resp, HttpServletResponse.SC_OK, manager.getCargoUffManager().search(
                     req.getParameter("uffId"),
                     req.getParameter("vehicleId"),
                     req.getParameter("scannerId"),
-                    req.getParameter("nearTime"),
+                    nearTime,
                     parseIntOrNull(req.getParameter("windowMinutes")),
                     parseBoolOrNull(req.getParameter("fuzzy")),
                     parseIntOrNull(req.getParameter("limit"))
@@ -122,7 +126,7 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
                         req.getParameter("uffUuid"),
                         req.getParameter("bucketKey")
                 ));
-            } catch (IllegalArgumentException iae) {
+            } catch (IllegalArgumentException | SecurityException iae) {
                 sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, iae.getMessage());
             } catch (IOException ioe) {
                 sendJsonError(resp, HttpServletResponse.SC_NOT_FOUND, ioe.getMessage());

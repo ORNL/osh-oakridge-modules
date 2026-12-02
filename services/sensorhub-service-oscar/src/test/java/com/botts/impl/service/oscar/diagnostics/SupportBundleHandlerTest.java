@@ -331,10 +331,112 @@ public class SupportBundleHandlerTest {
         assertEquals("backend", summary.get("bundleSource").getAsString());
         assertEquals("3.11.0", summary.get("oscarVersion").getAsString());
         assertEquals("site-alpha", summary.get("nodeId").getAsString());
+        assertFalse("Normal support bundle must report bundleTruncated=false",
+                summary.get("bundleTruncated").getAsBoolean());
+        assertEquals(0, summary.getAsJsonArray("omittedEntries").size());
+        assertEquals(SupportBundleHandler.MAX_ZIP_BYTES, summary.get("maxZipBytes").getAsInt());
+        assertEquals(1, summary.get("moduleLogFilesAvailable").getAsInt());
+        assertEquals(1, summary.get("moduleLogFilesIncluded").getAsInt());
+        assertTrue(summary.get("contendedThreadsTotal").getAsInt() >= 0);
+        assertTrue(summary.get("contendedThreadsIncluded").getAsInt() >= 0);
+        assertFalse(summary.get("primaryLogTruncatedByByteCap").getAsBoolean());
+        assertEquals(100, summary.get("tailLinesRequested").getAsInt());
+        assertEquals(100, summary.get("tailLinesEffective").getAsInt());
         assertEquals(1, summary.getAsJsonObject("logs").get("errorLineCount").getAsInt());
         assertEquals(1, summary.getAsJsonObject("logs").get("warnLineCount").getAsInt());
         assertTrue(summary.getAsJsonObject("redaction").get("totalRedactions").getAsInt() >= 8);
         assertTrue(summary.getAsJsonObject("storage").has("ups"));
+    }
+
+    @Test
+    public void reportsHonestBundleTruncationOmittedEntriesAndSubCapMetadataInSummary() throws Exception {
+        // 1. Seed 13 module logs (> MAX_MODULE_LOG_FILES = 10) so module log sub-cap triggers
+        Path modRoot = Files.createDirectories(stateDir.resolve(".moduledata"));
+        for (int i = 1; i <= 13; i++) {
+            Path dir = Files.createDirectories(modRoot.resolve(String.format("extra-mod-%02d", i)));
+            Files.writeString(dir.resolve("log.txt"),
+                    "2026-11-13 21:10:00.000 INFO [extra-mod-" + i + "] - Line from module " + i + "\n",
+                    StandardCharsets.UTF_8);
+        }
+
+        // 2. Seed a large incompressible primary log so we can deterministically exercise:
+        //    (a) primaryLogTruncatedByByteCap with a small read byte cap
+        //    (b) ZIP truncation + omittedEntries with a tight maxZipBytes cap while keeping summary.json first!
+        java.util.Random rng = new java.util.Random(42L);
+        StringBuilder bigLog = new StringBuilder();
+        byte[] raw = new byte[120];
+        for (int i = 0; i < 300; i++) {
+            rng.nextBytes(raw);
+            bigLog.append("2026-11-13 21:20:00.000 INFO [bulk] - ")
+                    .append(Base64.getEncoder().encodeToString(raw))
+                    .append('\n');
+        }
+        Files.writeString(logDir.resolve("oscar.log"), bigLog.toString(), StandardCharsets.UTF_8);
+
+        OSCARServiceConfig oscarConfig = new OSCARServiceConfig();
+        oscarConfig.nodeId = "site-trunc-test";
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-11-13T22:00:00Z"), ZoneOffset.UTC);
+        SupportBundleHandler.DiagnosticPaths paths = new SupportBundleHandler.DiagnosticPaths(
+                stateDir, logDir, configFile, archiveDir, readinessMarker);
+        SupportBundleHandler handler = new SupportBundleHandler(
+                hub, oscarConfig, paths, fixedClock, LoggerFactory.getLogger(SupportBundleHandlerTest.class));
+
+        // 2a. Byte-capped primary log + clamped tailLines (requested 50000 -> effective 10000) + module sub-cap
+        byte[] subCappedZip = handler.buildBundleZip(
+                fixedClock.instant(),
+                50_000,
+                SupportBundleHandler.clampTailLines(50_000),
+                SupportBundleHandler.MAX_ZIP_BYTES,
+                4_096 // tiny 4 KiB read cap across ~60 KiB file -> fewer than 10_000 lines fit
+        );
+        Map<String, String> subCapEntries = unzipUtf8Entries(subCappedZip);
+        assertEquals("summary.json", subCapEntries.keySet().iterator().next());
+        JsonObject subSummary = JsonParser.parseString(subCapEntries.get("summary.json")).getAsJsonObject();
+        assertFalse(subSummary.get("bundleTruncated").getAsBoolean());
+        assertEquals(0, subSummary.getAsJsonArray("omittedEntries").size());
+        assertEquals(50_000, subSummary.get("tailLinesRequested").getAsInt());
+        assertEquals(SupportBundleHandler.MAX_TAIL_LINES, subSummary.get("tailLinesEffective").getAsInt());
+        assertTrue("Primary log shorter than tailLinesEffective due to byte cap must report primaryLogTruncatedByByteCap=true",
+                subSummary.get("primaryLogTruncatedByByteCap").getAsBoolean());
+        assertEquals("13 extra + 1 original lane-50 module logs = 14 available",
+                14, subSummary.get("moduleLogFilesAvailable").getAsInt());
+        assertEquals("At most MAX_MODULE_LOG_FILES (10) module logs included",
+                SupportBundleHandler.MAX_MODULE_LOG_FILES, subSummary.get("moduleLogFilesIncluded").getAsInt());
+
+        // 2b. Tight maxZipBytes budget forces omitting large incompressible backend/oscar.log while
+        //     NEVER omitting summary.json and accurately recording bundleTruncated & omittedEntries!
+        int tightBudgetBytes = 16 * 1024;
+        byte[] truncatedZip = handler.buildBundleZip(
+                fixedClock.instant(),
+                2_500,
+                2_500,
+                tightBudgetBytes,
+                SupportBundleHandler.MAX_PRIMARY_LOG_READ_BYTES
+        );
+        assertTrue("Final ZIP must stay within maxZipBytes (" + truncatedZip.length + " <= " + tightBudgetBytes + ")",
+                truncatedZip.length <= tightBudgetBytes);
+        Map<String, String> truncEntries = unzipUtf8Entries(truncatedZip);
+        assertEquals("summary.json must remain the FIRST entry even when truncated",
+                "summary.json", truncEntries.keySet().iterator().next());
+
+        JsonObject truncSummary = JsonParser.parseString(truncEntries.get("summary.json")).getAsJsonObject();
+        assertTrue("Truncated ZIP must report bundleTruncated=true",
+                truncSummary.get("bundleTruncated").getAsBoolean());
+        assertEquals(tightBudgetBytes, truncSummary.get("maxZipBytes").getAsInt());
+        var omittedJson = truncSummary.getAsJsonArray("omittedEntries");
+        assertTrue("omittedEntries must list omitted oversized entry", omittedJson.size() >= 1);
+        List<String> omittedNames = new java.util.ArrayList<>();
+        omittedJson.forEach(e -> omittedNames.add(e.getAsString()));
+        assertTrue("Large incompressible backend/oscar.log must appear in omittedEntries",
+                omittedNames.contains("backend/oscar.log"));
+        for (String omitted : omittedNames) {
+            assertFalse("Omitted entry must not exist in ZIP: " + omitted, truncEntries.containsKey(omitted));
+        }
+        long actualModLogsInZip = truncEntries.keySet().stream()
+                .filter(k -> k.startsWith("backend/module-logs/"))
+                .count();
+        assertEquals("moduleLogFilesIncluded must equal actual module logs present in final ZIP",
+                actualModLogsInZip, truncSummary.get("moduleLogFilesIncluded").getAsLong());
     }
 
     @Test

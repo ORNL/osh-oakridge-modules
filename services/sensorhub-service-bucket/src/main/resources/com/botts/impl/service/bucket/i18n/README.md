@@ -19,4 +19,4 @@ The **Bucket Storage Service** provides local filesystem-backed object storage f
 
 ## Bounded Listing &amp; Pagination
 
-Bucket object listing endpoints support bounded cursor pagination (`?prefix=&limit=&cursor=`) and return `X-OSCAR-Truncated`, `X-OSCAR-Limit`, and `X-OSCAR-Next-Cursor` headers (exposed via CORS). Unscoped full-bucket listings on high-cardinality internal buckets (`videos`, `dailyfiles`, `ocr`) are rejected with HTTP `400` so multi-year archives cannot exhaust memory.
+Bucket object listing endpoints support bounded cursor pagination (`?prefix=&limit=&cursor=`) and return `X-OSCAR-Truncated`, `X-OSCAR-Limit`, and `X-OSCAR-Next-Cursor` headers (exposed via CORS). Object downloads also include `X-OSCAR-Object-Size` with the exact uncompressed byte size so clients see accurate file sizes even behind gzip compression. Unscoped full-bucket listings on high-cardinality internal buckets (`videos`, `dailyfiles`, `ocr`) are rejected with HTTP `400` so multi-year archives cannot exhaust memory.

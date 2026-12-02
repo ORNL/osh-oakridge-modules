@@ -496,6 +496,77 @@ public class RetentionCursorTest {
     }
 
     @Test
+    public void mediaSetStoreFindsNestedDepthClipsAndTopLevelVideosWhileSkippingRetainedAndStreams() throws Exception {
+        Path root = temporaryFolder.newFolder("nested-live-clips").toPath();
+        FileSystemBucketStore bucketStore = new FileSystemBucketStore(root);
+        MediaSetStore store = new MediaSetStore(bucketStore);
+
+        Path videosDir = root.resolve("videos");
+        // Depth 2: videos/clips/<lane>/<cam>/*.mp4
+        Path depth2Cam = Files.createDirectories(videosDir.resolve("clips/lane-01/cam-02"));
+        // Depth 3: videos/clips/<site>/<lane>/<cam>/*.mp4
+        Path depth3Cam = Files.createDirectories(videosDir.resolve("clips/site-a/lane-09/cam-01"));
+        // Excluded directories that must NEVER influence oldest live clip timestamp
+        Path retainedDir = Files.createDirectories(videosDir.resolve("retained-media/v1/events/evt-old"));
+        Path streamsDir = Files.createDirectories(videosDir.resolve("streams/lane-01"));
+
+        Instant ignoredAncient = Instant.parse("2015-01-01T00:00:00Z");
+        Path retainedFakeClip = retainedDir.resolve("2015-01-01_00-00-00_ignored.mp4");
+        Path streamFakeTs = streamsDir.resolve("2015-01-01_00-00-00_live0.ts");
+        Files.write(retainedFakeClip, new byte[]{1});
+        Files.write(streamFakeTs, new byte[]{1});
+        Files.setLastModifiedTime(retainedFakeClip, java.nio.file.attribute.FileTime.from(ignoredAncient));
+        Files.setLastModifiedTime(streamFakeTs, java.nio.file.attribute.FileTime.from(ignoredAncient));
+
+        Instant depth2Ts = Instant.parse("2026-03-10T09:00:00Z");
+        Path depth2Clip = depth2Cam.resolve("2026-03-10_09-00-00_cam02.mp4");
+        Files.write(depth2Clip, new byte[]{2});
+        Files.setLastModifiedTime(depth2Clip, java.nio.file.attribute.FileTime.from(depth2Ts));
+
+        Instant depth3Ts = Instant.parse("2026-02-05T07:15:00Z");
+        Path depth3Clip = depth3Cam.resolve("2026-02-05_07-15-00_cam01.mp4");
+        Files.write(depth3Clip, new byte[]{3});
+        Files.setLastModifiedTime(depth3Clip, java.nio.file.attribute.FileTime.from(depth3Ts));
+
+        Optional<Instant> foundNested = store.findOldestLiveClipTimestamp();
+        assertTrue(foundNested.isPresent());
+        assertEquals("Depth-3 clip under videos/clips/<site>/<lane>/<cam> must be discovered while skipping retained-media/ and streams/",
+                depth3Ts, foundNested.get());
+
+        // Deleting depth-3 clip via MediaSetStore invalidates the 5-minute TTL cache immediately
+        store.deleteVideoObjectDurably("clips/site-a/lane-09/cam-01/2026-02-05_07-15-00_cam01.mp4");
+        Optional<Instant> afterDelete = store.findOldestLiveClipTimestamp();
+        assertTrue(afterDelete.isPresent());
+        assertEquals("Cache must invalidate on clip delete and advance to depth-2 clip",
+                depth2Ts, afterDelete.get());
+
+        // Top-level videos/*.mp4 older than depth-2 clip must also be discovered
+        Instant topLevelTs = Instant.parse("2026-01-20T06:00:00Z");
+        Path topLevelClip = videosDir.resolve("2026-01-20_06-00-00_top.mp4");
+        Files.write(topLevelClip, new byte[]{4});
+        Files.setLastModifiedTime(topLevelClip, java.nio.file.attribute.FileTime.from(topLevelTs));
+        store.invalidateOldestLiveClipCache();
+
+        Optional<Instant> foundTopLevel = store.findOldestLiveClipTimestamp();
+        assertTrue(foundTopLevel.isPresent());
+        assertEquals("Top-level videos/*.mp4 must be discovered", topLevelTs, foundTopLevel.get());
+    }
+
+    @Test
+    public void videoRetentionEnforcesSevenDayMinimumBoundedLookbackFloor() {
+        assertEquals(SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK,
+                VideoRetention.computeBoundedLookback(null));
+        assertEquals(SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK,
+                VideoRetention.computeBoundedLookback(Duration.ZERO));
+        assertEquals("1-day secondaryFrameRetention must be clamped up to 7-day floor",
+                Duration.ofDays(7),
+                VideoRetention.computeBoundedLookback(Duration.ofDays(1)));
+        assertEquals("45-day secondaryFrameRetention must be preserved",
+                Duration.ofDays(45),
+                VideoRetention.computeBoundedLookback(Duration.ofDays(45)));
+    }
+
+    @Test
     public void emptyRangeLessOccupancyStreamUsesKnownEarliestRange() {
         BigId rangedStream = BigId.fromLong(7, 47);
         BigId rangeLessStream = BigId.fromLong(7, 48);

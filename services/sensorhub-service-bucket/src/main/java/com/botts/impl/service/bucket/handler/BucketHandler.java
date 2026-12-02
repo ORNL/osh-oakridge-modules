@@ -10,6 +10,10 @@ import org.sensorhub.api.datastore.DataStoreException;
 
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
@@ -102,6 +106,7 @@ public class BucketHandler implements IResourceHandler {
 
         int maxLimit = highCardinality ? HIGH_CARDINALITY_MAX_LIST_LIMIT : MAX_LIST_LIMIT;
         int limit = parseListLimit(ctx.getRequest().getParameter("limit"), DEFAULT_LIST_LIMIT, maxLimit);
+        boolean envelope = parseEnvelopeFlag(ctx.getRequest().getParameter("envelope"));
         String rawCursor = ctx.getRequest().getParameter("cursor");
         String cursor = rawCursor == null ? "" : rawCursor.trim().replace('\\', '/');
         if (!cursor.isEmpty() && (cursor.indexOf('\0') >= 0 || cursor.chars().anyMatch(Character::isISOControl))) {
@@ -113,20 +118,105 @@ public class BucketHandler implements IResourceHandler {
             HttpServletResponse resp = ctx.getResponse();
             resp.setHeader("X-OSCAR-Truncated", String.valueOf(page.truncated()));
             resp.setHeader("X-OSCAR-Limit", String.valueOf(limit));
-            if (page.truncated() && page.nextCursor() != null) {
-                resp.setHeader("X-OSCAR-Next-Cursor", page.nextCursor());
+            String nextCursor = (page.truncated() && page.nextCursor() != null) ? page.nextCursor() : null;
+            String nextUrl = null;
+            if (nextCursor != null) {
+                if (isSafeHeaderValue(nextCursor)) {
+                    resp.setHeader("X-OSCAR-Next-Cursor", nextCursor);
+                }
+                nextUrl = buildNextPageUrl(ctx.getRequest().getRequestURL().toString(), prefix, nextCursor, limit, envelope);
+                if (nextUrl != null && isSafeLinkTarget(nextUrl)) {
+                    resp.setHeader("Link", "<" + nextUrl + ">; rel=\"next\"");
+                }
             }
 
             var json = ctx.getJsonWriter();
-            json.beginArray();
-            for (var obj : page.keys())
-                json.value(ctx.getResourceURL(obj));
-            json.endArray();
+            if (envelope) {
+                json.setSerializeNulls(true);
+                json.beginObject();
+                json.name("items");
+                json.beginArray();
+                for (var obj : page.keys()) {
+                    json.value(ctx.getResourceURL(obj));
+                }
+                json.endArray();
+                json.name("truncated").value(page.truncated());
+                json.name("limit").value(limit);
+                json.name("nextCursor");
+                if (nextCursor != null) {
+                    json.value(nextCursor);
+                } else {
+                    json.nullValue();
+                }
+                json.name("nextUrl");
+                if (nextUrl != null) {
+                    json.value(nextUrl);
+                } else {
+                    json.nullValue();
+                }
+                json.endObject();
+            } else {
+                json.beginArray();
+                for (var obj : page.keys()) {
+                    json.value(ctx.getResourceURL(obj));
+                }
+                json.endArray();
+            }
             json.flush();
             json.close();
         } catch (DataStoreException e) {
             throw ServiceErrors.internalError(IBucketStore.FAILED_LIST_OBJECTS);
         }
+    }
+
+    private static boolean parseEnvelopeFlag(String rawEnvelope)
+            throws com.botts.impl.service.bucket.util.InvalidRequestException {
+        if (rawEnvelope == null || rawEnvelope.isBlank()) {
+            return false;
+        }
+        String trimmed = rawEnvelope.trim();
+        if ("true".equalsIgnoreCase(trimmed) || "1".equals(trimmed)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(trimmed) || "0".equals(trimmed)) {
+            return false;
+        }
+        throw ServiceErrors.badRequest("envelope must be 'true', 'false', '1', or '0'");
+    }
+
+    private static String buildNextPageUrl(
+            String baseUrl,
+            String prefix,
+            String nextCursor,
+            int limit,
+            boolean envelope
+    ) {
+        if (baseUrl == null || baseUrl.isBlank() || !isSafeLinkTarget(baseUrl)) {
+            return null;
+        }
+        List<String> params = new ArrayList<>(4);
+        if (prefix != null && !prefix.isEmpty()) {
+            params.add("prefix=" + urlEncodeQueryValue(prefix));
+        }
+        params.add("cursor=" + urlEncodeQueryValue(nextCursor));
+        params.add("limit=" + limit);
+        if (envelope) {
+            params.add("envelope=true");
+        }
+        return baseUrl + "?" + String.join("&", params);
+    }
+
+    private static String urlEncodeQueryValue(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static boolean isSafeHeaderValue(String value) {
+        return value != null && value.indexOf('\r') < 0 && value.indexOf('\n') < 0
+                && value.chars().noneMatch(Character::isISOControl);
+    }
+
+    private static boolean isSafeLinkTarget(String url) {
+        return isSafeHeaderValue(url) && url.indexOf('<') < 0 && url.indexOf('>') < 0;
     }
 
     private static boolean isValidListingPrefix(String prefix) {
