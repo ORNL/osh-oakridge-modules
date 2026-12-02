@@ -95,18 +95,19 @@ public class AdjudicationReport extends Report {
 
         for (String laneUid : targetLanes) {
             ReportDataAggregator.AdjudicationLaneSummary summary =
-                    ReportDataAggregator.aggregateAdjudicationsForLane(module, laneUid, start, end);
+                    ReportDataAggregator.aggregateAdjudicationsForLane(
+                            module,
+                            laneUid,
+                            start,
+                            end,
+                            ReportDataAggregator.MAX_PDF_DETAIL_ROWS,
+                            false,
+                            format != ReportFormat.CSV
+                    );
             summariesByLane.put(laneUid, summary);
             grandTotalRecords += summary.totalRecords();
-
-            for (ReportDataAggregator.AdjudicationDetailRecord rec : summary.structuredRecords()) {
-                if ("COMPLETED".equalsIgnoreCase(rec.secondaryInspectionStatus())) {
-                    secondaryCompletedCount++;
-                }
-                if (ReportDataAggregator.isSpectroscopicSecondaryRecord(rec)) {
-                    spectroscopicSecondaryCount++;
-                }
-            }
+            secondaryCompletedCount += summary.secondaryCompletedCount();
+            spectroscopicSecondaryCount += summary.spectroscopicSecondaryCount();
 
             for (ReportDataAggregator.DispositionCodeSpec spec : summary.dispositionSpecs()) {
                 long c = summary.countsByCode().getOrDefault(spec.code(), 0L);

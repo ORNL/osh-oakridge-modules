@@ -23,6 +23,16 @@ public class BucketHandler implements IResourceHandler {
             "dailyfiles"
     );
 
+    public static final Set<String> HIGH_CARDINALITY_INTERNAL_BUCKETS = Set.of(
+            "videos",
+            "dailyfiles",
+            "ocr"
+    );
+
+    public static final int DEFAULT_LIST_LIMIT = 1_000;
+    public static final int MAX_LIST_LIMIT = 10_000;
+    public static final int HIGH_CARDINALITY_MAX_LIST_LIMIT = 2_000;
+
     IBucketStore bucketStore;
     IBucketService service;
 
@@ -76,17 +86,74 @@ public class BucketHandler implements IResourceHandler {
     }
 
     private void listObjects(RequestContext ctx) throws IOException {
+        String bucketName = ctx.getBucketName();
+        boolean highCardinality = HIGH_CARDINALITY_INTERNAL_BUCKETS.contains(bucketName.toLowerCase(Locale.ROOT));
+
+        String rawPrefix = ctx.getRequest().getParameter("prefix");
+        String prefix = rawPrefix == null ? "" : rawPrefix.trim().replace('\\', '/');
+        if (!prefix.isEmpty() && !isValidListingPrefix(prefix)) {
+            throw ServiceErrors.badRequest("Invalid prefix parameter");
+        }
+        if (highCardinality && prefix.isEmpty()) {
+            throw ServiceErrors.badRequest(
+                    "Unscoped listing is disabled for internal high-volume bucket '" + bucketName
+                            + "'; supply ?prefix=...&limit=... or use the dedicated query API");
+        }
+
+        int maxLimit = highCardinality ? HIGH_CARDINALITY_MAX_LIST_LIMIT : MAX_LIST_LIMIT;
+        int limit = parseListLimit(ctx.getRequest().getParameter("limit"), DEFAULT_LIST_LIMIT, maxLimit);
+        String rawCursor = ctx.getRequest().getParameter("cursor");
+        String cursor = rawCursor == null ? "" : rawCursor.trim().replace('\\', '/');
+        if (!cursor.isEmpty() && (cursor.indexOf('\0') >= 0 || cursor.chars().anyMatch(Character::isISOControl))) {
+            throw ServiceErrors.badRequest("Invalid cursor parameter");
+        }
+
         try {
-            var objects = bucketStore.listObjects(ctx.getBucketName());
+            IBucketStore.ObjectListingPage page = bucketStore.listObjectsPage(bucketName, prefix, cursor, limit);
+            HttpServletResponse resp = ctx.getResponse();
+            resp.setHeader("X-OSCAR-Truncated", String.valueOf(page.truncated()));
+            resp.setHeader("X-OSCAR-Limit", String.valueOf(limit));
+            if (page.truncated() && page.nextCursor() != null) {
+                resp.setHeader("X-OSCAR-Next-Cursor", page.nextCursor());
+            }
+
             var json = ctx.getJsonWriter();
             json.beginArray();
-            for (var obj : objects)
+            for (var obj : page.keys())
                 json.value(ctx.getResourceURL(obj));
             json.endArray();
             json.flush();
             json.close();
         } catch (DataStoreException e) {
             throw ServiceErrors.internalError(IBucketStore.FAILED_LIST_OBJECTS);
+        }
+    }
+
+    private static boolean isValidListingPrefix(String prefix) {
+        if (prefix.startsWith("/") || prefix.indexOf('\0') >= 0 || prefix.chars().anyMatch(Character::isISOControl)) {
+            return false;
+        }
+        for (String seg : prefix.split("/")) {
+            if ("..".equals(seg) || ".".equals(seg)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int parseListLimit(String rawLimit, int defaultLimit, int maxLimit)
+            throws com.botts.impl.service.bucket.util.InvalidRequestException {
+        if (rawLimit == null || rawLimit.isBlank()) {
+            return defaultLimit;
+        }
+        try {
+            int parsed = Integer.parseInt(rawLimit.trim());
+            if (parsed < 1) {
+                throw ServiceErrors.badRequest("limit must be a positive integer");
+            }
+            return Math.min(parsed, maxLimit);
+        } catch (NumberFormatException e) {
+            throw ServiceErrors.badRequest("limit must be a valid integer");
         }
     }
 

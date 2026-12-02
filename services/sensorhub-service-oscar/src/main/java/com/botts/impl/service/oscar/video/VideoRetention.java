@@ -173,6 +173,9 @@ public class VideoRetention {
 
         SlidingOccupancyQuery.QueryAction queryAction = frameCount > 0
                 ? this::decimateOccupancyVideo : this::deleteOccupancyVideo;
+        Duration boundedLookback = (secondaryFrameRetention != null && !secondaryFrameRetention.isZero())
+                ? secondaryFrameRetention
+                : SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK;
 
         retentionQuery = new SlidingOccupancyQuery(hub,
                 queryPeriod,
@@ -186,7 +189,10 @@ public class VideoRetention {
                 lateArrivalCatchUp,
                 reconciliationCatchUp,
                 reconciliationPeriod,
-                occupancyStreamRefreshPeriod);
+                occupancyStreamRefreshPeriod,
+                boundedLookback,
+                boundedLookback,
+                mediaStore::findOldestLiveClipTimestamp);
     }
 
     public synchronized void start() {

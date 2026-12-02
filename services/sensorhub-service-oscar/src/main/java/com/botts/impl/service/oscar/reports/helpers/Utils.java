@@ -30,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 public class Utils {
 
@@ -205,15 +206,19 @@ public class Utils {
                 .toArray(String[]::new);
     }
 
-    public static Iterator<ICommandStatus> queryCommandStatus(OSCARServiceModule module, String laneUID, Instant begin, Instant end) {
+    public static Stream<ICommandStatus> streamCommandStatus(OSCARServiceModule module, String laneUID, Instant begin, Instant end) {
         CommandStatusFilter.Builder statusFilter = new CommandStatusFilter.Builder()
                 .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
                 .withCommands(buildDateBoundedLaneCommandFilter(laneUID, begin, end));
         if (begin != null && end != null) {
             statusFilter.withReportTimeDuring(begin, end);
         }
-        try (var stream = module.getParentHub().getDatabaseRegistry().getFederatedDatabase()
-                .getCommandStatusStore().select(statusFilter.build())) {
+        return module.getParentHub().getDatabaseRegistry().getFederatedDatabase()
+                .getCommandStatusStore().select(statusFilter.build());
+    }
+
+    public static Iterator<ICommandStatus> queryCommandStatus(OSCARServiceModule module, String laneUID, Instant begin, Instant end) {
+        try (var stream = streamCommandStatus(module, laneUID, begin, end)) {
             return stream.toList().iterator();
         }
     }

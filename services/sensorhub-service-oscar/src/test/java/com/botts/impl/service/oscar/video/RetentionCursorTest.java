@@ -372,6 +372,130 @@ public class RetentionCursorTest {
     }
 
     @Test
+    public void boundedBootstrapLookbackClampsTenYearHistoryToThirtyDays() {
+        BigId occupancyStreamId = BigId.fromLong(7, 61);
+        Instant now = Instant.parse("2036-06-15T12:00:00Z");
+        Instant tenYearsAgo = now.minus(Duration.ofDays(3650));
+        AtomicReference<Instant> earliest = new AtomicReference<>(tenYearsAgo);
+        List<QueryWindow> windows = new ArrayList<>();
+        ISensorHub hub = recordingHub(occupancyStreamId, earliest, windows, new AtomicInteger());
+        InMemoryCursorStore cursors = new InMemoryCursorStore();
+
+        SlidingOccupancyQuery query = new SlidingOccupancyQuery(
+                hub, Duration.ofHours(1), ignored -> true, Duration.ZERO, Duration.ofHours(24),
+                cursors, () -> { }, Clock.fixed(now, ZoneOffset.UTC), Duration.ofHours(2),
+                Duration.ofHours(6), Duration.ofHours(2), Duration.ofHours(24), Duration.ofHours(24),
+                Duration.ofMinutes(15), SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK,
+                SlidingOccupancyQuery.DEFAULT_RECONCILIATION_LOOKBACK, Optional::empty);
+
+        query.runCycle();
+
+        Instant expectedFloor = now.minus(SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK);
+        assertNotNull(cursors.forward.get());
+        assertFalse("Bounded bootstrap must not scan 10-year history before the 30-day lookback floor",
+                cursors.forward.get().processedThrough().isBefore(expectedFloor));
+        assertTrue("Every forward scan window must remain on or after the 30-day lookback floor",
+                windows.stream().allMatch(w -> !w.start().isBefore(expectedFloor.minusNanos(1))));
+    }
+
+    @Test
+    public void boundedReconciliationLookbackClampsDailySweepAndWidensForOlderLiveClips() {
+        BigId occupancyStreamId = BigId.fromLong(7, 62);
+        Instant now = Instant.parse("2036-06-15T12:00:00Z");
+        Instant tenYearsAgo = now.minus(Duration.ofDays(3650));
+        AtomicReference<Instant> earliest = new AtomicReference<>(tenYearsAgo);
+        List<QueryWindow> windows = new ArrayList<>();
+        ISensorHub hub = recordingHub(occupancyStreamId, earliest, windows, new AtomicInteger());
+
+        // Case 1: No live clips older than 30d -> daily reconciliation floor stays at reconcileBefore - 30d
+        InMemoryCursorStore cursorsDefault = new InMemoryCursorStore();
+        cursorsDefault.forward.set(RetentionScanCheckpoint.at(now, now));
+        Instant safeThrough = now.minus(Duration.ofHours(2));
+        cursorsDefault.late.set(RetentionLateArrivalCheckpoint.idle(safeThrough, now).complete(now));
+        cursorsDefault.historical.set(RetentionReconciliationCheckpoint
+                .initial(safeThrough, now.minus(Duration.ofDays(2)))
+                .complete(now.minus(Duration.ofDays(2))));
+
+        SlidingOccupancyQuery boundedQuery = new SlidingOccupancyQuery(
+                hub, Duration.ofHours(1), ignored -> true, Duration.ZERO, Duration.ofHours(24),
+                cursorsDefault, () -> { }, Clock.fixed(now, ZoneOffset.UTC), Duration.ofHours(2),
+                Duration.ofHours(6), Duration.ofHours(2), Duration.ofHours(24), Duration.ofHours(24),
+                Duration.ofMinutes(15), SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK,
+                SlidingOccupancyQuery.DEFAULT_RECONCILIATION_LOOKBACK, Optional::empty);
+        boundedQuery.runCycle();
+
+        Instant expectedDefaultFloor = now.minus(SlidingOccupancyQuery.DEFAULT_RECONCILIATION_LOOKBACK);
+        assertEquals("Reconciliation sweep must start at the 30-day floor instead of 10-year datastream begin",
+                expectedDefaultFloor.minusNanos(1), cursorsDefault.historical.get().windowStart());
+        assertTrue("Reconciliation must never query 10-year history when no old live clip exists",
+                windows.stream().allMatch(w -> !w.start().isBefore(expectedDefaultFloor.minusNanos(1))));
+
+        // Case 2: A 45-day-old unreduced live clip exists -> reconciliation widens to oldestClip - 24h
+        windows.clear();
+        Instant oldClipTs = now.minus(Duration.ofDays(45));
+        InMemoryCursorStore cursorsWidened = new InMemoryCursorStore();
+        cursorsWidened.forward.set(RetentionScanCheckpoint.at(now, now));
+        cursorsWidened.late.set(RetentionLateArrivalCheckpoint.idle(safeThrough, now).complete(now));
+        cursorsWidened.historical.set(RetentionReconciliationCheckpoint
+                .initial(safeThrough, now.minus(Duration.ofDays(2)))
+                .complete(now.minus(Duration.ofDays(2))));
+
+        SlidingOccupancyQuery widenedQuery = new SlidingOccupancyQuery(
+                hub, Duration.ofHours(1), ignored -> true, Duration.ZERO, Duration.ofHours(24),
+                cursorsWidened, () -> { }, Clock.fixed(now, ZoneOffset.UTC), Duration.ofHours(2),
+                Duration.ofHours(6), Duration.ofHours(2), Duration.ofHours(24), Duration.ofHours(24),
+                Duration.ofMinutes(15), SlidingOccupancyQuery.DEFAULT_BOOTSTRAP_LOOKBACK,
+                SlidingOccupancyQuery.DEFAULT_RECONCILIATION_LOOKBACK, () -> Optional.of(oldClipTs));
+        widenedQuery.runCycle();
+
+        Instant expectedWidenedFloor = oldClipTs.minus(SlidingOccupancyQuery.LIVE_CLIP_SAFETY_MARGIN);
+        assertEquals("Live clip older than 30d must widen reconciliation floor to oldestClip - 24h",
+                expectedWidenedFloor.minusNanos(1), cursorsWidened.historical.get().windowStart());
+        assertTrue("Widened floor still remains bounded far above 10-year history",
+                expectedWidenedFloor.isAfter(tenYearsAgo));
+    }
+
+    @Test
+    public void mediaSetStoreFindsOldestLiveClipTimestampAndSkipsSymlinksAndPartials() throws Exception {
+        Path root = temporaryFolder.newFolder("oldest-live-clip").toPath();
+        FileSystemBucketStore bucketStore = new FileSystemBucketStore(root);
+        MediaSetStore store = new MediaSetStore(bucketStore);
+
+        assertTrue("Absent clips directory returns empty", store.findOldestLiveClipTimestamp().isEmpty());
+
+        Path clipsDir = root.resolve("videos").resolve("clips");
+        Path cam1 = clipsDir.resolve("cam1");
+        Path cam2 = clipsDir.resolve("cam2");
+        Files.createDirectories(cam1);
+        Files.createDirectories(cam2);
+
+        Instant newestTs = Instant.parse("2026-05-10T10:00:00Z");
+        Instant oldestTs = Instant.parse("2026-04-01T08:30:00Z");
+        Path clip1 = cam1.resolve("2026-05-10_10-00-00_cam1.mp4");
+        Path clip2 = cam2.resolve("2026-04-01_08-30-00_cam2.mp4");
+        Path partialClip = cam2.resolve("2020-01-01_00-00-00_cam2.mp4.partial-123");
+        Files.write(clip1, new byte[]{1, 2, 3});
+        Files.write(clip2, new byte[]{4, 5, 6});
+        Files.write(partialClip, new byte[]{7, 8, 9});
+        Files.setLastModifiedTime(clip1, java.nio.file.attribute.FileTime.from(newestTs));
+        Files.setLastModifiedTime(clip2, java.nio.file.attribute.FileTime.from(oldestTs));
+        Files.setLastModifiedTime(partialClip, java.nio.file.attribute.FileTime.from(Instant.parse("2020-01-01T00:00:00Z")));
+
+        // Outside file pointed to by symlink with much older timestamp must be ignored
+        Path outsideOld = temporaryFolder.newFile("outside-old.mp4").toPath();
+        Files.setLastModifiedTime(outsideOld, java.nio.file.attribute.FileTime.from(Instant.parse("2018-01-01T00:00:00Z")));
+        try {
+            Files.createSymbolicLink(cam1.resolve("2018-01-01_00-00-00_escape.mp4"), outsideOld);
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // Symlink creation unsupported on restricted Windows environments
+        }
+
+        Optional<Instant> found = store.findOldestLiveClipTimestamp();
+        assertTrue(found.isPresent());
+        assertEquals(oldestTs, found.get());
+    }
+
+    @Test
     public void emptyRangeLessOccupancyStreamUsesKnownEarliestRange() {
         BigId rangedStream = BigId.fromLong(7, 47);
         BigId rangeLessStream = BigId.fromLong(7, 48);

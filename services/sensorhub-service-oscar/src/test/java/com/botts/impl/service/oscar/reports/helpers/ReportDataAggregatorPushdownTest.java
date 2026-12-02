@@ -16,17 +16,22 @@
 package com.botts.impl.service.oscar.reports.helpers;
 
 import com.botts.impl.service.oscar.OSCARServiceModule;
+import net.opengis.swe.v20.DataBlock;
 import net.opengis.swe.v20.DataComponent;
 import org.geotools.api.filter.Filter;
 import org.junit.Test;
 import org.sensorhub.api.ISensorHub;
+import org.sensorhub.api.command.ICommandResult;
+import org.sensorhub.api.command.ICommandStatus;
 import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.data.DataStreamInfo;
 import org.sensorhub.api.data.IDataStreamInfo;
 import org.sensorhub.api.data.IObsData;
+import org.sensorhub.api.data.ObsData;
 import org.sensorhub.api.database.IDatabaseRegistry;
 import org.sensorhub.api.database.IFederatedDatabase;
 import org.sensorhub.api.database.IObsSystemDatabase;
+import org.sensorhub.api.datastore.command.ICommandStatusStore;
 import org.sensorhub.api.datastore.obs.DataStreamKey;
 import org.sensorhub.api.datastore.obs.EmptyObsStore;
 import org.sensorhub.api.datastore.obs.IDataStreamStore;
@@ -37,12 +42,15 @@ import org.sensorhub.api.system.ISystemWithDesc;
 import org.sensorhub.impl.sensor.SensorSystem;
 import org.sensorhub.impl.utils.rad.RADHelper;
 import org.sensorhub.impl.utils.rad.model.Adjudication;
+import org.sensorhub.impl.utils.rad.model.Occupancy;
 import org.sensorhub.impl.utils.rad.output.OccupancyOutput;
 import org.vast.data.TextEncodingImpl;
 
 import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -53,6 +61,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -69,17 +79,26 @@ public class ReportDataAggregatorPushdownTest {
         private final IDataStreamStore dsStore;
         private final Map<BigId, IDataStreamInfo> streams;
         private final Map<CountKey, Long> counts;
+        private final List<IObsData> streamedObservations;
+        private final List<ObsFilter> capturedSelectFilters;
         private final AtomicInteger selectCalls;
+        private final AtomicInteger countCalls;
 
         private TieredCqlTestObsStore(
                 IDataStreamStore dsStore,
                 Map<BigId, IDataStreamInfo> streams,
                 Map<CountKey, Long> counts,
-                AtomicInteger selectCalls) {
+                List<IObsData> streamedObservations,
+                List<ObsFilter> capturedSelectFilters,
+                AtomicInteger selectCalls,
+                AtomicInteger countCalls) {
             this.dsStore = dsStore;
             this.streams = streams;
             this.counts = counts;
+            this.streamedObservations = streamedObservations;
+            this.capturedSelectFilters = capturedSelectFilters;
             this.selectCalls = selectCalls;
+            this.countCalls = countCalls;
         }
 
         @Override
@@ -90,11 +109,16 @@ public class ReportDataAggregatorPushdownTest {
         @Override
         public Stream<IObsData> select(ObsFilter filter) {
             selectCalls.incrementAndGet();
+            capturedSelectFilters.add(filter);
+            if (!streamedObservations.isEmpty()) {
+                return streamedObservations.stream();
+            }
             throw new AssertionError("CQL summary-counter pushdown should not stream raw observations");
         }
 
         @Override
         public long countMatchingEntries(ObsFilter filter) {
+            countCalls.incrementAndGet();
             String cql = normalizeCql(filter.getCQLFilter());
             Collection<BigId> dsIds = filter.getDataStreamFilter() != null
                     && filter.getDataStreamFilter().getInternalIDs() != null
@@ -116,10 +140,14 @@ public class ReportDataAggregatorPushdownTest {
         final OSCARServiceModule module;
         final AtomicInteger dataStreamSelectCalls = new AtomicInteger(0);
         final AtomicInteger obsSelectCalls = new AtomicInteger(0);
+        final AtomicInteger obsCountCalls = new AtomicInteger(0);
         final Map<BigId, IDataStreamInfo> streams = new LinkedHashMap<>();
         final Map<BigId, BigId> parentBySystemId = new HashMap<>();
         final Map<BigId, String> uidBySystemId = new HashMap<>();
         final Map<CountKey, Long> counts = new HashMap<>();
+        final List<IObsData> streamedObservations = new ArrayList<>();
+        final List<ObsFilter> capturedSelectFilters = new ArrayList<>();
+        final List<ICommandStatus> commandStatuses = new ArrayList<>();
 
         Fixture() {
             IDataStreamStore dsStore = (IDataStreamStore) Proxy.newProxyInstance(
@@ -155,7 +183,16 @@ public class ReportDataAggregatorPushdownTest {
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
 
-            TieredCqlTestObsStore obsStore = new TieredCqlTestObsStore(dsStore, streams, counts, obsSelectCalls);
+            ICommandStatusStore cmdStatusStore = (ICommandStatusStore) Proxy.newProxyInstance(
+                    ICommandStatusStore.class.getClassLoader(),
+                    new Class<?>[]{ICommandStatusStore.class},
+                    (proxy, method, args) -> "select".equals(method.getName())
+                            ? commandStatuses.stream()
+                            : null);
+
+            TieredCqlTestObsStore obsStore = new TieredCqlTestObsStore(
+                    dsStore, streams, counts, streamedObservations, capturedSelectFilters,
+                    obsSelectCalls, obsCountCalls);
 
             IFederatedDatabase db = (IFederatedDatabase) Proxy.newProxyInstance(
                     IFederatedDatabase.class.getClassLoader(),
@@ -165,6 +202,7 @@ public class ReportDataAggregatorPushdownTest {
                         case "getObservationStore" -> obsStore;
                         case "getDataStreamStore" -> dsStore;
                         case "getSystemDescStore" -> sysStore;
+                        case "getCommandStatusStore" -> cmdStatusStore;
                         default -> null;
                     });
 
@@ -377,5 +415,188 @@ public class ReportDataAggregatorPushdownTest {
         assertEquals(31, sohDays.size());
         assertEquals(2, f.dataStreamSelectCalls.get());
         assertEquals(0, f.obsSelectCalls.get());
+    }
+
+    @Test
+    public void aggregateDailyEventMetricsTenYearRangeUsesSinglePassWithPhenomenonTimeBounds() {
+        Fixture f = new Fixture();
+        String lane1 = "urn:osh:system:lane:Lane1";
+        f.registerLaneWithChildRpm(BigId.fromLong(1, 10L), lane1, BigId.fromLong(1, 11L), "urn:osh:sensor:rapiscan:Lane1");
+
+        BigId occ1 = BigId.fromLong(1, 100L);
+        f.addStream(occ1, BigId.fromLong(1, 11L), "urn:osh:sensor:rapiscan:Lane1", OccupancyOutput.NAME, occupancyStruct());
+        f.setCount(occ1, null, 4L);
+
+        Instant day1 = Instant.parse("2026-01-01T12:00:00Z");
+        Instant day2 = Instant.parse("2030-07-04T08:15:00Z");
+        Instant day3 = Instant.parse("2035-12-31T23:45:00Z");
+        f.streamedObservations.add(buildOccupancyObs(occ1, day1, false, false, List.of()));
+        f.streamedObservations.add(buildOccupancyObs(occ1, day1.plusSeconds(300), true, false, List.of()));
+        f.streamedObservations.add(buildOccupancyObs(occ1, day2, true, true, List.of(Adjudication.EML_NON_THREAT_MARKER)));
+        f.streamedObservations.add(buildOccupancyObs(occ1, day3, false, true, List.of()));
+
+        Instant start = Instant.parse("2026-01-01T00:00:00Z");
+        Instant end = Instant.parse("2036-01-01T00:00:00Z");
+        Map<String, ReportDataAggregator.ObservationMetrics> days =
+                ReportDataAggregator.aggregateDailyEventMetrics(
+                        f.module, lane1, start, end, EventReportType.ALARMS_OCCUPANCIES);
+
+        assertEquals("10-year UTC range (including 2028 & 2032 leap days) spans 3652 days", 3652, days.size());
+        assertEquals("Must not execute 3,652 per-day count queries; only 1 whole-window count pre-check",
+                1, f.obsCountCalls.get());
+        assertEquals("Must execute exactly 1 range scan over [start, end]", 1, f.obsSelectCalls.get());
+        assertEquals(1, f.capturedSelectFilters.size());
+
+        ObsFilter captured = f.capturedSelectFilters.get(0);
+        assertNotNull("Filter must include resultTime range", captured.getResultTime());
+        assertEquals(start, captured.getResultTime().getMin());
+        assertEquals(end, captured.getResultTime().getMax());
+        assertNotNull("Filter must include padded phenomenonTime bounds for Parquet partition pruning",
+                captured.getPhenomenonTime());
+        assertEquals(start.minus(Duration.ofHours(24)), captured.getPhenomenonTime().getMin());
+        assertEquals(end.plus(Duration.ofHours(1)), captured.getPhenomenonTime().getMax());
+
+        ReportDataAggregator.ObservationMetrics d1 = days.get("2026-01-01");
+        assertEquals(2L, d1.totalOccupancies);
+        assertEquals(1L, d1.gammaAlarm);
+        assertEquals(0L, d1.neutronAlarm);
+        assertEquals(0L, d1.gammaNeutronAlarm);
+        assertEquals(0L, d1.emlSuppressed);
+
+        ReportDataAggregator.ObservationMetrics d2 = days.get("2030-07-04");
+        assertEquals(1L, d2.totalOccupancies);
+        assertEquals(1L, d2.gammaNeutronAlarm);
+        assertEquals(1L, d2.emlSuppressed);
+
+        ReportDataAggregator.ObservationMetrics d3 = days.get("2035-12-31");
+        assertEquals(1L, d3.totalOccupancies);
+        assertEquals(1L, d3.neutronAlarm);
+    }
+
+    @Test
+    public void aggregateAdjudicationsForLaneStreamsWithDetailCapAndPreservesExactSummaryCounts() {
+        Fixture f = new Fixture();
+        String lane1 = "urn:osh:system:lane:Lane1";
+        Instant base = Instant.parse("2026-03-01T00:00:00Z");
+
+        for (int i = 0; i < 25; i++) {
+            int code = (i % 2 == 0) ? 4 : 3;
+            List<String> isotopes = (i % 2 == 0) ? List.of("K") : List.of("I-131");
+            String secondary = (i < 10) ? "COMPLETED" : "NONE";
+            List<String> files = (i < 6) ? List.of("dailyfiles/spec-" + i + ".n42") : List.of();
+            f.commandStatuses.add(buildAdjudicationStatus(
+                    base.plusSeconds(i * 60L),
+                    "operator1",
+                    "Review #" + i,
+                    code,
+                    isotopes,
+                    secondary,
+                    files,
+                    "obs-" + i,
+                    "CONT" + i));
+        }
+
+        // PDF mode: detailRows capped at 5 (+ 1 truncation notice row), structuredRecords skipped
+        ReportDataAggregator.AdjudicationLaneSummary pdfSummary =
+                ReportDataAggregator.aggregateAdjudicationsForLane(
+                        f.module, lane1, base.minusSeconds(60), base.plusSeconds(3600), 5, true, false);
+
+        assertEquals(25L, pdfSummary.totalRecords());
+        assertEquals(Long.valueOf(13L), pdfSummary.countsByCode().get(4));
+        assertEquals(Long.valueOf(12L), pdfSummary.countsByCode().get(3));
+        assertEquals(Long.valueOf(13L), pdfSummary.isotopeCountsBySymbol().get("K"));
+        assertEquals(Long.valueOf(12L), pdfSummary.isotopeCountsBySymbol().get("I-131"));
+        assertEquals(10L, pdfSummary.secondaryCompletedCount());
+        assertEquals(6L, pdfSummary.spectroscopicSecondaryCount());
+        assertTrue(pdfSummary.detailRowsTruncated());
+        assertEquals(20L, pdfSummary.omittedDetailRowCount());
+        assertEquals("5 retained detail rows + 1 overflow notice row", 6, pdfSummary.detailRows().size());
+        assertEquals("Truncated", pdfSummary.detailRows().get(5).get("Adjudication Code"));
+        assertTrue("PDF mode must not buffer duplicate structuredRecords", pdfSummary.structuredRecords().isEmpty());
+
+        // CSV/JSON/XLSX mode: structuredRecords requested without detailRows maps
+        ReportDataAggregator.AdjudicationLaneSummary exportSummary =
+                ReportDataAggregator.aggregateAdjudicationsForLane(
+                        f.module, lane1, base.minusSeconds(60), base.plusSeconds(3600), 0, false, true);
+
+        assertEquals(25L, exportSummary.totalRecords());
+        assertFalse(exportSummary.detailRowsTruncated());
+        assertEquals(0L, exportSummary.omittedDetailRowCount());
+        assertTrue("Export mode must not buffer duplicate detailRows maps", exportSummary.detailRows().isEmpty());
+        assertEquals(25, exportSummary.structuredRecords().size());
+    }
+
+    private static IObsData buildOccupancyObs(
+            BigId dsId, Instant resultTime, boolean gammaAlarm, boolean neutronAlarm, List<String> adjudicatedIds) {
+        double sec = resultTime.toEpochMilli() / 1000.0;
+        Occupancy occ = new Occupancy.Builder()
+                .samplingTime(sec)
+                .occupancyCount(1)
+                .startTime(sec - 5.0)
+                .endTime(sec)
+                .neutronBackground(1.0)
+                .gammaAlarm(gammaAlarm)
+                .neutronAlarm(neutronAlarm)
+                .maxGammaCount(gammaAlarm ? 500 : 10)
+                .maxNeutronCount(neutronAlarm ? 20 : 1)
+                .adjudicatedIds(adjudicatedIds)
+                .videoPaths(List.of())
+                .webIdObsIds(List.of())
+                .build();
+        DataBlock block = Occupancy.fromOccupancy(occ);
+        return new ObsData.Builder()
+                .withDataStream(dsId)
+                .withPhenomenonTime(resultTime.minusSeconds(5))
+                .withResultTime(resultTime)
+                .withResult(block)
+                .build();
+    }
+
+    private static ICommandStatus buildAdjudicationStatus(
+            Instant reportTime,
+            String username,
+            String feedback,
+            int code,
+            List<String> isotopes,
+            String secondaryStatus,
+            List<String> filePaths,
+            String occupancyObsId,
+            String vehicleId) {
+        List<Object> atoms = new ArrayList<>();
+        atoms.add(username);
+        atoms.add(feedback);
+        atoms.add(code);
+        atoms.add(isotopes.size());
+        atoms.addAll(isotopes);
+        atoms.add(secondaryStatus);
+        atoms.add(filePaths.size());
+        atoms.addAll(filePaths);
+        atoms.add(occupancyObsId);
+        atoms.add(vehicleId);
+
+        DataBlock block = (DataBlock) Proxy.newProxyInstance(
+                DataBlock.class.getClassLoader(),
+                new Class<?>[]{DataBlock.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getStringValue" -> String.valueOf(atoms.get((Integer) args[0]));
+                    case "getIntValue" -> ((Number) atoms.get((Integer) args[0])).intValue();
+                    case "getAtomCount" -> atoms.size();
+                    default -> null;
+                });
+
+        ICommandResult result = (ICommandResult) Proxy.newProxyInstance(
+                ICommandResult.class.getClassLoader(),
+                new Class<?>[]{ICommandResult.class},
+                (proxy, method, args) -> "getInlineRecords".equals(method.getName()) ? List.of(block) : null);
+
+        return (ICommandStatus) Proxy.newProxyInstance(
+                ICommandStatus.class.getClassLoader(),
+                new Class<?>[]{ICommandStatus.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getReportTime" -> reportTime;
+                    case "getResult" -> result;
+                    case "getStatusCode" -> ICommandStatus.CommandStatusCode.COMPLETED;
+                    default -> null;
+                });
     }
 }
