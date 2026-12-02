@@ -83,8 +83,11 @@ public class AdjudicationReport extends Report {
         Map<String, String> inlineLaneLabels = ReportDataAggregator.resolveLaneDisplayLabels(module, targetLanes, false);
         Map<String, String> laneFriendlyNames = resolveLaneNamesOnly(module, targetLanes);
 
-        // Single-pass aggregation per lane
+        // Single-pass O(1)-heap streaming aggregation per lane with uncapped UpSet mask extraction
         Map<String, ReportDataAggregator.AdjudicationLaneSummary> summariesByLane = new LinkedHashMap<>();
+        boolean needUpSet = (format != ReportFormat.CSV);
+        ReportDataAggregator.UpSetAdjudicationMasks upSetMasks =
+                needUpSet ? new ReportDataAggregator.UpSetAdjudicationMasks() : null;
         long grandTotalRecords = 0L;
         long realAlarmCount = 0L;
         long innocentOrAutoCount = 0L;
@@ -95,14 +98,12 @@ public class AdjudicationReport extends Report {
 
         for (String laneUid : targetLanes) {
             ReportDataAggregator.AdjudicationLaneSummary summary =
-                    ReportDataAggregator.aggregateAdjudicationsForLane(
+                    ReportDataAggregator.streamAdjudicationSummaryAndUpSetMasks(
                             module,
                             laneUid,
                             start,
                             end,
-                            ReportDataAggregator.MAX_PDF_DETAIL_ROWS,
-                            false,
-                            format != ReportFormat.CSV
+                            upSetMasks
                     );
             summariesByLane.put(laneUid, summary);
             grandTotalRecords += summary.totalRecords();
@@ -132,9 +133,9 @@ public class AdjudicationReport extends Report {
 
         String scopeLine = ReportDataAggregator.buildBannerScopeSummary(module, laneUIDs);
         ReportDataAggregator.AdjudicationLaneSummary allLanesSummary = buildAllLanesSummary(targetLanes, summariesByLane);
-        ReportDataAggregator.UpSetCoOccurrenceData upSetData = (format == ReportFormat.CSV)
-                ? ReportDataAggregator.UpSetCoOccurrenceData.empty()
-                : ReportDataAggregator.aggregateUpSetCoOccurrence(module, targetLanes, start, end, summariesByLane);
+        ReportDataAggregator.UpSetCoOccurrenceData upSetData = needUpSet
+                ? ReportDataAggregator.aggregateUpSetCoOccurrenceWithMasks(module, targetLanes, start, end, upSetMasks)
+                : ReportDataAggregator.UpSetCoOccurrenceData.empty();
 
         try {
             switch (format) {

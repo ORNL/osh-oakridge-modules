@@ -19,4 +19,4 @@ El **Servicio de almacenamiento en buckets** proporciona almacenamiento de objet
 
 ## Listado acotado y paginación
 
-Los puntos de conexión de listado de objetos admiten paginación acotada por cursor (`?prefix=&limit=&cursor=`) y devuelven los encabezados `X-OSCAR-Truncated`, `X-OSCAR-Limit` y `X-OSCAR-Next-Cursor` (expuestos vía CORS). Los listados completos sin prefijo sobre buckets internos de alta cardinalidad (`videos`, `dailyfiles`, `ocr`) se rechazan con HTTP `400` para evitar el agotamiento de memoria en archivos multianuales.
+Los puntos de conexión de listado de objetos admiten paginación acotada por cursor (`?prefix=&limit=&cursor=`) y devuelven los encabezados `X-OSCAR-Truncated`, `X-OSCAR-Limit` y `X-OSCAR-Next-Cursor` (expuestos vía CORS). Las descargas de objetos también incluyen `X-OSCAR-Object-Size` con el tamaño exacto sin comprimir en bytes para conservar tamaños precisos incluso detrás de compresión gzip. Los listados completos sin prefijo sobre buckets internos de alta cardinalidad (`videos`, `dailyfiles`, `ocr`) se rechazan con HTTP `400` para evitar el agotamiento de memoria en archivos multianuales.
