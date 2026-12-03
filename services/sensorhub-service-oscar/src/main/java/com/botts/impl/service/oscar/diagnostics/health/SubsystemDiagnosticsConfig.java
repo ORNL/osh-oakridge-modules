@@ -15,7 +15,18 @@
 
 package com.botts.impl.service.oscar.diagnostics.health;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import org.sensorhub.api.config.DisplayInfo;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Configuration for OSCAR's long-term predictive subsystem health ("Status of Health")
@@ -107,6 +118,18 @@ public class SubsystemDiagnosticsConfig {
     )
     public int backfillInterBatchPauseMs = 250;
 
+    @DisplayInfo(
+            label = "Disabled Assessment Rule IDs",
+            desc = "Optional comma-separated list of Layer 1 SubsystemAssessmentRule IDs to disable at runtime (for example, oscar.builtin.gamma.diurnal-oscillation)"
+    )
+    public String disabledRuleIds = "";
+
+    @DisplayInfo(
+            label = "Assessment Rule Parameter Overrides (JSON)",
+            desc = "Optional JSON object mapping Layer 1 rule IDs to validated parameter overrides, e.g. {\"oscar.builtin.gamma.baseline-drift\":{\"longTermRampThresholdPct\":10.0}}"
+    )
+    public String ruleParameterOverridesJson = "";
+
     public int effectiveHotRingDays() {
         return Math.max(7, Math.min(365, hotRingDays));
     }
@@ -169,5 +192,94 @@ public class SubsystemDiagnosticsConfig {
 
     public int effectiveBackfillInterBatchPauseMs() {
         return Math.max(0, Math.min(10_000, backfillInterBatchPauseMs));
+    }
+
+    /**
+     * Parses {@link #disabledRuleIds} into a normalized lowercase set of disabled rule identifiers.
+     */
+    public Set<String> parseDisabledRuleIds() {
+        if (disabledRuleIds == null || disabledRuleIds.isBlank()) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (String part : disabledRuleIds.split("[,;\\s]+")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                out.add(trimmed.toLowerCase(Locale.ROOT));
+            }
+        }
+        return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
+    }
+
+    public boolean isRuleDisabled(String ruleId) {
+        if (ruleId == null || ruleId.isBlank()) {
+            return false;
+        }
+        return parseDisabledRuleIds().contains(ruleId.trim().toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Parses {@link #ruleParameterOverridesJson} into a bounded map of {@code ruleId -> (paramName -> primitive)}.
+     * Never throws on malformed or non-object JSON; invalid entries are ignored gracefully.
+     */
+    public Map<String, Map<String, Object>> parseRuleParameterOverrides() {
+        if (ruleParameterOverridesJson == null || ruleParameterOverridesJson.isBlank()) {
+            return Map.of();
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(ruleParameterOverridesJson.trim());
+            if (parsed == null || !parsed.isJsonObject()) {
+                return Map.of();
+            }
+            JsonObject root = parsed.getAsJsonObject();
+            Map<String, Map<String, Object>> result = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
+                String ruleId = entry.getKey() != null ? entry.getKey().trim() : "";
+                JsonElement val = entry.getValue();
+                if (ruleId.isEmpty() || val == null || !val.isJsonObject()) {
+                    continue;
+                }
+                Map<String, Object> params = new LinkedHashMap<>();
+                for (Map.Entry<String, JsonElement> pEntry : val.getAsJsonObject().entrySet()) {
+                    String pName = pEntry.getKey() != null ? pEntry.getKey().trim() : "";
+                    JsonElement pVal = pEntry.getValue();
+                    if (pName.isEmpty() || pVal == null || !pVal.isJsonPrimitive()) {
+                        continue;
+                    }
+                    JsonPrimitive prim = pVal.getAsJsonPrimitive();
+                    if (prim.isBoolean()) {
+                        params.put(pName, prim.getAsBoolean());
+                    } else if (prim.isNumber()) {
+                        double d = prim.getAsDouble();
+                        if (Double.isFinite(d)) {
+                            params.put(pName, d);
+                        }
+                    } else if (prim.isString()) {
+                        params.put(pName, prim.getAsString());
+                    }
+                }
+                if (!params.isEmpty()) {
+                    result.put(ruleId, Collections.unmodifiableMap(params));
+                }
+            }
+            return result.isEmpty() ? Map.of() : Collections.unmodifiableMap(result);
+        } catch (RuntimeException ignored) {
+            return Map.of();
+        }
+    }
+
+    /**
+     * Returns {@code true} if {@link #ruleParameterOverridesJson} is blank or parses cleanly as a JSON object.
+     */
+    public boolean isRuleParameterOverridesValid() {
+        if (ruleParameterOverridesJson == null || ruleParameterOverridesJson.isBlank()) {
+            return true;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(ruleParameterOverridesJson.trim());
+            return parsed != null && parsed.isJsonObject();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 }

@@ -531,6 +531,8 @@ public final class SubsystemHealthModels {
         public String operationalView;
         public String equipmentFamily;
         public String advisorId;
+        public String ruleId;
+        public String ruleVersion;
         public String state;
         public String firstSeenAt;
         public String lastSeenAt;
@@ -567,6 +569,8 @@ public final class SubsystemHealthModels {
             m.put("targetLabel", targetLabel);
             m.put("equipmentFamily", equipmentFamily);
             m.put("advisorId", advisorId);
+            m.put("ruleId", ruleId);
+            m.put("ruleVersion", ruleVersion);
             m.put("state", state);
             m.put("firstSeenAt", firstSeenAt);
             m.put("lastSeenAt", lastSeenAt);

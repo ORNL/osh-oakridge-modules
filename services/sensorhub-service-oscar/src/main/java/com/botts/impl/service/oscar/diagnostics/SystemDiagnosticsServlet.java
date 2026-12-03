@@ -219,6 +219,15 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             return;
         }
 
+        if ("/rules".equals(sub)) {
+            if (healthManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
+                return;
+            }
+            sendJson(resp, HttpServletResponse.SC_OK, healthManager.getRulesPayload());
+            return;
+        }
+
         if ("/host/trends".equals(sub)) {
             if (healthManager == null) {
                 sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");

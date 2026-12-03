@@ -152,6 +152,36 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertEquals(200, advisorsResp.status);
         assertTrue(JsonParser.parseString(advisorsResp.bodyUtf8()).getAsJsonObject().getAsJsonArray("advisors").size() >= 6);
 
+        // 3b. /rules RBAC (401 unauth, 403 federation svc, 200 interactive viewer with no-store/nosniff & full schema)
+        ResponseCapture rulesUnauth = new ResponseCapture();
+        invokeGet(servlet, "/rules", null, Map.of(), rulesUnauth);
+        assertEquals(401, rulesUnauth.status);
+
+        ResponseCapture rulesFed = new ResponseCapture();
+        invokeGet(servlet, "/rules", "svc-fed-hq", Map.of(), rulesFed);
+        assertEquals(403, rulesFed.status);
+
+        ResponseCapture rulesResp = new ResponseCapture();
+        invokeGet(servlet, "/rules", "viewer", Map.of(), rulesResp);
+        assertEquals(200, rulesResp.status);
+        assertEquals("no-store", rulesResp.headers.get("Cache-Control"));
+        assertEquals("nosniff", rulesResp.headers.get("X-Content-Type-Options"));
+        JsonObject rulesJson = JsonParser.parseString(rulesResp.bodyUtf8()).getAsJsonObject();
+        assertTrue(rulesJson.has("generatedAt"));
+        assertTrue(rulesJson.getAsJsonArray("rules").size() >= 19);
+        JsonObject firstRule = rulesJson.getAsJsonArray("rules").get(0).getAsJsonObject();
+        assertTrue(firstRule.has("ruleId"));
+        assertTrue(firstRule.has("version"));
+        assertTrue(firstRule.has("targetDtc"));
+        assertTrue(firstRule.has("priority"));
+        assertTrue(firstRule.has("enabled"));
+        assertTrue(firstRule.has("parameters"));
+        JsonObject firstParam = firstRule.getAsJsonArray("parameters").get(0).getAsJsonObject();
+        assertTrue(firstParam.has("defaultValue"));
+        assertTrue(firstParam.has("effectiveValue"));
+        assertTrue(firstParam.has("minValue"));
+        assertTrue(firstParam.has("maxValue"));
+
         // 4. Viewer forbidden on POST /acknowledge and POST /service-annotations
         ResponseCapture viewerAck = new ResponseCapture();
         invokePost(servlet, "/subsystems/" + indicatorId + "/acknowledge", "viewer",
@@ -357,11 +387,22 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         SupportBundleHandler handler = new SupportBundleHandler(
                 hub, cfg, mgr, paths, clock, LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class));
 
-        // Exercise buildSupportBundleSnapshot directly & verify JSON shape
+        // Exercise buildSupportBundleSnapshot directly & verify JSON shape including rule summary
         Map<String, Object> snap = mgr.buildSupportBundleSnapshot();
         assertEquals(1, snap.get("schemaVersion"));
         assertTrue(snap.containsKey("nationalSummary"));
         assertTrue(snap.containsKey("activeIndicators"));
+        assertTrue(snap.containsKey("rules"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> rulesSummary = (Map<String, Object>) snap.get("rules");
+        assertEquals(19, rulesSummary.get("totalRegistered"));
+        assertEquals(19, rulesSummary.get("enabledCount"));
+        assertEquals(Boolean.TRUE, rulesSummary.get("parameterOverridesValid"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> active = (List<Map<String, Object>>) snap.get("activeIndicators");
+        assertFalse(active.isEmpty());
+        assertNotNull(active.get(0).get("ruleId"));
+        assertNotNull(active.get(0).get("ruleVersion"));
         assertNotNull(handler);
     }
 

@@ -79,6 +79,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -110,6 +111,8 @@ public final class SubsystemHealthBackfillWorker {
     private static final int MAX_FAULT_TICKS_PER_HOUR = 16;
     private static final int MAX_BUSY_RETRIES_PER_BATCH = 12;
     private static final long TRAILING_EVENT_SEED_DAYS = 14L;
+    /** Months strictly older than 90 days skip 7d/24h-only second passes while keeping 100% of Pass-1 multi-year stats. */
+    private static final long SHORT_WINDOW_SECOND_PASS_DAYS = 90L;
     private static final DateTimeFormatter DUCKDB_TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT).withZone(ZoneOffset.UTC);
     private static final Pattern MONTH_KEY_PATTERN = Pattern.compile("^[0-9]{4}-[0-9]{2}$");
@@ -255,6 +258,8 @@ public final class SubsystemHealthBackfillWorker {
 
     // Package-private observability for deterministic tests
     private final List<String> processedMonthOrder = Collections.synchronizedList(new ArrayList<>());
+    private final AtomicLong gammaExcursionPassCount = new AtomicLong(0L);
+    private final AtomicLong shortWindowSecondPassCount = new AtomicLong(0L);
 
     public SubsystemHealthBackfillWorker(
             SubsystemHealthManager manager,
@@ -428,6 +433,8 @@ public final class SubsystemHealthBackfillWorker {
                     pauseRequested = false;
                     completedMonths.clear();
                     processedMonthOrder.clear();
+                    gammaExcursionPassCount.set(0L);
+                    shortWindowSecondPassCount.set(0L);
                     status.enabled = true;
                     status.newestFirst = true;
                     status.state = BackfillState.RUNNING.name();
@@ -466,6 +473,8 @@ public final class SubsystemHealthBackfillWorker {
             if (isRebuild) {
                 completedMonths.clear();
                 processedMonthOrder.clear();
+                gammaExcursionPassCount.set(0L);
+                shortWindowSecondPassCount.set(0L);
                 status.monthsCompleted = 0;
                 status.observationsScanned = 0L;
                 status.rollupsWritten = 0L;
@@ -482,6 +491,14 @@ public final class SubsystemHealthBackfillWorker {
         synchronized (processedMonthOrder) {
             return new ArrayList<>(processedMonthOrder);
         }
+    }
+
+    long getGammaExcursionPassCount() {
+        return gammaExcursionPassCount.get();
+    }
+
+    long getShortWindowSecondPassCount() {
+        return shortWindowSecondPassCount.get();
     }
 
     Set<String> getCompletedMonthsSnapshot() {
@@ -864,6 +881,8 @@ public final class SubsystemHealthBackfillWorker {
         YearMonth ym = YearMonth.parse(monthKey);
         Instant monthStart = ym.atDay(1).atStartOfDay().toInstant(ZoneOffset.UTC);
         Instant monthEnd = ym.plusMonths(1).atDay(1).atStartOfDay().toInstant(ZoneOffset.UTC);
+        boolean runShortWindowSecondPasses = !monthEnd.isBefore(
+                clock.instant().minus(Duration.ofDays(SHORT_WINDOW_SECOND_PASS_DAYS)));
 
         List<ParquetFileRef> files = archiveSource.listParquetFilesForMonth(monthKey);
         List<List<Path>> batches = buildBoundedBatches(files);
@@ -899,7 +918,8 @@ public final class SubsystemHealthBackfillWorker {
                     return null;
                 }
                 try (DuckDbSessionHandle session = DuckDbSessionCoordinator.openReadOnly(archiveSource.tieredArchiveConfig())) {
-                    processParquetBatch(session, batchFiles, monthStart, monthEnd, idBuckets, streams, acc);
+                    processParquetBatch(session, batchFiles, monthStart, monthEnd,
+                            runShortWindowSecondPasses, idBuckets, streams, acc);
                     batchDone = true;
                 } catch (SQLTransientException busy) {
                     busyAttempts++;
@@ -1126,6 +1146,7 @@ public final class SubsystemHealthBackfillWorker {
             List<Path> batchFiles,
             Instant monthStart,
             Instant monthEnd,
+            boolean runShortWindowSecondPasses,
             StreamIdBuckets allIds,
             Map<Long, StreamDescriptor> streams,
             MonthAccumulator acc
@@ -1151,14 +1172,18 @@ public final class SubsystemHealthBackfillWorker {
         }
 
         // 2. Single-pass vectorized gammaCounts + rare targeted excursion & Gamma High quick-recovery queries
+        //    Historical months strictly older than 90d skip 7d/24h-only second passes while keeping 100% of Pass-1 stats.
         GammaCountsScanResult gammaScan = GammaCountsScanResult.EMPTY;
         if (!ids.gammaCounts.isEmpty()) {
             gammaScan = queryGammaCounts(conn, parquetExpr, timeFilter, ids.gammaCounts, streams, acc);
         }
-        if (!gammaScan.excursionCandidates.isEmpty()) {
+        if (runShortWindowSecondPasses && !gammaScan.excursionCandidates.isEmpty()) {
+            gammaExcursionPassCount.incrementAndGet();
+            shortWindowSecondPassCount.incrementAndGet();
             queryGammaExcursions(conn, parquetExpr, timeFilter, gammaScan.excursionCandidates, streams, acc);
         }
-        if (!gammaScan.gammaHighDsIds.isEmpty()) {
+        if (runShortWindowSecondPasses && !gammaScan.gammaHighDsIds.isEmpty()) {
+            shortWindowSecondPassCount.incrementAndGet();
             queryGammaHighQuickRecovery(conn, parquetExpr, timeFilter, gammaScan.gammaHighDsIds,
                     gammaScan.gammaHighHours, streams, acc);
         }
@@ -1175,8 +1200,8 @@ public final class SubsystemHealthBackfillWorker {
             queryOccupancy(conn, parquetExpr, timeFilter, ids.occupancy, streams, acc, gammaAlarmTimestampsByLane);
         }
 
-        // Cross-correlate master-only neutron alarms with gamma alarms within <=5s (RF crosstalk)
-        if (!rfCandidateNeutronDsIds.isEmpty()) {
+        // Cross-correlate master-only neutron alarms with gamma alarms within <=5s (RF crosstalk; 7d-only DTC)
+        if (runShortWindowSecondPasses && !rfCandidateNeutronDsIds.isEmpty()) {
             Set<String> rfLaneUids = new HashSet<>();
             for (Long nDsId : rfCandidateNeutronDsIds) {
                 StreamDescriptor sd = streams.get(nDsId);
@@ -1192,8 +1217,10 @@ public final class SubsystemHealthBackfillWorker {
                 }
             }
             if (!rfGammaDsIds.isEmpty()) {
+                shortWindowSecondPassCount.incrementAndGet();
                 queryGammaAlarmTimestamps(conn, parquetExpr, timeFilter, rfGammaDsIds, streams, gammaAlarmTimestampsByLane);
             }
+            shortWindowSecondPassCount.incrementAndGet();
             queryMasterOnlyNeutronAlarms(conn, parquetExpr, timeFilter,
                     new ArrayList<>(rfCandidateNeutronDsIds), streams, acc, gammaAlarmTimestampsByLane);
         }
@@ -1331,6 +1358,7 @@ public final class SubsystemHealthBackfillWorker {
                 + "MIN(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_min, "
                 + "MAX(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_max, "
                 + "VAR_SAMP(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_var, "
+                + "APPROX_QUANTILE(gross, 0.10) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p10, "
                 + "APPROX_QUANTILE(gross, 0.50) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p50, "
                 + "APPROX_QUANTILE(gross, 0.95) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p95, "
                 + "COUNT(*) FILTER (WHERE st LIKE '%GAMMA HIGH%') AS gh_cnt, "
@@ -1379,18 +1407,21 @@ public final class SubsystemHealthBackfillWorker {
                     double min = rs.getDouble(6);
                     double max = rs.getDouble(7);
                     double var = getDoubleOrZero(rs, 8);
-                    p50 = getDoubleOrZero(rs, 9);
-                    double p95 = getDoubleOrZero(rs, 10);
+                    double p10 = getDoubleOrZero(rs, 9);
+                    p50 = getDoubleOrZero(rs, 10);
+                    double p95 = getDoubleOrZero(rs, 11);
                     double m2 = bgCnt > 1L ? Math.max(0.0, var * (bgCnt - 1L)) : 0.0;
                     hb.gammaAcc.merge(new OnlineWelfordAccumulator(bgCnt, mean, m2, min, max));
                     hb.mergeGammaQuantiles(bgCnt, p50, p95);
-                    if (p50 > 10.0 && min <= p50 * 0.90) {
+                    // Gate Pass-2 suppression excursion scan on p10 <= 0.90*p50 (sustained >=10% of hour suppressed),
+                    // eliminating 1-sigma Gaussian noise false triggers on healthy 1 Hz lanes.
+                    if (bgCnt >= 10L && p50 > 10.0 && p10 <= p50 * 0.90) {
                         dipCandidate = true;
                     }
                 }
 
-                int ghCnt = rs.getInt(11);
-                int glCnt = rs.getInt(12);
+                int ghCnt = rs.getInt(12);
+                int glCnt = rs.getInt(13);
                 if (ghCnt > 0) {
                     hb.gammaHighCount += ghCnt;
                     hb.addFaultTick(Instant.ofEpochSecond(hr), "GAMMA_HIGH", Severity.ADVISORY.name());
@@ -1402,7 +1433,7 @@ public final class SubsystemHealthBackfillWorker {
                     hb.addFaultTick(Instant.ofEpochSecond(hr), "GAMMA_LOW", Severity.MAINTENANCE.name());
                 }
 
-                int col = 13;
+                int col = 14;
                 long[] chCnts = new long[4];
                 double[] chMeans = new double[4];
                 boolean biCandidate = false;

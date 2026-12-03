@@ -46,6 +46,7 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Ser
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Severity;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.TamperEvent;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisorRegistry;
+import com.botts.impl.service.oscar.diagnostics.health.rule.SubsystemAssessmentRegistry;
 import com.botts.impl.system.lane.LaneSystem;
 import com.botts.impl.system.lane.mobile.MobileDetectorSystem;
 import net.opengis.swe.v20.DataBlock;
@@ -436,6 +437,7 @@ public final class SubsystemHealthManager {
     private final UpsStatusInspector upsInspector;
     private final GatewayTlsCertInspector tlsInspector;
     private final EquipmentDiagnosticAdvisorRegistry advisorRegistry;
+    private final SubsystemAssessmentRegistry ruleRegistry;
     private final Clock clock;
     private final Logger logger;
 
@@ -530,6 +532,36 @@ public final class SubsystemHealthManager {
             Logger logger,
             SubsystemHealthBackfillWorker.ArchiveSource archiveSourceOverride
     ) throws IOException {
+        this(
+                hub,
+                oscarConfig,
+                diagConfig,
+                stateDir,
+                hostInspector,
+                upsInspector,
+                tlsInspector,
+                advisorRegistry,
+                new SubsystemAssessmentRegistry(),
+                clock,
+                logger,
+                archiveSourceOverride
+        );
+    }
+
+    public SubsystemHealthManager(
+            ISensorHub hub,
+            OSCARServiceConfig oscarConfig,
+            SubsystemDiagnosticsConfig diagConfig,
+            Path stateDir,
+            HostHealthStatusInspector hostInspector,
+            UpsStatusInspector upsInspector,
+            GatewayTlsCertInspector tlsInspector,
+            EquipmentDiagnosticAdvisorRegistry advisorRegistry,
+            SubsystemAssessmentRegistry ruleRegistry,
+            Clock clock,
+            Logger logger,
+            SubsystemHealthBackfillWorker.ArchiveSource archiveSourceOverride
+    ) throws IOException {
         this.hub = hub;
         this.oscarConfig = oscarConfig;
         this.diagConfig = diagConfig != null ? diagConfig : new SubsystemDiagnosticsConfig();
@@ -539,6 +571,7 @@ public final class SubsystemHealthManager {
         this.upsInspector = Objects.requireNonNull(upsInspector, "upsInspector");
         this.tlsInspector = Objects.requireNonNull(tlsInspector, "tlsInspector");
         this.advisorRegistry = Objects.requireNonNull(advisorRegistry, "advisorRegistry");
+        this.ruleRegistry = Objects.requireNonNull(ruleRegistry, "ruleRegistry");
         this.store = new SubsystemHealthStore(stateDir, this.diagConfig.effectiveHotRingDays(), clock, this.logger);
         this.latestHostStatus = HostHealthStatus.unconfigured(clock.instant(), HostHealthStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
         this.latestUpsStatus = UpsStatus.unconfigured(clock.instant(), UpsStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
@@ -567,6 +600,10 @@ public final class SubsystemHealthManager {
 
     public EquipmentDiagnosticAdvisorRegistry getAdvisorRegistry() {
         return advisorRegistry;
+    }
+
+    public SubsystemAssessmentRegistry getRuleRegistry() {
+        return ruleRegistry;
     }
 
     public boolean isEnabled() {
@@ -668,8 +705,9 @@ public final class SubsystemHealthManager {
         store.flushDirtyRollups();
 
         long endSec = now.getEpochSecond();
+        long laneStartSec = endSec - (180L * 86_400L);
         long startSec = endSec - (30L * 86_400L);
-        Map<String, List<LaneHourRollup>> lanes = store.queryLaneRollups(startSec, endSec, null);
+        Map<String, List<LaneHourRollup>> lanes = store.queryLaneRollups(laneStartSec, endSec, null);
         Map<String, List<MobileHourRollup>> mobiles = store.queryMobileRollups(startSec, endSec, null);
         List<HostHourRollup> hostSeries = store.queryHostRollups(startSec, endSec);
 
@@ -693,6 +731,7 @@ public final class SubsystemHealthManager {
                 latestUpsStatus,
                 latestTlsStatus,
                 advisorRegistry,
+                ruleRegistry,
                 diagConfig,
                 now
         );
@@ -2527,6 +2566,14 @@ public final class SubsystemHealthManager {
         return m;
     }
 
+    public Map<String, Object> getRulesPayload() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("schemaVersion", 1);
+        m.put("generatedAt", clock.instant().toString());
+        m.put("rules", ruleRegistry.listRuleDescriptors(diagConfig));
+        return m;
+    }
+
     // =========================================================================
     // Acknowledge & Service Annotation Mutations
     // =========================================================================
@@ -2738,6 +2785,8 @@ public final class SubsystemHealthManager {
                 item.put("domain", ind.domain);
                 item.put("targetLabel", ind.targetLabel);
                 item.put("advisorId", ind.advisorId);
+                item.put("ruleId", ind.ruleId);
+                item.put("ruleVersion", ind.ruleVersion);
                 item.put("occurrenceCount", ind.occurrenceCount);
                 item.put("observedText", ind.observedText);
                 active.add(item);
@@ -2746,6 +2795,7 @@ public final class SubsystemHealthManager {
         m.put("activeIndicators", active);
         m.put("correlatedOutageGroupCount", eval.correlatedOutageGroups().size());
         m.put("mobileUnitCount", eval.mobileUnits().size());
+        m.put("rules", ruleRegistry.buildSupportBundleSummary(diagConfig));
         m.put("backfill", getBackfillStatus().toMap());
         return m;
     }
@@ -2802,9 +2852,10 @@ public final class SubsystemHealthManager {
             logger.warn("On-demand subsystem health evaluation encountered I/O error: {}", e.getMessage());
             Instant now = clock.instant();
             long endSec = now.getEpochSecond();
+            long laneStartSec = endSec - (180L * 86_400L);
             long startSec = endSec - (30L * 86_400L);
             return SubsystemHealthEvaluator.evaluate(
-                    store.queryLaneRollups(startSec, endSec, null),
+                    store.queryLaneRollups(laneStartSec, endSec, null),
                     store.queryMobileRollups(startSec, endSec, null),
                     store.queryHostRollups(startSec, endSec),
                     List.of(),
@@ -2814,6 +2865,7 @@ public final class SubsystemHealthManager {
                     latestUpsStatus,
                     latestTlsStatus,
                     advisorRegistry,
+                    ruleRegistry,
                     diagConfig,
                     now
             );

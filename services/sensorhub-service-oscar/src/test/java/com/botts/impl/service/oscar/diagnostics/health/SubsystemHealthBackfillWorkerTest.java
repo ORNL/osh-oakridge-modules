@@ -933,6 +933,165 @@ public class SubsystemHealthBackfillWorkerTest {
         assertEquals(0, rollups.get(0).bgSuppressionDipCount);
     }
 
+    @Test
+    public void gammaExcursionPassUsesBgP10GatingToSkipGaussianSingleDipAndScanSustainedSuppression() throws Exception {
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-p10");
+
+        // Part A: Healthy 1 Hz lane with 100 samples at 1000 cps + 2 isolated Gaussian dip ticks at 890 cps
+        // (min=890 <= 900, but p10=1000 > 900 -> Pass-2 queryGammaExcursions MUST NOT run!)
+        Path pqNoise = tempFolder.newFolder("p10-noise-pq").toPath();
+        Path stateNoise = tempFolder.newFolder("p10-noise-state").toPath();
+        String uidA = "urn:osh:system:lane:p10-noise";
+        Map<Long, StreamDescriptor> streamsA = Map.of(
+                6001L, new StreamDescriptor(6001L, "gammaCounts", TargetType.LANE_RPM,
+                        uidA, "P10Noise", "RAPISCAN_RPM", "Rapiscan", "", "1.0")
+        );
+        Map<String, List<RawObsRow>> rowsA = new LinkedHashMap<>();
+        Instant hrA = Instant.parse("2026-12-02T10:00:00Z");
+        for (int s = 0; s < 100; s++) {
+            Instant t = hrA.plusSeconds(s);
+            int g = (s == 10 || s == 50) ? 890 : 1000;
+            addRow(rowsA, 6001L, t, gammaJson(t, "Background", g, g / 4, g / 4, g / 4, g - 3 * (g / 4)));
+        }
+        SubsystemDiagnosticsConfig cfgA = new SubsystemDiagnosticsConfig();
+        cfgA.backfillInitialDelaySeconds = 0;
+        cfgA.backfillInterBatchPauseMs = 0;
+        SubsystemHealthManager mgrA = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfgA, stateNoise,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                new DirectoryParquetArchiveSource(streamsA, writeParquetFilesByMonth(pqNoise, rowsA))
+        );
+        assertEquals(BackfillState.COMPLETED.name(), mgrA.getBackfillWorker().runPassSynchronously(false).state);
+        assertEquals("Isolated dip with p10 > 0.90*p50 must NOT trigger Pass-2 queryGammaExcursions",
+                0L, mgrA.getBackfillWorker().getGammaExcursionPassCount());
+
+        // Part B: Genuine suppressed hour (80 samples at 1000 cps + 20 suppressed samples at 850 cps -> p10=850 <= 900)
+        // Pass-2 queryGammaExcursions MUST execute and record exact 20 dips!
+        Path pqDip = tempFolder.newFolder("p10-dip-pq").toPath();
+        Path stateDip = tempFolder.newFolder("p10-dip-state").toPath();
+        String uidB = "urn:osh:system:lane:p10-dip";
+        Map<Long, StreamDescriptor> streamsB = Map.of(
+                6002L, new StreamDescriptor(6002L, "gammaCounts", TargetType.LANE_RPM,
+                        uidB, "P10Dip", "RAPISCAN_RPM", "Rapiscan", "", "1.0")
+        );
+        Map<String, List<RawObsRow>> rowsB = new LinkedHashMap<>();
+        for (int s = 0; s < 100; s++) {
+            Instant t = hrA.plusSeconds(s);
+            int g = (s < 20) ? 850 : 1000;
+            addRow(rowsB, 6002L, t, gammaJson(t, "Background", g, g / 4, g / 4, g / 4, g - 3 * (g / 4)));
+        }
+        SubsystemHealthManager mgrB = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfgA, stateDip,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                new DirectoryParquetArchiveSource(streamsB, writeParquetFilesByMonth(pqDip, rowsB))
+        );
+        assertEquals(BackfillState.COMPLETED.name(), mgrB.getBackfillWorker().runPassSynchronously(false).state);
+        assertEquals("Sustained suppression hour (p10 <= 0.90*p50) must trigger Pass-2 queryGammaExcursions",
+                1L, mgrB.getBackfillWorker().getGammaExcursionPassCount());
+        List<LaneHourRollup> rollupsB = mgrB.getStore().queryLaneRollups(
+                hrA.getEpochSecond() - 3600L, hrA.getEpochSecond() + 3600L, uidB).get(uidB);
+        assertNotNull(rollupsB);
+        assertEquals(1, rollupsB.size());
+        assertEquals(20, rollupsB.get(0).bgSuppressionDipCount);
+    }
+
+    @Test
+    public void historicalMonthsOlderThan90DaysSkipShortWindowSecondPassesWhilePreservingMultiYearStats() throws Exception {
+        // Clock is 2026-12-03 -> archive month 2026-06 ended > 150 days ago (> 90 days)
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path pqRoot = tempFolder.newFolder("old-month-pq").toPath();
+        Path stateDir = tempFolder.newFolder("old-month-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-old");
+
+        String uid = "urn:osh:system:lane:hist-01";
+        Map<Long, StreamDescriptor> streams = new LinkedHashMap<>();
+        streams.put(7001L, new StreamDescriptor(7001L, "gammaCounts", TargetType.LANE_RPM,
+                uid, "Hist01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+        streams.put(7002L, new StreamDescriptor(7002L, "neutronCounts", TargetType.LANE_RPM,
+                uid, "Hist01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+        streams.put(7003L, new StreamDescriptor(7003L, "occupancy", TargetType.LANE_SYSTEM,
+                uid, "Hist01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+        streams.put(7004L, new StreamDescriptor(7004L, "vehicleOcr", TargetType.LANE_SYSTEM,
+                uid, "Hist01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+
+        Map<String, List<RawObsRow>> rowsByMonth = new LinkedHashMap<>();
+        Instant oldHr = Instant.parse("2026-06-15T10:00:00Z");
+        // Include sustained suppression dips, Gamma High faults, AND master-only neutron alarms
+        // that would trigger Pass-2 queries on recent months — all must be skipped for >90d historical months!
+        for (int s = 0; s < 40; s++) {
+            Instant t = oldHr.plusSeconds(s * 10L);
+            if (s == 1) {
+                addRow(rowsByMonth, 7001L, t, gammaJson(t, "Fault - Gamma High", 600, 150, 150, 150, 150));
+            } else if (s < 12) {
+                addRow(rowsByMonth, 7001L, t, gammaJson(t, "Background", 800, 200, 200, 200, 200));
+            } else {
+                addRow(rowsByMonth, 7001L, t, gammaJson(t, "Background", 1000, 250, 250, 250, 250));
+            }
+            if (s == 5) {
+                addRow(rowsByMonth, 7002L, t, neutronJson(t, "Alarm", 12, 6, 6, 0, 0));
+            } else {
+                addRow(rowsByMonth, 7002L, t, neutronJson(t, "Background", 2, 1, 0, 1, 0));
+            }
+        }
+        addRow(rowsByMonth, 7003L, oldHr.plusSeconds(52),
+                occupancyJson(oldHr.plusSeconds(45), oldHr.plusSeconds(52), 1800.0, 2.0, true, false, 7));
+        addRow(rowsByMonth, 7004L, oldHr.plusSeconds(55),
+                "{\"sampleTime\":\"" + oldHr.plusSeconds(55) + "\",\"value\":\"MSCU7654321\",\"normalizedValue\":\"MSCU7654321\",\"confidence\":0.91}");
+
+        SubsystemDiagnosticsConfig cfg = new SubsystemDiagnosticsConfig();
+        cfg.backfillInitialDelaySeconds = 0;
+        cfg.backfillInterBatchPauseMs = 0;
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfg, stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                new DirectoryParquetArchiveSource(streams, writeParquetFilesByMonth(pqRoot, rowsByMonth))
+        );
+
+        BackfillStatus done = mgr.getBackfillWorker().runPassSynchronously(false);
+        assertEquals(BackfillState.COMPLETED.name(), done.state);
+        assertEquals("Historical month >90d must execute ZERO short-window second passes",
+                0L, mgr.getBackfillWorker().getShortWindowSecondPassCount());
+        assertEquals("Historical month >90d must execute ZERO Pass-2 excursion queries",
+                0L, mgr.getBackfillWorker().getGammaExcursionPassCount());
+
+        // Multi-year Pass-1 stats must still be 100% preserved!
+        List<LaneHourRollup> rollups = mgr.getStore().queryLaneRollups(
+                oldHr.getEpochSecond() - 3600L, oldHr.getEpochSecond() + 3600L, uid).get(uid);
+        assertNotNull(rollups);
+        assertEquals(1, rollups.size());
+        LaneHourRollup r = rollups.get(0);
+        assertEquals(39L, r.gammaSampleCount);
+        assertTrue("Preserved gammaBgMean", r.gammaBgMean > 900.0 && r.gammaBgMean < 960.0);
+        assertTrue("Preserved gammaBgP50", r.gammaBgP50 >= 990.0);
+        assertTrue("Preserved gammaBgP95", r.gammaBgP95 >= 990.0);
+        assertNotNull("Preserved 4-channel gamma means", r.gammaChannelMeans);
+        assertEquals(1, r.gammaHighCount);
+        assertEquals(39L, r.neutronSampleCount);
+        assertEquals(2.0, r.neutronBgMean, 0.01);
+        assertEquals(1, r.occupancyCount);
+        assertEquals(1, r.gammaAlarmCount);
+        assertEquals(1, r.ocrAttemptCount);
+        assertEquals(1, r.ocrSuccessCount);
+    }
+
     // =========================================================================
     // Test Helpers (Real DuckDB Parquet V2 Writer & Servlet Stubs)
     // =========================================================================

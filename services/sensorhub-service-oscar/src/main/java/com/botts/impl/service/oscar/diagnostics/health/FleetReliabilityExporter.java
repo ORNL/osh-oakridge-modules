@@ -223,6 +223,7 @@ public final class FleetReliabilityExporter {
         List<Map<String, Object>> portalModels = aggregatePortalModels(laneRollups, indicators, annotations);
         List<Map<String, Object>> mobileModels = aggregateMobileModels(mobileRollups, indicators);
         Map<String, Object> hostAndPowerProfile = aggregateHostProfile(hostRollups, indicators);
+        List<Map<String, Object>> ruleProvenance = aggregateRuleProvenance(indicators);
 
         Map<String, Object> privacyAttestation = new LinkedHashMap<>();
         privacyAttestation.put("allowlistSerialized", true);
@@ -242,6 +243,7 @@ public final class FleetReliabilityExporter {
         exportPayload.put("portalModels", portalModels);
         exportPayload.put("mobileModels", mobileModels);
         exportPayload.put("hostAndPowerProfile", hostAndPowerProfile);
+        exportPayload.put("ruleProvenance", ruleProvenance);
 
         PrivacyChecklist checklist = verifyPrivacyGate(exportPayload, sensitiveContext);
         return new ExportPreview(SCHEMA_VERSION, checklist, exportPayload);
@@ -563,6 +565,85 @@ public final class FleetReliabilityExporter {
         m.put("upsOutageCount", outages);
         m.put("hostDtcCountsByCode", hostDtcCounts);
         return m;
+    }
+
+    /**
+     * Builds an anonymous, allowlist-sanitized rule provenance table mapping each fired
+     * {@code (dtcCode, ruleId, ruleVersion)} tuple to its indicator count without exposing any
+     * site, lane, hostname, or operator identity.
+     */
+    private static List<Map<String, Object>> aggregateRuleProvenance(Collection<DiagnosticIndicator> indicators) {
+        if (indicators == null || indicators.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, String[]> partsByKey = new LinkedHashMap<>();
+        for (DiagnosticIndicator ind : indicators) {
+            if (ind == null) {
+                continue;
+            }
+            String dtc = sanitizeEnumToken(ind.dtcCode, "UNKNOWN");
+            String ruleId = sanitizeRuleId(ind.ruleId);
+            String ruleVersion = sanitizeRuleVersion(ind.ruleVersion);
+            String key = dtc + "|" + ruleId + "|" + ruleVersion;
+            counts.merge(key, 1, Integer::sum);
+            partsByKey.putIfAbsent(key, new String[]{dtc, ruleId, ruleVersion});
+        }
+        List<String> sortedKeys = new ArrayList<>(counts.keySet());
+        Collections.sort(sortedKeys);
+        List<Map<String, Object>> out = new ArrayList<>(sortedKeys.size());
+        for (String key : sortedKeys) {
+            String[] parts = partsByKey.get(key);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("dtcCode", parts[0]);
+            item.put("ruleId", parts[1]);
+            item.put("ruleVersion", parts[2]);
+            item.put("indicatorCount", counts.get(key));
+            out.add(item);
+        }
+        return out;
+    }
+
+    private static String sanitizeRuleId(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "oscar.builtin.unspecified";
+        }
+        String clean = raw.trim().replaceAll("[^A-Za-z0-9._-]", "");
+        if (clean.length() > 96) {
+            clean = clean.substring(0, 96);
+        }
+        if (clean.isEmpty()) {
+            return "oscar.builtin.unspecified";
+        }
+        if (URL_OR_HOST_PATTERN.matcher(clean).find()) {
+            clean = clean.replace('.', '_');
+        }
+        if (URN_PATTERN.matcher(clean).find()
+                || IPV4_PATTERN.matcher(clean).find()
+                || IPV6_PATTERN.matcher(clean).find()
+                || MAC_PATTERN.matcher(clean).find()
+                || URL_OR_HOST_PATTERN.matcher(clean).find()
+                || ISO_CONTAINER_PATTERN.matcher(clean).find()
+                || MEDIA_OR_PATH_PATTERN.matcher(clean).find()) {
+            return "custom.redacted";
+        }
+        return clean;
+    }
+
+    private static String sanitizeRuleVersion(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "4.1.0";
+        }
+        String clean = raw.trim().replaceAll("[^A-Za-z0-9._+-]", "");
+        if (clean.length() > 32) {
+            clean = clean.substring(0, 32);
+        }
+        if (clean.isEmpty()
+                || IPV4_PATTERN.matcher(clean).find()
+                || URL_OR_HOST_PATTERN.matcher(clean).find()) {
+            return "unknown";
+        }
+        return clean;
     }
 
     private static String bucketizeLaneCount(int count) {

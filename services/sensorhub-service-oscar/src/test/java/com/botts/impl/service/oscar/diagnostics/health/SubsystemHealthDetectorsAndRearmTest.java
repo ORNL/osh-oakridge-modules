@@ -1007,6 +1007,131 @@ public class SubsystemHealthDetectorsAndRearmTest {
                 findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-n-burst"));
     }
 
+    @Test
+    public void configOrRebootFiltersSimultaneousSiteRolloverWhilePreservingIsolatedResetAndSg2MaskDrop() {
+        long endHour = NOW.getEpochSecond();
+        long rolloverHour = endHour - (12L * 3600L);
+        long isolatedHour = endHour - (6L * 3600L);
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 4 lanes all reset in the exact same UTC hour (e.g., local-timezone midnight rollover or planned site restart)
+        for (int idx = 1; idx <= 4; idx++) {
+            String uid = "lane-roll-" + idx;
+            String label = "LaneRoll" + idx;
+            List<LaneHourRollup> list = new ArrayList<>();
+            for (int h = 48; h >= 0; h--) {
+                long ts = endHour - (h * 3600L);
+                LaneHourRollup r = nominalLaneHour(uid, label, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                if (ts == rolloverHour) {
+                    r.unexpectedPowerCycleCount = 1; // Site-wide simultaneous 4-lane rollover -> must be filtered!
+                    if (idx == 3) {
+                        r.detectorDisabledMaskChanged = 1; // SG2 mask drop during rollover hour -> MUST survive!
+                        r.latestDetectorMask = "1110";
+                    }
+                    if (idx == 4) {
+                        r.setupConfigChangeCount = 1; // Setup change during rollover hour -> MUST survive!
+                        r.setupChangeSummary = "nSigma 7.00->9.00";
+                    }
+                }
+                if (idx == 2 && ts == isolatedHour) {
+                    r.unexpectedPowerCycleCount = 1; // Isolated single-lane reset -> MUST fire!
+                }
+                list.add(r);
+            }
+            lanes.put(uid, list);
+        }
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertNull("Lane with ONLY simultaneous >=3-lane rollover must NOT fire DIAG-CONFIG-OR-REBOOT",
+                findDtc(res, DtcCode.DIAG_CONFIG_OR_REBOOT, "lane-roll-1"));
+
+        DiagnosticIndicator isolated = findDtc(res, DtcCode.DIAG_CONFIG_OR_REBOOT, "lane-roll-2");
+        assertNotNull("Isolated single-lane reset must still fire DIAG-CONFIG-OR-REBOOT", isolated);
+        assertEquals(Severity.ADVISORY.name(), isolated.severity);
+
+        DiagnosticIndicator sg2Drop = findDtc(res, DtcCode.DIAG_CONFIG_OR_REBOOT, "lane-roll-3");
+        assertNotNull("SG2 detector mask drop must still fire even during rollover hour", sg2Drop);
+        assertEquals(Severity.MAINTENANCE.name(), sg2Drop.severity);
+        assertTrue(sg2Drop.observedText.contains("1110"));
+
+        DiagnosticIndicator cfgEdit = findDtc(res, DtcCode.DIAG_CONFIG_OR_REBOOT, "lane-roll-4");
+        assertNotNull("Setup parameter change must still fire even during rollover hour", cfgEdit);
+        assertTrue(cfgEdit.observedText.contains("nSigma"));
+    }
+
+    @Test
+    public void gammaDriftDetectsGradual90DayMonotonicPmtAgingRampAndRejectsNoisyOscillation() {
+        long endHour = NOW.getEpochSecond();
+        int totalDays = 90;
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 5 stable peer lanes (~1000 cps with shared seasonal wave + shared 3h rainstorm on day 45)
+        for (int p = 1; p <= 5; p++) {
+            String uid = "lane-peer-" + p;
+            List<LaneHourRollup> list = new ArrayList<>();
+            for (int d = totalDays - 1; d >= 0; d--) {
+                double seasonal = 1.0 + 0.03 * Math.sin((2.0 * Math.PI * d) / 60.0);
+                for (int hr = 0; hr < 24; hr += 4) { // 6 clean samples/day across 90 days
+                    long ts = endHour - (d * 86_400L) - ((20L - hr) * 3600L);
+                    double g = 1000.0 * seasonal;
+                    if (d == 45 && hr == 8) {
+                        g *= 1.25; // Rainfall washout peak
+                    }
+                    list.add(nominalLaneHour(uid, "Peer" + p, "RAPISCAN_RPM", ts, g, 1.4));
+                }
+            }
+            lanes.put(uid, list);
+        }
+
+        // Lane 4: Gradual 90-day monotonic -10.5% PMT aging ramp (far below 14-day 15% step threshold!)
+        List<LaneHourRollup> rampLane = new ArrayList<>();
+        // Lane 5: Severe 90-day monotonic -18% PMT aging ramp -> escalates to MAINTENANCE
+        List<LaneHourRollup> severeRampLane = new ArrayList<>();
+        // Lane 6: Noisy non-monotonic oscillation swinging +-12% across fortnights -> must NOT fire!
+        List<LaneHourRollup> noisyLane = new ArrayList<>();
+
+        for (int d = totalDays - 1; d >= 0; d--) {
+            double progress = (double) (totalDays - 1 - d) / (double) (totalDays - 1); // 0.0 at earliest -> 1.0 at latest
+            double seasonal = 1.0 + 0.03 * Math.sin((2.0 * Math.PI * d) / 60.0);
+            int fortnightIdx = (totalDays - 1 - d) / 14;
+            double noisyMult = switch (fortnightIdx % 4) {
+                case 0 -> 1.08;
+                case 1 -> 0.90;
+                case 2 -> 1.09;
+                default -> 0.92;
+            };
+            for (int hr = 0; hr < 24; hr += 4) {
+                long ts = endHour - (d * 86_400L) - ((20L - hr) * 3600L);
+                double rainMult = (d == 45 && hr == 8) ? 1.25 : 1.0;
+                double gRamp = 1000.0 * seasonal * (1.0 - 0.105 * progress) * rainMult;
+                double gSevere = 1000.0 * seasonal * (1.0 - 0.180 * progress) * rainMult;
+                double gNoisy = 1000.0 * seasonal * noisyMult * rainMult;
+                rampLane.add(nominalLaneHour("lane-ramp-10", "Ramp10", "RAPISCAN_RPM", ts, gRamp, 1.4));
+                severeRampLane.add(nominalLaneHour("lane-ramp-18", "Ramp18", "RAPISCAN_RPM", ts, gSevere, 1.4));
+                noisyLane.add(nominalLaneHour("lane-noisy", "NoisyLane", "RAPISCAN_RPM", ts, gNoisy, 1.4));
+            }
+        }
+        lanes.put("lane-ramp-10", rampLane);
+        lanes.put("lane-ramp-18", severeRampLane);
+        lanes.put("lane-noisy", noisyLane);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+
+        DiagnosticIndicator advRamp = findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-ramp-10");
+        assertNotNull("Gradual 90d monotonic -10.5% ramp must trigger DIAG-GAMMA-DRIFT", advRamp);
+        assertEquals(Severity.ADVISORY.name(), advRamp.severity);
+        assertTrue(advRamp.observedText.contains("PMT/HV aging drift"));
+
+        DiagnosticIndicator maintRamp = findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-ramp-18");
+        assertNotNull("Severe 90d monotonic -18% ramp must trigger MAINTENANCE DIAG-GAMMA-DRIFT", maintRamp);
+        assertEquals(Severity.MAINTENANCE.name(), maintRamp.severity);
+
+        assertNull("Non-monotonic noisy oscillation must NOT false-fire long-term DIAG-GAMMA-DRIFT",
+                findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-noisy"));
+        assertNull("Stable peer lane must NOT trigger DIAG-GAMMA-DRIFT",
+                findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-peer-1"));
+    }
+
     private static EvaluationResult evaluate(
             Map<String, List<LaneHourRollup>> lanes,
             Map<String, List<MobileHourRollup>> mobiles,
