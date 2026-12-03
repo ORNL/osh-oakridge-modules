@@ -215,6 +215,22 @@ public class VehicleIncidentAggregatorTest {
         assertFalse(VehicleIncidentAggregator.supportsResultTextPushdown(
                 spec("---", VehicleIncidentAggregator.MatchMode.EQUALS)));
         assertFalse(VehicleIncidentAggregator.supportsResultTextPushdown(null));
+
+        assertTrue(VehicleIncidentAggregator.supportsNonEmptyJsonFieldPushdown(
+                spec("", VehicleIncidentAggregator.MatchMode.IS_NOT_EMPTY)));
+        assertTrue(VehicleIncidentAggregator.supportsNonEmptyJsonFieldPushdown(
+                spec("MSCU1234565", VehicleIncidentAggregator.MatchMode.IS_NOT_EMPTY)));
+        assertFalse(VehicleIncidentAggregator.supportsNonEmptyJsonFieldPushdown(
+                spec("MSCU1234565", VehicleIncidentAggregator.MatchMode.EQUALS)));
+        assertFalse(VehicleIncidentAggregator.supportsNonEmptyJsonFieldPushdown(
+                spec("", VehicleIncidentAggregator.MatchMode.IS_EMPTY)));
+        assertFalse(VehicleIncidentAggregator.supportsNonEmptyJsonFieldPushdown(null));
+
+        assertEquals(0, VehicleIncidentAggregator.computeNonEmptyAdjudicationRowCap(0));
+        assertEquals(66, VehicleIncidentAggregator.computeNonEmptyAdjudicationRowCap(2));
+        assertEquals(100, VehicleIncidentAggregator.computeNonEmptyAdjudicationRowCap(25));
+        assertEquals(4_000, VehicleIncidentAggregator.computeNonEmptyAdjudicationRowCap(1_000));
+        assertEquals(5_000, VehicleIncidentAggregator.computeNonEmptyAdjudicationRowCap(2_000));
     }
 
     @Test
