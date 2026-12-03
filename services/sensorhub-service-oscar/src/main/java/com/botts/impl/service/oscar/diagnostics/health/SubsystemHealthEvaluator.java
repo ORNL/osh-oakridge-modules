@@ -250,6 +250,10 @@ public final class SubsystemHealthEvaluator {
         // ---------------------------------------------------------------------
         Map<String, TriggeredAssessment> triggered = assessmentRegistry.evaluateAll(ctx, cfg);
 
+        // Enforce post-resolvedAt cutoff so pre-resolution history cannot immediately
+        // re-arm an operator-resolved indicator back to ACTIVE.
+        triggered = applyPostResolutionCutoff(triggered, prevMap, ctx, assessmentRegistry, cfg, window7dStart);
+
         // Build active weather banner notice if DIAG-WEATHER-RAINFALL fired within trailing 6h
         WeatherNotice activeWeatherNotice = null;
         if (rainAffectedLanes > 0 && latestRainHourSec >= nowSec - (6L * 3600L)) {
@@ -3412,6 +3416,347 @@ public final class SubsystemHealthEvaluator {
     }
 
     // =========================================================================
+    // Post-Resolution Cutoff (RESOLVE)
+    // =========================================================================
+    private static Map<String, TriggeredAssessment> applyPostResolutionCutoff(
+            Map<String, TriggeredAssessment> triggered,
+            Map<String, DiagnosticIndicator> prevMap,
+            AssessmentContext ctx,
+            SubsystemAssessmentRegistry assessmentRegistry,
+            SubsystemDiagnosticsConfig cfg,
+            long window7dStart
+    ) {
+        if (triggered == null || triggered.isEmpty() || prevMap == null || prevMap.isEmpty()) {
+            return triggered;
+        }
+        List<String> toRemove = null;
+        Map<String, TriggeredAssessment> toReplace = null;
+
+        for (Map.Entry<String, TriggeredAssessment> entry : triggered.entrySet()) {
+            String key = entry.getKey();
+            DiagnosticIndicator prev = prevMap.get(key);
+            if (prev == null || !IndicatorState.RESOLVED.name().equals(prev.state)) {
+                continue;
+            }
+            Instant resolvedAt = parseInstantOrNull(prev.resolvedAt);
+            if (resolvedAt == null) {
+                continue;
+            }
+            TriggeredAssessment trig = entry.getValue();
+            AssessmentContext postCtx = buildPostResolutionContext(ctx, trig, resolvedAt, window7dStart);
+            Optional<TriggeredAssessment> postMatch = assessmentRegistry.evaluateRuleForKey(
+                    trig.ruleId(), key, postCtx, cfg);
+            if (postMatch.isEmpty()) {
+                if (toRemove == null) {
+                    toRemove = new ArrayList<>();
+                }
+                toRemove.add(key);
+            } else {
+                if (toReplace == null) {
+                    toReplace = new LinkedHashMap<>();
+                }
+                toReplace.put(key, postMatch.get());
+            }
+        }
+
+        if (toRemove == null && toReplace == null) {
+            return triggered;
+        }
+        Map<String, TriggeredAssessment> updated = new LinkedHashMap<>(triggered);
+        if (toRemove != null) {
+            for (String key : toRemove) {
+                updated.remove(key);
+            }
+        }
+        if (toReplace != null) {
+            updated.putAll(toReplace);
+        }
+        return updated;
+    }
+
+    private static AssessmentContext buildPostResolutionContext(
+            AssessmentContext ctx,
+            TriggeredAssessment trig,
+            Instant resolvedAt,
+            long window7dStart
+    ) {
+        String targetUid = trig.targetUid();
+        DiagnosticDomain domain = trig.code().domain();
+        SubsystemType subsystemType = trig.code().subsystemType();
+        long cutoffHourSec = resolvedAt.getNano() > 0
+                ? resolvedAt.getEpochSecond() + 1L
+                : resolvedAt.getEpochSecond();
+        long resolvedAtMs = resolvedAt.toEpochMilli();
+
+        Map<String, List<LaneHourRollup>> lanes = ctx.laneRollupsByUid();
+        Map<String, List<MobileHourRollup>> mobiles = ctx.mobileRollupsByUid();
+        List<HostHourRollup> hostRollups = ctx.hostRollups();
+        List<DisconnectEvent> disconnects = ctx.disconnectEvents();
+        List<TamperEvent> tampers = ctx.tamperEvents();
+        Map<String, Set<Long>> rainfallByLane = ctx.rainfallHoursByLane();
+        List<CorrelatedOutageGroup> outageGroups = ctx.correlatedOutageGroups();
+        HostHealthStatus hostSnap = ctx.hostSnapshot();
+        UpsStatus upsSnap = ctx.upsSnapshot();
+        GatewayTlsStatus tlsSnap = ctx.tlsStatus();
+        Double projectedDaysTo85 = ctx.projectedDaysTo85PctDisk();
+
+        if ("site:weather".equals(targetUid)) {
+            rainfallByLane = filterAllRainfallHoursFrom(rainfallByLane, cutoffHourSec);
+        } else if ("site:power".equals(targetUid)) {
+            lanes = filterAllLaneRollupsFrom(lanes, cutoffHourSec);
+            disconnects = filterDisconnectEventsAfter(disconnects, null, resolvedAtMs);
+            tampers = filterTamperEventsAfter(tampers, null, resolvedAtMs);
+        } else if ("site:network".equals(targetUid) || domain == DiagnosticDomain.NETWORK) {
+            disconnects = filterDisconnectEventsAfter(disconnects, null, resolvedAtMs);
+            outageGroups = detectCorrelatedOutages(disconnects, window7dStart * 1000L);
+            hostRollups = filterHostRollupsFrom(hostRollups, cutoffHourSec);
+            hostSnap = isSnapshotStrictlyAfter(hostSnap != null ? hostSnap.updatedAt() : null, resolvedAt)
+                    ? hostSnap : null;
+        } else if (targetUid.startsWith("host:") || domain == DiagnosticDomain.HOST) {
+            hostRollups = filterHostRollupsFrom(hostRollups, cutoffHourSec);
+            hostSnap = isSnapshotStrictlyAfter(hostSnap != null ? hostSnap.updatedAt() : null, resolvedAt)
+                    ? hostSnap : null;
+            upsSnap = isSnapshotStrictlyAfter(upsSnap != null ? upsSnap.updatedAt() : null, resolvedAt)
+                    ? upsSnap : null;
+            tlsSnap = ctx.evaluatedAt().isAfter(resolvedAt.plusSeconds(3600L)) ? tlsSnap : null;
+            projectedDaysTo85 = computeProjectedDaysTo85PctDisk(hostRollups, hostSnap);
+        } else if (mobiles.containsKey(targetUid) || subsystemType == SubsystemType.MOBILE) {
+            mobiles = filterSingleMobileRollupsFrom(mobiles, targetUid, cutoffHourSec);
+        } else if (lanes.containsKey(targetUid)) {
+            lanes = filterSingleLaneRollupsFrom(lanes, targetUid, cutoffHourSec);
+            rainfallByLane = filterSingleLaneRainfallHoursFrom(rainfallByLane, targetUid, cutoffHourSec);
+            disconnects = filterDisconnectEventsAfter(disconnects, targetUid, resolvedAtMs);
+            tampers = filterTamperEventsAfter(tampers, targetUid, resolvedAtMs);
+        } else {
+            // Custom SPI rule targeting a synthetic UID: scope all telemetry streams strictly after resolvedAt
+            lanes = filterAllLaneRollupsFrom(lanes, cutoffHourSec);
+            mobiles = filterAllMobileRollupsFrom(mobiles, cutoffHourSec);
+            hostRollups = filterHostRollupsFrom(hostRollups, cutoffHourSec);
+            disconnects = filterDisconnectEventsAfter(disconnects, null, resolvedAtMs);
+            tampers = filterTamperEventsAfter(tampers, null, resolvedAtMs);
+            rainfallByLane = filterAllRainfallHoursFrom(rainfallByLane, cutoffHourSec);
+            outageGroups = detectCorrelatedOutages(disconnects, window7dStart * 1000L);
+            hostSnap = isSnapshotStrictlyAfter(hostSnap != null ? hostSnap.updatedAt() : null, resolvedAt)
+                    ? hostSnap : null;
+            upsSnap = isSnapshotStrictlyAfter(upsSnap != null ? upsSnap.updatedAt() : null, resolvedAt)
+                    ? upsSnap : null;
+            tlsSnap = ctx.evaluatedAt().isAfter(resolvedAt.plusSeconds(3600L)) ? tlsSnap : null;
+            projectedDaysTo85 = computeProjectedDaysTo85PctDisk(hostRollups, hostSnap);
+        }
+
+        return new AssessmentContext(
+                lanes,
+                mobiles,
+                hostRollups,
+                disconnects,
+                tampers,
+                ctx.peerBaseline(),
+                rainfallByLane,
+                outageGroups,
+                ctx.laneDailyOcc48h(),
+                hostSnap,
+                upsSnap,
+                tlsSnap,
+                ctx.config(),
+                ctx.evaluatedAt(),
+                ctx.sitePeerMedianGammaFano(),
+                ctx.occSpeedPeerStats(),
+                ctx.powerLossTamperLanes(),
+                ctx.simultaneousRebootLaneCountByHour(),
+                projectedDaysTo85
+        );
+    }
+
+    private static Map<String, List<LaneHourRollup>> filterSingleLaneRollupsFrom(
+            Map<String, List<LaneHourRollup>> lanes,
+            String targetUid,
+            long cutoffHourSec
+    ) {
+        Map<String, List<LaneHourRollup>> copy = new LinkedHashMap<>(lanes);
+        List<LaneHourRollup> series = lanes.get(targetUid);
+        List<LaneHourRollup> filtered = new ArrayList<>();
+        if (series != null) {
+            for (LaneHourRollup r : series) {
+                if (r != null && r.bucketHourEpochSec >= cutoffHourSec) {
+                    filtered.add(r);
+                }
+            }
+        }
+        copy.put(targetUid, filtered);
+        return copy;
+    }
+
+    private static Map<String, List<LaneHourRollup>> filterAllLaneRollupsFrom(
+            Map<String, List<LaneHourRollup>> lanes,
+            long cutoffHourSec
+    ) {
+        Map<String, List<LaneHourRollup>> copy = new LinkedHashMap<>(lanes.size());
+        for (Map.Entry<String, List<LaneHourRollup>> e : lanes.entrySet()) {
+            List<LaneHourRollup> filtered = new ArrayList<>();
+            if (e.getValue() != null) {
+                for (LaneHourRollup r : e.getValue()) {
+                    if (r != null && r.bucketHourEpochSec >= cutoffHourSec) {
+                        filtered.add(r);
+                    }
+                }
+            }
+            copy.put(e.getKey(), filtered);
+        }
+        return copy;
+    }
+
+    private static Map<String, List<MobileHourRollup>> filterSingleMobileRollupsFrom(
+            Map<String, List<MobileHourRollup>> mobiles,
+            String targetUid,
+            long cutoffHourSec
+    ) {
+        Map<String, List<MobileHourRollup>> copy = new LinkedHashMap<>(mobiles);
+        List<MobileHourRollup> series = mobiles.get(targetUid);
+        List<MobileHourRollup> filtered = new ArrayList<>();
+        if (series != null) {
+            for (MobileHourRollup r : series) {
+                if (r != null && r.bucketHourEpochSec >= cutoffHourSec) {
+                    filtered.add(r);
+                }
+            }
+        }
+        copy.put(targetUid, filtered);
+        return copy;
+    }
+
+    private static Map<String, List<MobileHourRollup>> filterAllMobileRollupsFrom(
+            Map<String, List<MobileHourRollup>> mobiles,
+            long cutoffHourSec
+    ) {
+        Map<String, List<MobileHourRollup>> copy = new LinkedHashMap<>(mobiles.size());
+        for (Map.Entry<String, List<MobileHourRollup>> e : mobiles.entrySet()) {
+            List<MobileHourRollup> filtered = new ArrayList<>();
+            if (e.getValue() != null) {
+                for (MobileHourRollup r : e.getValue()) {
+                    if (r != null && r.bucketHourEpochSec >= cutoffHourSec) {
+                        filtered.add(r);
+                    }
+                }
+            }
+            copy.put(e.getKey(), filtered);
+        }
+        return copy;
+    }
+
+    private static List<HostHourRollup> filterHostRollupsFrom(
+            List<HostHourRollup> hostRollups,
+            long cutoffHourSec
+    ) {
+        if (hostRollups == null || hostRollups.isEmpty()) {
+            return List.of();
+        }
+        List<HostHourRollup> filtered = new ArrayList<>(hostRollups.size());
+        for (HostHourRollup r : hostRollups) {
+            if (r != null && r.bucketHourEpochSec >= cutoffHourSec) {
+                filtered.add(r);
+            }
+        }
+        return filtered;
+    }
+
+    private static List<DisconnectEvent> filterDisconnectEventsAfter(
+            List<DisconnectEvent> events,
+            String onlyTargetLaneUid,
+            long resolvedAtMs
+    ) {
+        if (events == null || events.isEmpty()) {
+            return List.of();
+        }
+        List<DisconnectEvent> out = new ArrayList<>(events.size());
+        for (DisconnectEvent ev : events) {
+            if (ev == null) {
+                continue;
+            }
+            if (onlyTargetLaneUid == null || onlyTargetLaneUid.equals(ev.laneUid())) {
+                if (ev.epochMillis() > resolvedAtMs) {
+                    out.add(ev);
+                }
+            } else {
+                out.add(ev);
+            }
+        }
+        return out;
+    }
+
+    private static List<TamperEvent> filterTamperEventsAfter(
+            List<TamperEvent> events,
+            String onlyTargetLaneUid,
+            long resolvedAtMs
+    ) {
+        if (events == null || events.isEmpty()) {
+            return List.of();
+        }
+        List<TamperEvent> out = new ArrayList<>(events.size());
+        for (TamperEvent ev : events) {
+            if (ev == null) {
+                continue;
+            }
+            if (onlyTargetLaneUid == null || onlyTargetLaneUid.equals(ev.laneUid())) {
+                if (ev.epochMillis() > resolvedAtMs) {
+                    out.add(ev);
+                }
+            } else {
+                out.add(ev);
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, Set<Long>> filterAllRainfallHoursFrom(
+            Map<String, Set<Long>> rainfallByLane,
+            long cutoffHourSec
+    ) {
+        if (rainfallByLane == null || rainfallByLane.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Set<Long>> copy = new LinkedHashMap<>(rainfallByLane.size());
+        for (Map.Entry<String, Set<Long>> e : rainfallByLane.entrySet()) {
+            Set<Long> filtered = new HashSet<>();
+            if (e.getValue() != null) {
+                for (Long h : e.getValue()) {
+                    if (h != null && h >= cutoffHourSec) {
+                        filtered.add(h);
+                    }
+                }
+            }
+            copy.put(e.getKey(), filtered);
+        }
+        return copy;
+    }
+
+    private static Map<String, Set<Long>> filterSingleLaneRainfallHoursFrom(
+            Map<String, Set<Long>> rainfallByLane,
+            String targetUid,
+            long cutoffHourSec
+    ) {
+        if (rainfallByLane == null || !rainfallByLane.containsKey(targetUid)) {
+            return rainfallByLane != null ? rainfallByLane : Map.of();
+        }
+        Map<String, Set<Long>> copy = new LinkedHashMap<>(rainfallByLane);
+        Set<Long> hours = rainfallByLane.get(targetUid);
+        Set<Long> filtered = new HashSet<>();
+        if (hours != null) {
+            for (Long h : hours) {
+                if (h != null && h >= cutoffHourSec) {
+                    filtered.add(h);
+                }
+            }
+        }
+        copy.put(targetUid, filtered);
+        return copy;
+    }
+
+    private static boolean isSnapshotStrictlyAfter(String updatedAtIso, Instant resolvedAt) {
+        Instant updatedAt = parseInstantOrNull(updatedAtIso);
+        return updatedAt != null && updatedAt.isAfter(resolvedAt);
+    }
+
+    // =========================================================================
     // Smart Re-Arming State Machine + Layer 2 Advisor Enrichment
     // =========================================================================
     private static List<DiagnosticIndicator> applySmartRearmingAndEnrich(
@@ -3496,6 +3841,16 @@ public final class SubsystemHealthEvaluator {
                         ack.until = null;
                     } else {
                         nextState = IndicatorState.SNOOZED.name();
+                    }
+                } else if (IndicatorState.DEFERRED_MAINTENANCE.name().equals(prev.state)) {
+                    boolean zeroBaseEscalation = (ack.baselineRate == null || ack.baselineRate <= 0.0)
+                            && trig.currentRateMetric() >= 2.0;
+                    if (severityEscalated || rateEscalated || zeroBaseEscalation) {
+                        nextState = IndicatorState.ACTIVE.name();
+                        ack.rearmCount++;
+                        ack.until = null;
+                    } else {
+                        nextState = IndicatorState.DEFERRED_MAINTENANCE.name();
                     }
                 } else if (IndicatorState.DISMISSED_AT_BASELINE.name().equals(prev.state)) {
                     boolean zeroBaseEscalation = (ack.baselineRate == null || ack.baselineRate <= 0.0)
@@ -3743,9 +4098,10 @@ public final class SubsystemHealthEvaluator {
 
     private static int stateSortRank(String state) {
         if (IndicatorState.ACTIVE.name().equals(state)) return 0;
-        if (IndicatorState.SNOOZED.name().equals(state)) return 1;
-        if (IndicatorState.DISMISSED_AT_BASELINE.name().equals(state)) return 2;
-        return 3;
+        if (IndicatorState.DEFERRED_MAINTENANCE.name().equals(state)) return 1;
+        if (IndicatorState.SNOOZED.name().equals(state)) return 2;
+        if (IndicatorState.DISMISSED_AT_BASELINE.name().equals(state)) return 3;
+        return 4;
     }
 
     private static String safeLabel(String label, String fallback) {

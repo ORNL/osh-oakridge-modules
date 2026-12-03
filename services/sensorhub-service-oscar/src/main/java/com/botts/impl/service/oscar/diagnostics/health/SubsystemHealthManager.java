@@ -2166,6 +2166,7 @@ public final class SubsystemHealthManager {
         List<Map<String, Object>> filteredIndicators = new ArrayList<>();
         int activeMaint = 0;
         int criticalMaint = 0;
+        int deferredMaint = 0;
         int advisoryCnt = 0;
         int mobileWarn = 0;
         int hostWarn = 0;
@@ -2174,6 +2175,7 @@ public final class SubsystemHealthManager {
         for (DiagnosticIndicator ind : allIndicators) {
             boolean matchesView = matchesOperationalView(viewFilter, ind.operationalView);
             boolean isActive = IndicatorState.ACTIVE.name().equals(ind.state);
+            boolean isDeferred = IndicatorState.DEFERRED_MAINTENANCE.name().equals(ind.state);
             if (isActive && matchesView) {
                 if (Severity.CRITICAL.name().equals(ind.severity)) {
                     criticalMaint++;
@@ -2196,6 +2198,8 @@ public final class SubsystemHealthManager {
                     item.put("since", ind.firstSeenAt);
                     affectedSummary.add(item);
                 }
+            } else if (isDeferred && matchesView) {
+                deferredMaint++;
             }
 
             if (domainFilter != null && !domainFilter.equalsIgnoreCase(ind.domain)) {
@@ -2204,7 +2208,8 @@ public final class SubsystemHealthManager {
             if (!matchesView) {
                 continue;
             }
-            if (!includeDismissed && !isActive) {
+            boolean visibleByDefault = isActive || isDeferred;
+            if (!includeDismissed && !visibleByDefault) {
                 continue;
             }
             filteredIndicators.add(ind.toMap());
@@ -2240,6 +2245,7 @@ public final class SubsystemHealthManager {
         exceptionStrip.put("tampersActive", tampersActive);
         exceptionStrip.put("activeMaintenanceCount", activeMaint);
         exceptionStrip.put("criticalMaintenanceCount", criticalMaint);
+        exceptionStrip.put("deferredMaintenanceCount", deferredMaint);
         exceptionStrip.put("advisoryCount", advisoryCnt);
         exceptionStrip.put("mobileWarningsCount", mobileWarn);
         exceptionStrip.put("hostWarningsCount", hostWarn);
@@ -2626,6 +2632,12 @@ public final class SubsystemHealthManager {
             case SNOOZE_30D -> {
                 target.state = IndicatorState.SNOOZED.name();
                 ack.until = now.plus(Duration.ofDays(30)).toString();
+                ack.baselineRate = target.currentRateMetric;
+                target.resolvedAt = null;
+            }
+            case DEFER_FOR_MAINTENANCE -> {
+                target.state = IndicatorState.DEFERRED_MAINTENANCE.name();
+                ack.until = null;
                 ack.baselineRate = target.currentRateMetric;
                 target.resolvedAt = null;
             }

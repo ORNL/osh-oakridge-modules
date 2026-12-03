@@ -62,7 +62,7 @@ import java.util.Objects;
  *   <li>{@code GET /mobile/{deviceUid}/trends}: per-mobile battery, stabilization, K-40/FWHM, and RTC series.</li>
  *   <li>{@code GET /host/trends}: host SMART wear, thermal, UPS power quality, disk forecast, and engine vitals.</li>
  *   <li>{@code GET /advisors}: registered Layer 2 {@code EquipmentDiagnosticAdvisor} plugins.</li>
- *   <li>{@code POST /subsystems/{indicatorId}/acknowledge}: smart re-arming snooze/dismiss/resolve/reopen ({@code operator}/{@code admin}).</li>
+ *   <li>{@code POST /subsystems/{indicatorId}/acknowledge}: smart re-arming snooze/defer/dismiss/resolve/reopen ({@code operator}/{@code admin}).</li>
  *   <li>{@code POST /service-annotations}: log maintenance/calibration annotation ({@code operator}/{@code admin}).</li>
  *   <li>{@code POST /fleet-export/preview}, {@code POST /fleet-export/download}: allowlist-only voluntary
  *       privacy-preserving fleet reliability export with automated PII/IP redaction gate ({@code admin}).</li>

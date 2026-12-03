@@ -22,6 +22,7 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Mob
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentProfile;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
 
@@ -53,6 +55,7 @@ import java.util.Set;
 public final class SubsystemAssessmentRegistry {
 
     private final List<SubsystemAssessmentRule> rules;
+    private final Map<String, SubsystemAssessmentRule> rulesById;
 
     public SubsystemAssessmentRegistry() {
         this(defaultRules(SubsystemAssessmentRegistry.class.getClassLoader()));
@@ -72,6 +75,11 @@ public final class SubsystemAssessmentRegistry {
                 .thenComparing(r -> r.targetDtc().code())
                 .thenComparing(SubsystemAssessmentRule::ruleId));
         this.rules = List.copyOf(sorted);
+        Map<String, SubsystemAssessmentRule> indexed = new LinkedHashMap<>(sorted.size());
+        for (SubsystemAssessmentRule r : sorted) {
+            indexed.put(r.ruleId().trim(), r);
+        }
+        this.rulesById = Collections.unmodifiableMap(indexed);
     }
 
     /**
@@ -185,6 +193,67 @@ public final class SubsystemAssessmentRegistry {
             }
         }
         return triggered;
+    }
+
+    /**
+     * Re-evaluates a single registered rule identified by {@code ruleId} against the given
+     * {@link AssessmentContext} and returns the winning {@link TriggeredAssessment} matching
+     * {@code targetKey} ({@code dtcCode + "|" + targetUid}), if any. Used to verify whether a
+     * previously {@code RESOLVED} indicator re-triggers strictly on post-{@code resolvedAt} data
+     * without re-running unrelated rules.
+     */
+    public Optional<TriggeredAssessment> evaluateRuleForKey(
+            String ruleId,
+            String targetKey,
+            AssessmentContext ctx,
+            SubsystemDiagnosticsConfig config
+    ) {
+        if (ruleId == null || ruleId.isBlank() || targetKey == null || targetKey.isBlank() || ctx == null) {
+            return Optional.empty();
+        }
+        SubsystemAssessmentRule rule = rulesById.get(ruleId.trim());
+        if (rule == null) {
+            return Optional.empty();
+        }
+        SubsystemDiagnosticsConfig cfg = config != null ? config : ctx.config();
+        Set<String> disabled = cfg.parseDisabledRuleIds();
+        if (disabled.contains(rule.ruleId().trim().toLowerCase(Locale.ROOT))) {
+            return Optional.empty();
+        }
+        List<TriggeredAssessment> results;
+        try {
+            results = rule.evaluate(ctx);
+        } catch (RuntimeException ignored) {
+            return Optional.empty();
+        }
+        if (results == null || results.isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, EquipmentProfile> knownTargetProfiles = null;
+        String fallbackVersion = (rule.version() != null && !rule.version().isBlank()) ? rule.version().trim() : "1.0.0";
+        TriggeredAssessment best = null;
+        for (TriggeredAssessment raw : results) {
+            if (raw == null || raw.code() == null || raw.targetUid() == null || raw.targetUid().isBlank()) {
+                continue;
+            }
+            if (!targetKey.equals(raw.key())) {
+                continue;
+            }
+            if (knownTargetProfiles == null) {
+                knownTargetProfiles = buildKnownTargetProfiles(ctx);
+            }
+            EquipmentProfile targetProfile = knownTargetProfiles.containsKey(raw.targetUid())
+                    ? knownTargetProfiles.get(raw.targetUid())
+                    : buildProfileFromAssessment(raw);
+            if (!safeSupports(rule, targetProfile)) {
+                continue;
+            }
+            TriggeredAssessment stamped = raw.withRuleProvenance(rule.ruleId().trim(), fallbackVersion);
+            if (best == null || stamped.severity().rank() > best.severity().rank()) {
+                best = stamped;
+            }
+        }
+        return Optional.ofNullable(best);
     }
 
     private void runRuleSafe(
