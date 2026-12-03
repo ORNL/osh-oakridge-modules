@@ -3450,7 +3450,7 @@ public final class SubsystemHealthEvaluator {
             ind.recentFaultTimestamps = trig.recentFaultTimestamps() != null
                     ? new ArrayList<>(trig.recentFaultTimestamps())
                     : new ArrayList<>();
-            ind.drilldownLinks = buildDrilldownLinks(trig.code().domain(), trig.targetLabel());
+            ind.drilldownLinks = buildDrilldownLinks(trig.code().domain(), trig.code().subsystemType(), trig.targetLabel());
 
             // Layer 2 Modular Advisor Enrichment (honoring optional rule-suggested advisorId)
             EquipmentProfile profile = new EquipmentProfile(
@@ -3681,8 +3681,9 @@ public final class SubsystemHealthEvaluator {
         return new SparklineSeries(ts, vals, List.of());
     }
 
-    private static DrilldownLinks buildDrilldownLinks(DiagnosticDomain domain, String targetLabel) {
-        if (domain != DiagnosticDomain.SENSORS || targetLabel == null || targetLabel.isBlank()
+    private static DrilldownLinks buildDrilldownLinks(DiagnosticDomain domain, SubsystemType subsystemType, String targetLabel) {
+        if (domain != DiagnosticDomain.SENSORS || subsystemType == SubsystemType.MOBILE
+                || targetLabel == null || targetLabel.isBlank()
                 || targetLabel.startsWith("Site ")) {
             return new DrilldownLinks(null, null);
         }
