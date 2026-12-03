@@ -1092,6 +1092,84 @@ public class SubsystemHealthBackfillWorkerTest {
         assertEquals(1, r.ocrSuccessCount);
     }
 
+    @Test
+    public void occupancyCounterResetsFilterScrambledOutOfOrderStreamsAndNormalLightTrafficDawnArrivals() throws Exception {
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path pqRoot = tempFolder.newFolder("scrambled-gx-pq").toPath();
+        Path stateDir = tempFolder.newFolder("scrambled-gx-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-scrambled-gx");
+
+        Map<Long, StreamDescriptor> streams = new LinkedHashMap<>();
+        String scrambledUid = "urn:osh:system:lane:lane-scrambled";
+        String lightTrafficUid = "urn:osh:system:lane:lane-light";
+        String genuineRebootUid = "urn:osh:system:lane:lane-reboot";
+        streams.put(8001L, new StreamDescriptor(8001L, "occupancy", TargetType.LANE_RPM,
+                scrambledUid, "LaneScrambled", "RAPISCAN_RPM", "Rapiscan", "", ""));
+        streams.put(8002L, new StreamDescriptor(8002L, "occupancy", TargetType.LANE_RPM,
+                lightTrafficUid, "LaneLight", "RAPISCAN_RPM", "Rapiscan", "", ""));
+        streams.put(8003L, new StreamDescriptor(8003L, "occupancy", TargetType.LANE_RPM,
+                genuineRebootUid, "LaneReboot", "RAPISCAN_RPM", "Rapiscan", "", ""));
+
+        Map<String, List<RawObsRow>> rowsByMonth = new LinkedHashMap<>();
+        // 1. Scrambled/out-of-order daily occupancyCount sequence (many inversions + immediate snap-back)
+        int[] scrambledCounts = {14, 3, 22, 1, 19, 8, 25, 2, 17, 1, 28, 6};
+        Instant baseDay = Instant.parse("2026-12-02T01:00:00Z");
+        for (int i = 0; i < scrambledCounts.length; i++) {
+            Instant st = baseDay.plusSeconds(i * 5400L);
+            addRow(rowsByMonth, 8001L, st.plusSeconds(8),
+                    occupancyJson(st, st.plusSeconds(8), 110.0, 1.5, false, false, scrambledCounts[i]));
+        }
+
+        // 2. Light-traffic lane whose first vehicle of a brand-new UTC day arrives at 00:24 UTC (counter=1) -> NOT skew!
+        Instant prevNight = Instant.parse("2026-12-01T21:10:00Z");
+        Instant nextDawn = Instant.parse("2026-12-02T00:24:00Z");
+        addRow(rowsByMonth, 8002L, prevNight.plusSeconds(8),
+                occupancyJson(prevNight, prevNight.plusSeconds(8), 110.0, 1.5, false, false, 18));
+        addRow(rowsByMonth, 8002L, nextDawn.plusSeconds(8),
+                occupancyJson(nextDawn, nextDawn.plusSeconds(8), 110.0, 1.5, false, false, 1));
+        addRow(rowsByMonth, 8002L, nextDawn.plusSeconds(3608),
+                occupancyJson(nextDawn.plusSeconds(3600), nextDawn.plusSeconds(3608), 110.0, 1.5, false, false, 2));
+
+        // 3. Genuine monotonic sequence followed by a real mid-day controller power cycle (1..8 -> 1 -> 2 -> 3 at 14:00 UTC)
+        int[] rebootSeq = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3};
+        Instant rebootStart = Instant.parse("2026-12-02T06:00:00Z");
+        for (int i = 0; i < rebootSeq.length; i++) {
+            Instant st = rebootStart.plusSeconds(i * 3600L);
+            addRow(rowsByMonth, 8003L, st.plusSeconds(8),
+                    occupancyJson(st, st.plusSeconds(8), 110.0, 1.5, false, false, rebootSeq[i]));
+        }
+
+        SubsystemDiagnosticsConfig cfg = new SubsystemDiagnosticsConfig();
+        cfg.backfillInitialDelaySeconds = 0;
+        cfg.backfillInterBatchPauseMs = 0;
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfg, stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                new DirectoryParquetArchiveSource(streams, writeParquetFilesByMonth(pqRoot, rowsByMonth))
+        );
+
+        BackfillStatus done = mgr.getBackfillWorker().runPassSynchronously(false);
+        assertEquals(BackfillState.COMPLETED.name(), done.state);
+        SubsystemHealthEvaluator.EvaluationResult eval = mgr.evaluateNow();
+
+        boolean scrambledFired = eval.indicators().stream().anyMatch(ind ->
+                DtcCode.DIAG_CONFIG_OR_REBOOT.code().equals(ind.dtcCode) && scrambledUid.equals(ind.targetUid));
+        boolean lightTrafficFired = eval.indicators().stream().anyMatch(ind ->
+                DtcCode.DIAG_CONFIG_OR_REBOOT.code().equals(ind.dtcCode) && lightTrafficUid.equals(ind.targetUid));
+        boolean genuineRebootFired = eval.indicators().stream().anyMatch(ind ->
+                DtcCode.DIAG_CONFIG_OR_REBOOT.code().equals(ind.dtcCode) && genuineRebootUid.equals(ind.targetUid));
+
+        assertFalse("Scrambled out-of-order occupancyCount must NOT false-fire DIAG-CONFIG-OR-REBOOT", scrambledFired);
+        assertFalse("First vehicle of a brand-new UTC day at 00:24 UTC must NOT false-fire clock skew", lightTrafficFired);
+        assertTrue("Genuine monotonic mid-day counter reset (8->1->2) MUST still fire DIAG-CONFIG-OR-REBOOT", genuineRebootFired);
+    }
+
     // =========================================================================
     // Test Helpers (Real DuckDB Parquet V2 Writer & Servlet Stubs)
     // =========================================================================

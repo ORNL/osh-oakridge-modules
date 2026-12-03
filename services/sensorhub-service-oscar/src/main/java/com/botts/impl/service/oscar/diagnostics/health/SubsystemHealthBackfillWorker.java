@@ -106,8 +106,8 @@ import java.util.regex.Pattern;
 public final class SubsystemHealthBackfillWorker {
 
     public static final int MAX_FILES_PER_BATCH = 64;
-    /** Target compressed Parquet byte budget per DuckDB batch (~32 MiB) so 1Hz days never spill 256MB RAM. */
-    public static final long MAX_BYTES_PER_BATCH = 32L * 1024L * 1024L;
+    /** Target compressed Parquet byte budget per DuckDB batch (~16 MiB) so 1Hz days yield frequently to interactive queries. */
+    public static final long MAX_BYTES_PER_BATCH = 16L * 1024L * 1024L;
     private static final int MAX_FAULT_TICKS_PER_HOUR = 16;
     private static final int MAX_BUSY_RETRIES_PER_BATCH = 12;
     private static final long TRAILING_EVENT_SEED_DAYS = 14L;
@@ -1879,7 +1879,9 @@ public final class SubsystemHealthBackfillWorker {
             }
         }
 
-        // 4c. Sparse daily occupancyCounter (GX) resets & midnight rollover clock skew via window LAG
+        // 4c. Sparse daily occupancyCounter (GX) resets & skewed midnight rollovers via window LAG/LEAD.
+        //     Filters out scrambled/out-of-order archive streams (>2 same-day inversions) and transient
+        //     single-record out-of-order packets (next same-day count snaps right back above occ_num + 2).
         if (anyGxCounter) {
             String gxSql = "WITH gx_raw AS ("
                     + "SELECT datastream_id, "
@@ -1892,11 +1894,22 @@ public final class SubsystemHealthBackfillWorker {
                     + "lagged AS ("
                     + "SELECT datastream_id, ts_ms, dt, j.occupancyCount AS occ_num, "
                     + "LAG(j.occupancyCount) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_num, "
-                    + "LAG(dt) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_dt "
-                    + "FROM gx_raw WHERE j IS NOT NULL AND j.occupancyCount IS NOT NULL AND j.occupancyCount >= 0) "
-                    + "SELECT datastream_id, ts_ms, occ_num FROM lagged "
-                    + "WHERE prev_num IS NULL OR occ_num < prev_num OR dt <> prev_dt "
-                    + "ORDER BY datastream_id, ts_ms";
+                    + "LAG(dt) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_dt, "
+                    + "LEAD(j.occupancyCount) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS next_num, "
+                    + "LEAD(dt) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS next_dt "
+                    + "FROM gx_raw WHERE j IS NOT NULL AND j.occupancyCount IS NOT NULL AND j.occupancyCount >= 0), "
+                    + "day_stats AS ("
+                    + "SELECT datastream_id, dt, "
+                    + "COUNT(*) FILTER (WHERE prev_dt = dt AND occ_num < prev_num) AS day_inversions "
+                    + "FROM lagged GROUP BY datastream_id, dt) "
+                    + "SELECT l.datastream_id, l.ts_ms, l.occ_num FROM lagged l "
+                    + "JOIN day_stats d ON d.datastream_id = l.datastream_id AND d.dt = l.dt "
+                    + "WHERE d.day_inversions <= 2 "
+                    + "AND (l.prev_num IS NULL OR l.dt <> l.prev_dt "
+                    + "  OR l.next_num IS NULL OR l.next_dt <> l.dt "
+                    + "  OR (l.next_dt = l.dt AND l.next_num < l.occ_num) "
+                    + "  OR (l.occ_num < l.prev_num AND (l.next_num IS NULL OR l.next_dt <> l.dt OR l.next_num <= l.occ_num + 2))) "
+                    + "ORDER BY l.datastream_id, l.ts_ms";
             try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(gxSql)) {
                 while (rs.next()) {
                     StreamDescriptor sd = streams.get(rs.getLong(1));
@@ -2433,10 +2446,15 @@ public final class SubsystemHealthBackfillWorker {
             double distMin = minutesFromUtcMidnight(ts);
             if (st.lastDailyOccupancyCounter != null && st.lastDailyOccupancyDateUtc != null) {
                 boolean sameDay = curDate.equals(st.lastDailyOccupancyDateUtc);
-                if (sameDay && counter < st.lastDailyOccupancyCounter && counter <= 1 && distMin > 30.0) {
-                    recordUnexpectedPowerCycle(st, hb, ts);
-                } else if (!sameDay && counter <= 1 && distMin > 15.0 && distMin <= 120.0) {
-                    hb.controllerClockSkewMinutes = maxNullable(hb.controllerClockSkewMinutes, distMin);
+                // Only same-day counter resets reveal mid-day power cycles (>120 min from UTC midnight)
+                // or skewed controller midnight rollovers (15..120 min from UTC midnight). Seeing counter <= 1
+                // on the first vehicle of a brand-new UTC day at 00:24 UTC is normal light traffic, NOT skew.
+                if (sameDay && counter < st.lastDailyOccupancyCounter && counter <= 1) {
+                    if (distMin > 120.0) {
+                        recordUnexpectedPowerCycle(st, hb, ts);
+                    } else if (distMin > 15.0 && st.lastDailyOccupancyCounter >= 2) {
+                        hb.controllerClockSkewMinutes = maxNullable(hb.controllerClockSkewMinutes, distMin);
+                    }
                 }
             }
             st.lastDailyOccupancyCounter = counter;

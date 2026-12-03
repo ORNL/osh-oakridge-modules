@@ -976,12 +976,14 @@ public final class SubsystemHealthEvaluator {
             return null;
         }
 
-        // Build 4 trailing contiguous fortnightly buckets (14d each when span >= 56d, scaled cleanly for 45-55d)
-        int bucketDays = Math.min(14, Math.max(10, spanDays / 4));
+        // Divide the active multi-month observation span (45..180d) into 4 contiguous quartile buckets
+        // so both 60-day and 180-day linear PMT/HV aging ramps capture ~75% of total drift across q0..q3
+        // while rejecting step-only shifts (q2 flat) and oscillatory/seasonal noise (reversals).
+        int bucketDays = Math.max(10, spanDays / 4);
         LocalDate f3Start = latestDay.minusDays(bucketDays - 1L);
         LocalDate f2Start = f3Start.minusDays(bucketDays);
         LocalDate f1Start = f2Start.minusDays(bucketDays);
-        LocalDate f0Start = f1Start.minusDays(bucketDays);
+        LocalDate f0Start = earliestDay;
 
         @SuppressWarnings("unchecked")
         List<Double>[] buckets = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
@@ -1042,7 +1044,7 @@ public final class SubsystemHealthEvaluator {
         double lateRawMed = PeerBaselineNormalizer.median(lateRawVals);
         String basisText = (usePeerNorm && peerNormSamples > 0) ? "peer-normalized gamma baseline" : "gamma baseline";
         String observed = String.format(Locale.US,
-                "Gradual multi-month PMT/HV aging drift: %s %s by %.1f%% over %d clean days (%.1f to %.1f cps; %d/3 trailing fortnightly steps monotonic).",
+                "Gradual multi-month PMT/HV aging drift: %s %s by %.1f%% over %d clean days (%.1f to %.1f cps; %d/3 quartile trend intervals monotonic).",
                 basisText, dirWord, absShiftPct, normByDay.size(), earlyRawMed, lateRawMed, monotonicSteps);
 
         List<Double> fortMedList = new ArrayList<>(4);

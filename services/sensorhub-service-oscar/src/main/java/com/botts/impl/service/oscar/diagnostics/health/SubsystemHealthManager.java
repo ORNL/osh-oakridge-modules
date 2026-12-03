@@ -1531,10 +1531,15 @@ public final class SubsystemHealthManager {
         double distMin = minutesFromUtcMidnight(ts);
         if (st.lastDailyOccupancyCounter != null && st.lastDailyOccupancyDateUtc != null) {
             boolean sameDay = curDate.equals(st.lastDailyOccupancyDateUtc);
-            if (sameDay && counter < st.lastDailyOccupancyCounter && counter <= 1 && distMin > 30.0) {
-                recordUnexpectedPowerCycle(st, acc, ts);
-            } else if (!sameDay && counter <= 1 && distMin > 15.0 && distMin <= 120.0) {
-                acc.controllerClockSkewMinutes = maxNullable(acc.controllerClockSkewMinutes, distMin);
+            // Same-day counter resets reveal unexpected mid-day power cycles (>120 min from UTC midnight)
+            // or skewed midnight rollovers (15..120 min from UTC midnight). A new UTC day's first vehicle
+            // arriving at e.g. 00:24 UTC with counter=1 is normal light traffic, not controller clock skew.
+            if (sameDay && counter < st.lastDailyOccupancyCounter && counter <= 1) {
+                if (distMin > 120.0) {
+                    recordUnexpectedPowerCycle(st, acc, ts);
+                } else if (distMin > 15.0 && st.lastDailyOccupancyCounter >= 2) {
+                    acc.controllerClockSkewMinutes = maxNullable(acc.controllerClockSkewMinutes, distMin);
+                }
             }
         }
         st.lastDailyOccupancyCounter = counter;

@@ -1132,6 +1132,46 @@ public class SubsystemHealthDetectorsAndRearmTest {
                 findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-peer-1"));
     }
 
+    @Test
+    public void gammaDriftDetects180DayLinearTenPercentPmtAgingRamp() {
+        long endHour = NOW.getEpochSecond();
+        int totalDays = 180;
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        for (int p = 1; p <= 4; p++) {
+            String uid = "lane-peer180-" + p;
+            List<LaneHourRollup> list = new ArrayList<>();
+            for (int d = totalDays - 1; d >= 0; d--) {
+                double seasonal = 1.0 + 0.06 * Math.sin((2.0 * Math.PI * d) / 365.0);
+                for (int hr = 0; hr < 24; hr += 6) {
+                    long ts = endHour - (d * 86_400L) - ((18L - hr) * 3600L);
+                    list.add(nominalLaneHour(uid, "Peer180-" + p, "RAPISCAN_RPM", ts, 125.0 * seasonal, 1.8));
+                }
+            }
+            lanes.put(uid, list);
+        }
+
+        // Textbook 180-day +10.5% linear upward PMT ramp (~+1.75%/month, matching Lane09 10-year archive)
+        List<LaneHourRollup> ramp180 = new ArrayList<>();
+        for (int d = totalDays - 1; d >= 0; d--) {
+            double progress = (double) (totalDays - 1 - d) / (double) (totalDays - 1);
+            double seasonal = 1.0 + 0.06 * Math.sin((2.0 * Math.PI * d) / 365.0);
+            for (int hr = 0; hr < 24; hr += 6) {
+                long ts = endHour - (d * 86_400L) - ((18L - hr) * 3600L);
+                ramp180.add(nominalLaneHour("lane-ramp-180", "Lane09", "RAPISCAN_RPM", ts,
+                        125.0 * seasonal * (1.0 + 0.105 * progress), 1.8));
+            }
+        }
+        lanes.put("lane-ramp-180", ramp180);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        DiagnosticIndicator ind = findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-ramp-180");
+        assertNotNull("180-day linear +10.5% PMT aging ramp must trigger DIAG-GAMMA-DRIFT", ind);
+        assertEquals(Severity.ADVISORY.name(), ind.severity);
+        assertTrue(ind.observedText.contains("PMT/HV aging drift"));
+        assertTrue(ind.observedText.contains("drifted upward"));
+    }
+
     private static EvaluationResult evaluate(
             Map<String, List<LaneHourRollup>> lanes,
             Map<String, List<MobileHourRollup>> mobiles,
