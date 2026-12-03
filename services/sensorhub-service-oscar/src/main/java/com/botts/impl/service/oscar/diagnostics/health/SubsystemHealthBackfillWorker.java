@@ -105,6 +105,8 @@ import java.util.regex.Pattern;
 public final class SubsystemHealthBackfillWorker {
 
     public static final int MAX_FILES_PER_BATCH = 64;
+    /** Target compressed Parquet byte budget per DuckDB batch (~32 MiB) so 1Hz days never spill 256MB RAM. */
+    public static final long MAX_BYTES_PER_BATCH = 32L * 1024L * 1024L;
     private static final int MAX_FAULT_TICKS_PER_HOUR = 16;
     private static final int MAX_BUSY_RETRIES_PER_BATCH = 12;
     private static final long TRAILING_EVENT_SEED_DAYS = 14L;
@@ -672,6 +674,7 @@ public final class SubsystemHealthBackfillWorker {
                     status.refreshPercentComplete();
                 }
 
+                long monthStartNs = System.nanoTime();
                 MonthResult monthResult = processSingleMonth(monthKey, streams, eventSeedCutoffMs);
                 if (monthResult == null) {
                     // Interrupted by pause or stop mid-month; do NOT mark month complete so next resume replays it.
@@ -713,6 +716,9 @@ public final class SubsystemHealthBackfillWorker {
                     monthsSnap = new LinkedHashSet<>(completedMonths);
                 }
                 persistCheckpointQuietly(snap, monthsSnap);
+                long monthMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - monthStartNs);
+                logger.info("Subsystem health backfill completed month {} in {} ms ({}/{} months, {} obs scanned, {} rollups merged)",
+                        monthKey, monthMs, snap.monthsCompleted, snap.monthsTotal, monthResult.observationsScanned, written);
 
                 // Evaluate after each of the first 3 completed newest months, then every 6 months
                 if (monthsCompletedThisPass <= 3 || (monthsCompletedThisPass % 6 == 0)) {
@@ -907,6 +913,11 @@ public final class SubsystemHealthBackfillWorker {
                 }
             }
 
+            // Refresh live liveness timestamp after every bounded batch (visible to GET /subsystems)
+            synchronized (controlLock) {
+                status.updatedAt = clock.instant().toString();
+            }
+
             if (bIdx + 1 < batches.size() && pauseMs > 0L) {
                 if (!sleepInterruptibly(pauseMs)) {
                     return null;
@@ -926,12 +937,18 @@ public final class SubsystemHealthBackfillWorker {
     }
 
     static List<List<Path>> buildBoundedBatches(List<ParquetFileRef> files) {
+        return buildBoundedBatches(files, MAX_BYTES_PER_BATCH);
+    }
+
+    static List<List<Path>> buildBoundedBatches(List<ParquetFileRef> files, long maxBytesPerBatch) {
         if (files == null || files.isEmpty()) {
             return List.of();
         }
-        // Group by UTC calendar day ascending inside the month so intra-month stateful signals
-        // (EMA, tamper->offline survival, setup diffs, GX counter resets) run chronologically.
-        TreeMap<LocalDate, List<ParquetFileRef>> byDay = new TreeMap<>();
+        long byteCap = Math.max(1L, maxBytesPerBatch);
+
+        // Sort chronologically ascending across the month so intra-month stateful signals
+        // (EMA, tamper->offline survival, setup diffs, GX counter resets) run in order.
+        List<ParquetFileRef> ordered = new ArrayList<>(files.size());
         for (ParquetFileRef ref : files) {
             if (ref == null || ref.path() == null) {
                 continue;
@@ -939,34 +956,58 @@ public final class SubsystemHealthBackfillWorker {
             if (Files.isSymbolicLink(ref.path()) || !Files.isRegularFile(ref.path(), LinkOption.NOFOLLOW_LINKS)) {
                 continue;
             }
-            LocalDate day = ref.utcDate();
-            if (day == null && ref.windowStart() != null) {
-                day = ref.windowStart().atZone(ZoneOffset.UTC).toLocalDate();
-            }
-            if (day == null) {
-                day = LocalDate.EPOCH;
-            }
-            byDay.computeIfAbsent(day, k -> new ArrayList<>()).add(ref);
+            ordered.add(ref);
         }
+        if (ordered.isEmpty()) {
+            return List.of();
+        }
+        ordered.sort(Comparator.comparing((ParquetFileRef r) -> effectiveRefDate(r))
+                .thenComparing(r -> r.windowStart() != null ? r.windowStart() : Instant.EPOCH)
+                .thenComparing(r -> r.path().toString()));
 
+        // Pack chronologically while enforcing BOTH <= MAX_FILES_PER_BATCH (64) AND <= maxBytesPerBatch (~32 MiB):
+        // heavy 1Hz days split into memory-safe halves while tiny historical days coalesce without 30x session churn.
         List<List<Path>> batches = new ArrayList<>();
-        for (List<ParquetFileRef> dayRefs : byDay.values()) {
-            dayRefs.sort(Comparator.comparing((ParquetFileRef r) ->
-                    r.windowStart() != null ? r.windowStart() : Instant.EPOCH)
-                    .thenComparing(r -> r.path().toString()));
-            // Deduplicate paths within the day and chunk strictly at <= MAX_FILES_PER_BATCH (64)
-            List<Path> uniquePaths = new ArrayList<>(dayRefs.size());
-            Set<Path> seen = new HashSet<>();
-            for (ParquetFileRef r : dayRefs) {
-                if (seen.add(r.path())) {
-                    uniquePaths.add(r.path());
-                }
+        Set<Path> seen = new HashSet<>(ordered.size());
+        List<Path> curBatch = new ArrayList<>(Math.min(MAX_FILES_PER_BATCH, ordered.size()));
+        long curBytes = 0L;
+        for (ParquetFileRef ref : ordered) {
+            Path path = ref.path();
+            if (!seen.add(path)) {
+                continue;
             }
-            for (int i = 0; i < uniquePaths.size(); i += MAX_FILES_PER_BATCH) {
-                batches.add(uniquePaths.subList(i, Math.min(uniquePaths.size(), i + MAX_FILES_PER_BATCH)));
+            long fileSize = safeRegularFileSize(path);
+            if (!curBatch.isEmpty()
+                    && (curBatch.size() >= MAX_FILES_PER_BATCH || curBytes + fileSize > byteCap)) {
+                batches.add(curBatch);
+                curBatch = new ArrayList<>(Math.min(MAX_FILES_PER_BATCH, ordered.size()));
+                curBytes = 0L;
             }
+            curBatch.add(path);
+            curBytes += fileSize;
+        }
+        if (!curBatch.isEmpty()) {
+            batches.add(curBatch);
         }
         return batches;
+    }
+
+    private static LocalDate effectiveRefDate(ParquetFileRef ref) {
+        if (ref.utcDate() != null) {
+            return ref.utcDate();
+        }
+        if (ref.windowStart() != null) {
+            return ref.windowStart().atZone(ZoneOffset.UTC).toLocalDate();
+        }
+        return LocalDate.EPOCH;
+    }
+
+    private static long safeRegularFileSize(Path path) {
+        try {
+            return Math.max(0L, Files.size(path));
+        } catch (IOException ignored) {
+            return 0L;
+        }
     }
 
     // =========================================================================
@@ -986,6 +1027,32 @@ public final class SubsystemHealthBackfillWorker {
         final List<Long> vehicleOcr = new ArrayList<>();
         final List<Long> mobileTelemetry = new ArrayList<>();
         final Set<String> lanesWithSpeedStream = new HashSet<>();
+
+        StreamIdBuckets intersect(Set<Long> presentIds) {
+            StreamIdBuckets out = new StreamIdBuckets();
+            filterInto(gammaCounts, presentIds, out.gammaCounts);
+            filterInto(gammaThreshold, presentIds, out.gammaThreshold);
+            filterInto(neutronCounts, presentIds, out.neutronCounts);
+            filterInto(occupancy, presentIds, out.occupancy);
+            filterInto(speed, presentIds, out.speed);
+            filterInto(tamper, presentIds, out.tamper);
+            filterInto(connectionStatus, presentIds, out.connectionStatus);
+            filterInto(setupGamma, presentIds, out.setupGamma);
+            filterInto(setupNeutron, presentIds, out.setupNeutron);
+            filterInto(dailyFile, presentIds, out.dailyFile);
+            filterInto(vehicleOcr, presentIds, out.vehicleOcr);
+            filterInto(mobileTelemetry, presentIds, out.mobileTelemetry);
+            out.lanesWithSpeedStream.addAll(lanesWithSpeedStream);
+            return out;
+        }
+
+        private static void filterInto(List<Long> src, Set<Long> presentIds, List<Long> dst) {
+            for (Long id : src) {
+                if (presentIds.contains(id)) {
+                    dst.add(id);
+                }
+            }
+        }
     }
 
     private static StreamIdBuckets classifyStreamIds(Map<Long, StreamDescriptor> streams) {
@@ -1037,12 +1104,29 @@ public final class SubsystemHealthBackfillWorker {
         return b;
     }
 
+    private static Set<Long> queryPresentDatastreamIds(
+            Connection conn, String parquetExpr, String timeFilter
+    ) throws SQLException {
+        // Parquet column pruning reads ONLY datastream_id + phenomenon_time (never touches result_json).
+        String sql = "SELECT DISTINCT datastream_id FROM " + parquetExpr + " WHERE " + timeFilter;
+        Set<Long> present = new HashSet<>();
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                long id = rs.getLong(1);
+                if (!rs.wasNull()) {
+                    present.add(id);
+                }
+            }
+        }
+        return present;
+    }
+
     private void processParquetBatch(
             DuckDbSessionHandle session,
             List<Path> batchFiles,
             Instant monthStart,
             Instant monthEnd,
-            StreamIdBuckets ids,
+            StreamIdBuckets allIds,
             Map<Long, StreamDescriptor> streams,
             MonthAccumulator acc
     ) throws SQLException {
@@ -1052,26 +1136,37 @@ public final class SubsystemHealthBackfillWorker {
         String endTs = DUCKDB_TS_FMT.format(monthEnd);
         String timeFilter = "phenomenon_time >= TIMESTAMP '" + startTs + "' AND phenomenon_time < TIMESTAMP '" + endTs + "'";
 
-        acc.markLanesWithSpeedStream(ids.lanesWithSpeedStream);
+        acc.markLanesWithSpeedStream(allIds.lanesWithSpeedStream);
+
+        // Column-pruned batch stream discovery (< 10ms) skips every absent stream query completely.
+        Set<Long> presentDsIds = queryPresentDatastreamIds(conn, parquetExpr, timeFilter);
+        if (presentDsIds.isEmpty()) {
+            return;
+        }
+        StreamIdBuckets ids = allIds.intersect(presentDsIds);
 
         // 1. Vectorized gammaThreshold (load first so gamma alarms can check nominal threshold)
         if (!ids.gammaThreshold.isEmpty()) {
             queryGammaThreshold(conn, parquetExpr, timeFilter, ids.gammaThreshold, streams, acc);
         }
 
-        // 2. Vectorized gammaCounts + sparse Gamma High quick-recovery when present
-        boolean hadGammaHigh = false;
+        // 2. Single-pass vectorized gammaCounts + rare targeted excursion & Gamma High quick-recovery queries
+        GammaCountsScanResult gammaScan = GammaCountsScanResult.EMPTY;
         if (!ids.gammaCounts.isEmpty()) {
-            hadGammaHigh = queryGammaCounts(conn, parquetExpr, timeFilter, ids.gammaCounts, streams, acc);
+            gammaScan = queryGammaCounts(conn, parquetExpr, timeFilter, ids.gammaCounts, streams, acc);
         }
-        if (hadGammaHigh && !ids.gammaCounts.isEmpty()) {
-            queryGammaHighQuickRecovery(conn, parquetExpr, timeFilter, ids.gammaCounts, streams, acc);
+        if (!gammaScan.excursionCandidates.isEmpty()) {
+            queryGammaExcursions(conn, parquetExpr, timeFilter, gammaScan.excursionCandidates, streams, acc);
+        }
+        if (!gammaScan.gammaHighDsIds.isEmpty()) {
+            queryGammaHighQuickRecovery(conn, parquetExpr, timeFilter, gammaScan.gammaHighDsIds,
+                    gammaScan.gammaHighHours, streams, acc);
         }
 
-        // 3. Vectorized neutronCounts + sparse RF gamma->neutron crosstalk when present
-        boolean hadMasterOnlyNeutronAlarm = false;
+        // 3. Single-pass vectorized neutronCounts + sparse RF gamma->neutron crosstalk when present
+        Set<Long> rfCandidateNeutronDsIds = Set.of();
         if (!ids.neutronCounts.isEmpty()) {
-            hadMasterOnlyNeutronAlarm = queryNeutronCounts(conn, parquetExpr, timeFilter, ids.neutronCounts, streams, acc);
+            rfCandidateNeutronDsIds = queryNeutronCounts(conn, parquetExpr, timeFilter, ids.neutronCounts, streams, acc);
         }
 
         // 4. Vectorized occupancy + sparse gammaAlarm (for sub-threshold & RF crosstalk) + GX daily counter resets
@@ -1081,11 +1176,26 @@ public final class SubsystemHealthBackfillWorker {
         }
 
         // Cross-correlate master-only neutron alarms with gamma alarms within <=5s (RF crosstalk)
-        if (hadMasterOnlyNeutronAlarm && !ids.neutronCounts.isEmpty()) {
-            if (!ids.gammaCounts.isEmpty()) {
-                queryGammaAlarmTimestamps(conn, parquetExpr, timeFilter, ids.gammaCounts, streams, gammaAlarmTimestampsByLane);
+        if (!rfCandidateNeutronDsIds.isEmpty()) {
+            Set<String> rfLaneUids = new HashSet<>();
+            for (Long nDsId : rfCandidateNeutronDsIds) {
+                StreamDescriptor sd = streams.get(nDsId);
+                if (sd != null && sd.targetUid() != null) {
+                    rfLaneUids.add(sd.targetUid());
+                }
             }
-            queryMasterOnlyNeutronAlarms(conn, parquetExpr, timeFilter, ids.neutronCounts, streams, acc, gammaAlarmTimestampsByLane);
+            List<Long> rfGammaDsIds = new ArrayList<>();
+            for (Long gDsId : ids.gammaCounts) {
+                StreamDescriptor sd = streams.get(gDsId);
+                if (sd != null && rfLaneUids.contains(sd.targetUid())) {
+                    rfGammaDsIds.add(gDsId);
+                }
+            }
+            if (!rfGammaDsIds.isEmpty()) {
+                queryGammaAlarmTimestamps(conn, parquetExpr, timeFilter, rfGammaDsIds, streams, gammaAlarmTimestampsByLane);
+            }
+            queryMasterOnlyNeutronAlarms(conn, parquetExpr, timeFilter,
+                    new ArrayList<>(rfCandidateNeutronDsIds), streams, acc, gammaAlarmTimestampsByLane);
         }
 
         // 5. Vectorized speed histogram (1..100 kph, excluding >100 kph artifacts)
@@ -1135,18 +1245,45 @@ public final class SubsystemHealthBackfillWorker {
         }
     }
 
+    private record GammaExcursionCandidate(
+            long dsId,
+            long hrSec,
+            double bgP50,
+            long[] chCnt,
+            double[] chMean
+    ) {}
+
+    private record GammaCountsScanResult(
+            Set<Long> gammaHighDsIds,
+            Set<Long> gammaHighHours,
+            List<GammaExcursionCandidate> excursionCandidates
+    ) {
+        static final GammaCountsScanResult EMPTY = new GammaCountsScanResult(Set.of(), Set.of(), List.of());
+    }
+
+    private static final String GAMMA_JSON_SCHEMA =
+            "{\"alarmState\":\"VARCHAR\",\"gammaGrossCount\":\"DOUBLE\","
+                    + "\"gammaCount1\":\"DOUBLE\",\"gammaCount2\":\"DOUBLE\",\"gammaCount3\":\"DOUBLE\",\"gammaCount4\":\"DOUBLE\","
+                    + "\"gammaCountPerInterval1\":\"DOUBLE\",\"gammaCountPerInterval2\":\"DOUBLE\","
+                    + "\"gammaCountPerInterval3\":\"DOUBLE\",\"gammaCountPerInterval4\":\"DOUBLE\"}";
+
+    private static final String NEUTRON_JSON_SCHEMA =
+            "{\"alarmState\":\"VARCHAR\",\"neutronGrossCount\":\"DOUBLE\","
+                    + "\"neutronCount1\":\"DOUBLE\",\"neutronCount2\":\"DOUBLE\",\"neutronCount3\":\"DOUBLE\",\"neutronCount4\":\"DOUBLE\"}";
+
     private void queryGammaThreshold(
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
-        String sql = "SELECT datastream_id, "
+        String sql = "WITH t AS ("
+                + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
-                + "COUNT(*) AS cnt, "
-                + "AVG(TRY_CAST(json_extract_string(result_json, '$.threshold') AS DOUBLE)) AS avg_thr "
+                + "TRY(from_json(result_json, '{\"threshold\":\"DOUBLE\"}')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json) "
-                + "GROUP BY datastream_id, hr";
+                + "AND result_json IS NOT NULL) "
+                + "SELECT datastream_id, hr, COUNT(*) AS cnt, AVG(j.threshold) AS avg_thr "
+                + "FROM t WHERE j IS NOT NULL GROUP BY datastream_id, hr";
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
                 long dsId = rs.getLong(1);
@@ -1163,30 +1300,30 @@ public final class SubsystemHealthBackfillWorker {
         }
     }
 
-    private boolean queryGammaCounts(
+    private GammaCountsScanResult queryGammaCounts(
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
+        // Single streaming pass: ONE TRY(from_json(...)) per row, streaming APPROX_QUANTILE, ZERO self-join!
         String sql = "WITH g_raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
-                + "upper(COALESCE(json_extract_string(result_json, '$.alarmState'), 'BACKGROUND')) AS st, "
-                + "TRY_CAST(json_extract_string(result_json, '$.gammaGrossCount') AS DOUBLE) AS gross, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.gammaCount1') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.gammaCountPerInterval1') AS DOUBLE)) AS g1, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.gammaCount2') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.gammaCountPerInterval2') AS DOUBLE)) AS g2, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.gammaCount3') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.gammaCountPerInterval3') AS DOUBLE)) AS g3, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.gammaCount4') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.gammaCountPerInterval4') AS DOUBLE)) AS g4 "
+                + "TRY(from_json(result_json, '" + GAMMA_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)), "
+                + "AND result_json IS NOT NULL), "
+                + "g_parsed AS ("
+                + "SELECT datastream_id, hr, "
+                + "upper(COALESCE(j.alarmState, 'BACKGROUND')) AS st, "
+                + "j.gammaGrossCount AS gross, "
+                + "COALESCE(j.gammaCount1, j.gammaCountPerInterval1) AS g1, "
+                + "COALESCE(j.gammaCount2, j.gammaCountPerInterval2) AS g2, "
+                + "COALESCE(j.gammaCount3, j.gammaCountPerInterval3) AS g3, "
+                + "COALESCE(j.gammaCount4, j.gammaCountPerInterval4) AS g4 "
+                + "FROM g_raw WHERE j IS NOT NULL), "
                 + "g_bg AS ("
-                + "SELECT *, (st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%') AS is_bg "
-                + "FROM g_raw), "
-                + "g_agg AS ("
+                + "SELECT *, (st = 'BACKGROUND' OR (st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%')) AS is_bg "
+                + "FROM g_parsed) "
                 + "SELECT datastream_id, hr, "
                 + "COUNT(*) AS total_rows, "
                 + "COUNT(*) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_cnt, "
@@ -1194,8 +1331,8 @@ public final class SubsystemHealthBackfillWorker {
                 + "MIN(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_min, "
                 + "MAX(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_max, "
                 + "VAR_SAMP(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_var, "
-                + "QUANTILE_CONT(gross, 0.50) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p50, "
-                + "QUANTILE_CONT(gross, 0.95) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p95, "
+                + "APPROX_QUANTILE(gross, 0.50) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p50, "
+                + "APPROX_QUANTILE(gross, 0.95) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p95, "
                 + "COUNT(*) FILTER (WHERE st LIKE '%GAMMA HIGH%') AS gh_cnt, "
                 + "COUNT(*) FILTER (WHERE st LIKE '%GAMMA LOW%') AS gl_cnt, "
                 + "COUNT(*) FILTER (WHERE is_bg AND g1 IS NOT NULL AND g1 >= 0) AS g1_cnt, "
@@ -1218,31 +1355,12 @@ public final class SubsystemHealthBackfillWorker {
                 + "MIN(g4) FILTER (WHERE is_bg AND g4 IS NOT NULL AND g4 >= 0) AS g4_min, "
                 + "MAX(g4) FILTER (WHERE is_bg AND g4 IS NOT NULL AND g4 >= 0) AS g4_max, "
                 + "VAR_SAMP(g4) FILTER (WHERE is_bg AND g4 IS NOT NULL AND g4 >= 0) AS g4_var "
-                + "FROM g_bg GROUP BY datastream_id, hr), "
-                + "g_exc AS ("
-                + "SELECT b.datastream_id, b.hr, "
-                + "COUNT(*) FILTER (WHERE b.is_bg AND b.gross IS NOT NULL AND b.gross >= 0 AND a.bg_p50 > 10.0 AND b.gross <= a.bg_p50 * 0.90) AS dip_cnt, "
-                + "LEAST(COUNT(*) FILTER (WHERE b.is_bg AND b.g1 IS NOT NULL AND a.g1_cnt >= 6 AND a.g1_mean > 5.0 AND b.g1 > a.g1_mean * 1.5), "
-                + "      COUNT(*) FILTER (WHERE b.is_bg AND b.g1 IS NOT NULL AND a.g1_cnt >= 6 AND a.g1_mean > 5.0 AND b.g1 < a.g1_mean * 0.5)) AS g1_bi, "
-                + "LEAST(COUNT(*) FILTER (WHERE b.is_bg AND b.g2 IS NOT NULL AND a.g2_cnt >= 6 AND a.g2_mean > 5.0 AND b.g2 > a.g2_mean * 1.5), "
-                + "      COUNT(*) FILTER (WHERE b.is_bg AND b.g2 IS NOT NULL AND a.g2_cnt >= 6 AND a.g2_mean > 5.0 AND b.g2 < a.g2_mean * 0.5)) AS g2_bi, "
-                + "LEAST(COUNT(*) FILTER (WHERE b.is_bg AND b.g3 IS NOT NULL AND a.g3_cnt >= 6 AND a.g3_mean > 5.0 AND b.g3 > a.g3_mean * 1.5), "
-                + "      COUNT(*) FILTER (WHERE b.is_bg AND b.g3 IS NOT NULL AND a.g3_cnt >= 6 AND a.g3_mean > 5.0 AND b.g3 < a.g3_mean * 0.5)) AS g3_bi, "
-                + "LEAST(COUNT(*) FILTER (WHERE b.is_bg AND b.g4 IS NOT NULL AND a.g4_cnt >= 6 AND a.g4_mean > 5.0 AND b.g4 > a.g4_mean * 1.5), "
-                + "      COUNT(*) FILTER (WHERE b.is_bg AND b.g4 IS NOT NULL AND a.g4_cnt >= 6 AND a.g4_mean > 5.0 AND b.g4 < a.g4_mean * 0.5)) AS g4_bi "
-                + "FROM g_bg b JOIN g_agg a ON a.datastream_id = b.datastream_id AND a.hr = b.hr "
-                + "GROUP BY b.datastream_id, b.hr) "
-                + "SELECT a.datastream_id, a.hr, a.total_rows, a.bg_cnt, a.bg_mean, a.bg_min, a.bg_max, a.bg_var, a.bg_p50, a.bg_p95, "
-                + "a.gh_cnt, a.gl_cnt, "
-                + "a.g1_cnt, a.g1_mean, a.g1_min, a.g1_max, a.g1_var, "
-                + "a.g2_cnt, a.g2_mean, a.g2_min, a.g2_max, a.g2_var, "
-                + "a.g3_cnt, a.g3_mean, a.g3_min, a.g3_max, a.g3_var, "
-                + "a.g4_cnt, a.g4_mean, a.g4_min, a.g4_max, a.g4_var, "
-                + "COALESCE(e.dip_cnt, 0), COALESCE(e.g1_bi, 0), COALESCE(e.g2_bi, 0), COALESCE(e.g3_bi, 0), COALESCE(e.g4_bi, 0) "
-                + "FROM g_agg a LEFT JOIN g_exc e ON e.datastream_id = a.datastream_id AND e.hr = a.hr "
-                + "ORDER BY a.datastream_id, a.hr";
+                + "FROM g_bg GROUP BY datastream_id, hr ORDER BY datastream_id, hr";
 
-        boolean anyGammaHigh = false;
+        Set<Long> gammaHighDsIds = new LinkedHashSet<>();
+        Set<Long> gammaHighHours = new LinkedHashSet<>();
+        List<GammaExcursionCandidate> candidates = new ArrayList<>();
+
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
                 long dsId = rs.getLong(1);
@@ -1254,16 +1372,21 @@ public final class SubsystemHealthBackfillWorker {
 
                 LaneHourBuilder hb = acc.getOrCreateLaneHour(sd, hr);
                 long bgCnt = rs.getLong(4);
+                double p50 = 0.0;
+                boolean dipCandidate = false;
                 if (bgCnt > 0L) {
                     double mean = rs.getDouble(5);
                     double min = rs.getDouble(6);
                     double max = rs.getDouble(7);
                     double var = getDoubleOrZero(rs, 8);
-                    double p50 = getDoubleOrZero(rs, 9);
+                    p50 = getDoubleOrZero(rs, 9);
                     double p95 = getDoubleOrZero(rs, 10);
                     double m2 = bgCnt > 1L ? Math.max(0.0, var * (bgCnt - 1L)) : 0.0;
                     hb.gammaAcc.merge(new OnlineWelfordAccumulator(bgCnt, mean, m2, min, max));
                     hb.mergeGammaQuantiles(bgCnt, p50, p95);
+                    if (p50 > 10.0 && min <= p50 * 0.90) {
+                        dipCandidate = true;
+                    }
                 }
 
                 int ghCnt = rs.getInt(11);
@@ -1271,7 +1394,8 @@ public final class SubsystemHealthBackfillWorker {
                 if (ghCnt > 0) {
                     hb.gammaHighCount += ghCnt;
                     hb.addFaultTick(Instant.ofEpochSecond(hr), "GAMMA_HIGH", Severity.ADVISORY.name());
-                    anyGammaHigh = true;
+                    gammaHighDsIds.add(dsId);
+                    gammaHighHours.add(hr);
                 }
                 if (glCnt > 0) {
                     hb.gammaLowCount += glCnt;
@@ -1279,58 +1403,164 @@ public final class SubsystemHealthBackfillWorker {
                 }
 
                 int col = 13;
+                long[] chCnts = new long[4];
+                double[] chMeans = new double[4];
+                boolean biCandidate = false;
                 for (int c = 0; c < 4; c++) {
                     long cCnt = rs.getLong(col++);
                     double cMean = getDoubleOrZero(rs, col++);
                     double cMin = getDoubleOrZero(rs, col++);
                     double cMax = getDoubleOrZero(rs, col++);
                     double cVar = getDoubleOrZero(rs, col++);
+                    chCnts[c] = cCnt;
+                    chMeans[c] = cMean;
                     if (cCnt > 0L) {
                         hb.hasGammaChannels = true;
                         double cm2 = cCnt > 1L ? Math.max(0.0, cVar * (cCnt - 1L)) : 0.0;
                         hb.gammaChAcc[c].merge(new OnlineWelfordAccumulator(cCnt, cMean, cm2, cMin, cMax));
+                        if (cCnt >= 6L && cMean > 5.0 && cMax > cMean * 1.5 && cMin < cMean * 0.5) {
+                            biCandidate = true;
+                        }
                     }
                 }
-                hb.bgSuppressionDipCount += rs.getInt(33);
-                for (int c = 0; c < 4; c++) {
-                    hb.gammaChBidirectionalSpikes[c] += rs.getInt(34 + c);
+                if (dipCandidate || biCandidate) {
+                    candidates.add(new GammaExcursionCandidate(dsId, hr, p50, chCnts, chMeans));
                 }
             }
         }
-        return anyGammaHigh;
+        return new GammaCountsScanResult(gammaHighDsIds, gammaHighHours, candidates);
+    }
+
+    /**
+     * Targeted second pass executed ONLY for the rare {@code (datastream_id, hr)} buckets whose
+     * streaming Pass-1 bounds actually met background suppression dip or bidirectional HV spike
+     * conditions — avoids full-table self-joins on 30M-row healthy 1 Hz months.
+     */
+    private void queryGammaExcursions(
+            Connection conn, String parquetExpr, String timeFilter,
+            List<GammaExcursionCandidate> candidates,
+            Map<Long, StreamDescriptor> streams, MonthAccumulator acc
+    ) throws SQLException {
+        // Chunk candidate lists so SQL VALUES stays tiny even in pathological stress scenarios
+        final int chunkSize = 256;
+        for (int start = 0; start < candidates.size(); start += chunkSize) {
+            List<GammaExcursionCandidate> slice = candidates.subList(start, Math.min(candidates.size(), start + chunkSize));
+            Set<Long> candDsIds = new LinkedHashSet<>();
+            long minHr = Long.MAX_VALUE;
+            long maxHr = Long.MIN_VALUE;
+            StringBuilder vals = new StringBuilder();
+            for (int i = 0; i < slice.size(); i++) {
+                GammaExcursionCandidate c = slice.get(i);
+                candDsIds.add(c.dsId());
+                if (c.hrSec() < minHr) minHr = c.hrSec();
+                if (c.hrSec() > maxHr) maxHr = c.hrSec();
+                if (i > 0) vals.append(", ");
+                vals.append(String.format(Locale.US,
+                        "(%d::BIGINT, %d::BIGINT, %.6f::DOUBLE, %d::BIGINT, %.6f::DOUBLE, %d::BIGINT, %.6f::DOUBLE, %d::BIGINT, %.6f::DOUBLE, %d::BIGINT, %.6f::DOUBLE)",
+                        c.dsId(), c.hrSec(), c.bgP50(),
+                        c.chCnt()[0], c.chMean()[0],
+                        c.chCnt()[1], c.chMean()[1],
+                        c.chCnt()[2], c.chMean()[2],
+                        c.chCnt()[3], c.chMean()[3]));
+            }
+            String tightTimeFilter = "p.phenomenon_time >= TIMESTAMP '" + DUCKDB_TS_FMT.format(Instant.ofEpochSecond(minHr))
+                    + "' AND p.phenomenon_time < TIMESTAMP '" + DUCKDB_TS_FMT.format(Instant.ofEpochSecond(maxHr + 3600L)) + "'";
+            String sql = "WITH cand(datastream_id, hr, bg_p50, g1_cnt, g1_mean, g2_cnt, g2_mean, g3_cnt, g3_mean, g4_cnt, g4_mean) AS ("
+                    + "VALUES " + vals + "), "
+                    + "g_matched AS ("
+                    + "SELECT p.datastream_id, a.hr, a.bg_p50, "
+                    + "a.g1_cnt, a.g1_mean, a.g2_cnt, a.g2_mean, a.g3_cnt, a.g3_mean, a.g4_cnt, a.g4_mean, "
+                    + "p.result_json "
+                    + "FROM " + parquetExpr + " p "
+                    + "JOIN cand a ON a.datastream_id = p.datastream_id "
+                    + "  AND a.hr = CAST(floor(epoch(p.phenomenon_time) / 3600) AS BIGINT) * 3600 "
+                    + "WHERE p.datastream_id IN (" + joinLongs(new ArrayList<>(candDsIds)) + ") AND " + tightTimeFilter + " "
+                    + "AND p.result_json IS NOT NULL), "
+                    + "g_raw AS ("
+                    + "SELECT datastream_id, hr, bg_p50, "
+                    + "g1_cnt, g1_mean, g2_cnt, g2_mean, g3_cnt, g3_mean, g4_cnt, g4_mean, "
+                    + "TRY(from_json(result_json, '" + GAMMA_JSON_SCHEMA + "')) AS j "
+                    + "FROM g_matched), "
+                    + "g_bg AS ("
+                    + "SELECT datastream_id, hr, bg_p50, "
+                    + "g1_cnt, g1_mean, g2_cnt, g2_mean, g3_cnt, g3_mean, g4_cnt, g4_mean, "
+                    + "upper(COALESCE(j.alarmState, 'BACKGROUND')) AS st, "
+                    + "j.gammaGrossCount AS gross, "
+                    + "COALESCE(j.gammaCount1, j.gammaCountPerInterval1) AS g1, "
+                    + "COALESCE(j.gammaCount2, j.gammaCountPerInterval2) AS g2, "
+                    + "COALESCE(j.gammaCount3, j.gammaCountPerInterval3) AS g3, "
+                    + "COALESCE(j.gammaCount4, j.gammaCountPerInterval4) AS g4 "
+                    + "FROM g_raw WHERE j IS NOT NULL) "
+                    + "SELECT datastream_id, hr, "
+                    + "COUNT(*) FILTER (WHERE gross IS NOT NULL AND gross >= 0 AND bg_p50 > 10.0 AND gross <= bg_p50 * 0.90) AS dip_cnt, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g1 IS NOT NULL AND g1_cnt >= 6 AND g1_mean > 5.0 AND g1 > g1_mean * 1.5), "
+                    + "      COUNT(*) FILTER (WHERE g1 IS NOT NULL AND g1_cnt >= 6 AND g1_mean > 5.0 AND g1 < g1_mean * 0.5)) AS g1_bi, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g2 IS NOT NULL AND g2_cnt >= 6 AND g2_mean > 5.0 AND g2 > g2_mean * 1.5), "
+                    + "      COUNT(*) FILTER (WHERE g2 IS NOT NULL AND g2_cnt >= 6 AND g2_mean > 5.0 AND g2 < g2_mean * 0.5)) AS g2_bi, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g3 IS NOT NULL AND g3_cnt >= 6 AND g3_mean > 5.0 AND g3 > g3_mean * 1.5), "
+                    + "      COUNT(*) FILTER (WHERE g3 IS NOT NULL AND g3_cnt >= 6 AND g3_mean > 5.0 AND g3 < g3_mean * 0.5)) AS g3_bi, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g4 IS NOT NULL AND g4_cnt >= 6 AND g4_mean > 5.0 AND g4 > g4_mean * 1.5), "
+                    + "      COUNT(*) FILTER (WHERE g4 IS NOT NULL AND g4_cnt >= 6 AND g4_mean > 5.0 AND g4 < g4_mean * 0.5)) AS g4_bi "
+                    + "FROM g_bg "
+                    + "WHERE st = 'BACKGROUND' OR (st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%') "
+                    + "GROUP BY datastream_id, hr";
+            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                while (rs.next()) {
+                    StreamDescriptor sd = streams.get(rs.getLong(1));
+                    if (sd == null) continue;
+                    LaneHourBuilder hb = acc.getOrCreateLaneHour(sd, rs.getLong(2));
+                    hb.bgSuppressionDipCount += rs.getInt(3);
+                    for (int c = 0; c < 4; c++) {
+                        hb.gammaChBidirectionalSpikes[c] += rs.getInt(4 + c);
+                    }
+                }
+            }
+        }
     }
 
     private void queryGammaHighQuickRecovery(
-            Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
+            Connection conn, String parquetExpr, String timeFilter,
+            Set<Long> ghDsIds, Set<Long> ghHours,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
+        // Include hr and hr+3600 so cross-hour quick recoveries within 5 minutes are captured while scanning minimal rows.
+        Set<Long> targetHours = new LinkedHashSet<>();
+        for (Long hr : ghHours) {
+            targetHours.add(hr);
+            targetHours.add(hr + 3600L);
+        }
         String sql = "WITH raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
                 + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "upper(COALESCE(json_extract_string(result_json, '$.alarmState'), 'BACKGROUND')) AS st, "
-                + "TRY_CAST(json_extract_string(result_json, '$.gammaGrossCount') AS DOUBLE) AS gross "
+                + "TRY(from_json(result_json, '{\"alarmState\":\"VARCHAR\",\"gammaGrossCount\":\"DOUBLE\"}')) AS j "
                 + "FROM " + parquetExpr + " "
-                + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)), "
+                + "WHERE datastream_id IN (" + joinLongs(new ArrayList<>(ghDsIds)) + ") AND " + timeFilter + " "
+                + "AND CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 IN (" + joinLongs(new ArrayList<>(targetHours)) + ") "
+                + "AND result_json IS NOT NULL), "
+                + "parsed AS ("
+                + "SELECT datastream_id, hr, ts_ms, "
+                + "upper(COALESCE(j.alarmState, 'BACKGROUND')) AS st, "
+                + "j.gammaGrossCount AS gross "
+                + "FROM raw WHERE j IS NOT NULL), "
                 + "hr_nom AS ("
-                + "SELECT datastream_id, hr, QUANTILE_CONT(gross, 0.50) AS nom_bg "
-                + "FROM raw WHERE st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%' "
+                + "SELECT datastream_id, hr, APPROX_QUANTILE(gross, 0.50) AS nom_bg "
+                + "FROM parsed WHERE st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%' "
                 + "AND gross IS NOT NULL AND gross > 0 GROUP BY datastream_id, hr), "
                 + "ds_nom AS ("
-                + "SELECT datastream_id, QUANTILE_CONT(gross, 0.50) AS nom_bg "
-                + "FROM raw WHERE st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%' "
+                + "SELECT datastream_id, APPROX_QUANTILE(gross, 0.50) AS nom_bg "
+                + "FROM parsed WHERE st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%' "
                 + "AND gross IS NOT NULL AND gross > 0 GROUP BY datastream_id), "
                 + "gh AS ("
                 + "SELECT r.datastream_id, r.hr, r.ts_ms, COALESCE(n.nom_bg, d.nom_bg) AS nom_bg "
-                + "FROM raw r "
+                + "FROM parsed r "
                 + "LEFT JOIN hr_nom n ON n.datastream_id = r.datastream_id AND n.hr = r.hr "
                 + "LEFT JOIN ds_nom d ON d.datastream_id = r.datastream_id "
                 + "WHERE r.st LIKE '%GAMMA HIGH%') "
                 + "SELECT g.datastream_id, g.hr, COUNT(*) AS quick_cnt "
                 + "FROM gh g "
                 + "WHERE EXISTS ("
-                + "  SELECT 1 FROM raw b "
+                + "  SELECT 1 FROM parsed b "
                 + "  WHERE b.datastream_id = g.datastream_id "
                 + "    AND b.ts_ms > g.ts_ms AND b.ts_ms <= g.ts_ms + 300000 "
                 + "    AND b.st NOT LIKE '%GAMMA HIGH%' AND b.st NOT LIKE '%GAMMA LOW%' AND b.st NOT LIKE '%ALARM%' "
@@ -1347,24 +1577,26 @@ public final class SubsystemHealthBackfillWorker {
         }
     }
 
-    private boolean queryNeutronCounts(
+    private Set<Long> queryNeutronCounts(
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
         String sql = "WITH n_raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
-                + "upper(COALESCE(json_extract_string(result_json, '$.alarmState'), 'BACKGROUND')) AS st, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronGrossCount') AS DOUBLE) AS gross, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount1') AS DOUBLE) AS n1, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount2') AS DOUBLE) AS n2, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount3') AS DOUBLE) AS n3, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount4') AS DOUBLE) AS n4 "
+                + "TRY(from_json(result_json, '" + NEUTRON_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)), "
+                + "AND result_json IS NOT NULL), "
+                + "n_parsed AS ("
+                + "SELECT datastream_id, hr, "
+                + "upper(COALESCE(j.alarmState, 'BACKGROUND')) AS st, "
+                + "j.neutronGrossCount AS gross, "
+                + "j.neutronCount1 AS n1, j.neutronCount2 AS n2, j.neutronCount3 AS n3, j.neutronCount4 AS n4 "
+                + "FROM n_raw WHERE j IS NOT NULL), "
                 + "n_bg AS ("
-                + "SELECT *, (st NOT LIKE '%NEUTRON HIGH%' AND st NOT LIKE '%ALARM%') AS is_bg FROM n_raw) "
+                + "SELECT *, (st = 'BACKGROUND' OR (st NOT LIKE '%NEUTRON HIGH%' AND st NOT LIKE '%ALARM%')) AS is_bg "
+                + "FROM n_parsed) "
                 + "SELECT datastream_id, hr, "
                 + "COUNT(*) AS total_rows, "
                 + "COUNT(*) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_cnt, "
@@ -1372,8 +1604,8 @@ public final class SubsystemHealthBackfillWorker {
                 + "MIN(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_min, "
                 + "MAX(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_max, "
                 + "VAR_SAMP(gross) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_var, "
-                + "QUANTILE_CONT(gross, 0.50) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p50, "
-                + "QUANTILE_CONT(gross, 0.95) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p95, "
+                + "APPROX_QUANTILE(gross, 0.50) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p50, "
+                + "APPROX_QUANTILE(gross, 0.95) FILTER (WHERE is_bg AND gross IS NOT NULL AND gross >= 0) AS bg_p95, "
                 + "COUNT(*) FILTER (WHERE st LIKE '%NEUTRON HIGH%') AS nh_cnt, "
                 + "COUNT(*) FILTER (WHERE st LIKE '%ALARM%' AND n1 IS NOT NULL AND n2 IS NOT NULL AND n3 IS NOT NULL AND n4 IS NOT NULL "
                 + "                 AND (n1 + n2) >= 4.0 * GREATEST(1.0, n3 + n4)) AS rf_cand_cnt, "
@@ -1399,7 +1631,7 @@ public final class SubsystemHealthBackfillWorker {
                 + "                 AND n4 >= GREATEST(5.0, ((GREATEST(0.0, n1) + GREATEST(0.0, n2) + GREATEST(0.0, n3)) / 3.0) * 5.0)) AS n4_spk "
                 + "FROM n_bg GROUP BY datastream_id, hr ORDER BY datastream_id, hr";
 
-        boolean anyRfCandidate = false;
+        Set<Long> rfCandidateDsIds = new LinkedHashSet<>();
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
                 long dsId = rs.getLong(1);
@@ -1423,7 +1655,7 @@ public final class SubsystemHealthBackfillWorker {
                 }
                 hb.neutronHighCount += rs.getInt(11);
                 if (rs.getInt(12) > 0) {
-                    anyRfCandidate = true;
+                    rfCandidateDsIds.add(dsId);
                 }
                 int col = 13;
                 for (int c = 0; c < 4; c++) {
@@ -1439,18 +1671,21 @@ public final class SubsystemHealthBackfillWorker {
                 }
             }
         }
-        return anyRfCandidate;
+        return rfCandidateDsIds;
     }
 
     private void queryGammaAlarmTimestamps(
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, Map<String, List<Long>> outByLane
     ) throws SQLException {
-        String sql = "SELECT datastream_id, CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms "
+        String sql = "WITH g AS ("
+                + "SELECT datastream_id, CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
+                + "TRY(from_json(result_json, '{\"alarmState\":\"VARCHAR\"}')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json) "
-                + "AND upper(COALESCE(json_extract_string(result_json, '$.alarmState'), '')) LIKE '%ALARM%'";
+                + "AND result_json IS NOT NULL) "
+                + "SELECT datastream_id, ts_ms FROM g "
+                + "WHERE j IS NOT NULL AND upper(COALESCE(j.alarmState, '')) LIKE '%ALARM%'";
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
                 StreamDescriptor sd = streams.get(rs.getLong(1));
@@ -1472,17 +1707,15 @@ public final class SubsystemHealthBackfillWorker {
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
                 + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount1') AS DOUBLE) AS n1, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount2') AS DOUBLE) AS n2, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount3') AS DOUBLE) AS n3, "
-                + "TRY_CAST(json_extract_string(result_json, '$.neutronCount4') AS DOUBLE) AS n4 "
+                + "TRY(from_json(result_json, '" + NEUTRON_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json) "
-                + "AND upper(COALESCE(json_extract_string(result_json, '$.alarmState'), '')) LIKE '%ALARM%') "
+                + "AND result_json IS NOT NULL) "
                 + "SELECT datastream_id, hr, ts_ms FROM n_al "
-                + "WHERE n1 IS NOT NULL AND n2 IS NOT NULL AND n3 IS NOT NULL AND n4 IS NOT NULL "
-                + "AND (n1 + n2) >= 4.0 * GREATEST(1.0, n3 + n4)";
+                + "WHERE j IS NOT NULL AND upper(COALESCE(j.alarmState, '')) LIKE '%ALARM%' "
+                + "AND j.neutronCount1 IS NOT NULL AND j.neutronCount2 IS NOT NULL "
+                + "AND j.neutronCount3 IS NOT NULL AND j.neutronCount4 IS NOT NULL "
+                + "AND (j.neutronCount1 + j.neutronCount2) >= 4.0 * GREATEST(1.0, j.neutronCount3 + j.neutronCount4)";
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
                 StreamDescriptor sd = streams.get(rs.getLong(1));
@@ -1498,31 +1731,69 @@ public final class SubsystemHealthBackfillWorker {
         }
     }
 
+    private static final String OCCUPANCY_JSON_SCHEMA =
+            "{\"gammaAlarm\":\"BOOLEAN\",\"neutronAlarm\":\"BOOLEAN\","
+                    + "\"startTime\":\"VARCHAR\",\"endTime\":\"VARCHAR\",\"duration\":\"DOUBLE\","
+                    + "\"maxGamma\":\"DOUBLE\",\"maxGammaCount\":\"DOUBLE\",\"occupancyCount\":\"INTEGER\"}";
+
+    private static final String SPEED_JSON_SCHEMA =
+            "{\"speedKPH\":\"DOUBLE\",\"speedKph\":\"DOUBLE\",\"speedMPH\":\"DOUBLE\"}";
+
+    private static final String TAMPER_JSON_SCHEMA =
+            "{\"tamperStatus\":\"BOOLEAN\",\"tamperState\":\"BOOLEAN\",\"tamper\":\"BOOLEAN\"}";
+
+    private static final String CONN_JSON_SCHEMA =
+            "{\"isConnected\":\"BOOLEAN\",\"connected\":\"BOOLEAN\"}";
+
+    private static final String DAILY_FILE_JSON_SCHEMA =
+            "{\"rapiscanMessage\":\"VARCHAR\",\"rpmMessage\":\"VARCHAR\",\"aspectMessage\":\"VARCHAR\",\"line\":\"VARCHAR\"}";
+
+    private static final String OCR_JSON_SCHEMA =
+            "{\"confidence\":\"DOUBLE\",\"value\":\"VARCHAR\",\"normalizedValue\":\"VARCHAR\"}";
+
+    private static final String MOBILE_JSON_SCHEMA =
+            "{\"batteryCharge\":\"DOUBLE\",\"batteryChargePct\":\"DOUBLE\",\"battery\":\"DOUBLE\","
+                    + "\"estimatedFullRuntimeMin\":\"DOUBLE\",\"batteryRuntimeMin\":\"DOUBLE\",\"estimatedRuntimeMin\":\"DOUBLE\","
+                    + "\"coldStartStabSec\":\"DOUBLE\",\"stabilizationTimeSec\":\"DOUBLE\",\"stabilizationDurationSec\":\"DOUBLE\","
+                    + "\"stabilizationLockLost\":\"BOOLEAN\",\"stabilizationLost\":\"BOOLEAN\","
+                    + "\"k40PeakDriftPct\":\"DOUBLE\",\"k40DriftPct\":\"DOUBLE\","
+                    + "\"energyResolutionFwhmPct\":\"DOUBLE\",\"fwhmPct\":\"DOUBLE\","
+                    + "\"rtcClockSkewSec\":\"DOUBLE\",\"gpsFixValid\":\"BOOLEAN\","
+                    + "\"lat\":\"DOUBLE\",\"latitude\":\"DOUBLE\",\"lon\":\"DOUBLE\",\"longitude\":\"DOUBLE\","
+                    + "\"sensorLocation\":{\"lat\":\"DOUBLE\",\"lon\":\"DOUBLE\"},"
+                    + "\"firmwareVersion\":\"VARCHAR\"}";
+
     private void queryOccupancy(
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc, Map<String, List<Long>> gammaAlarmMsByLane
     ) throws SQLException {
-        // 4a. Vectorized hourly occupancy aggregates
-        String aggSql = "WITH occ AS ("
+        // 4a. Vectorized hourly occupancy aggregates (single TRY(from_json(...)) per row)
+        String aggSql = "WITH o_raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.gammaAlarm') AS BOOLEAN), false) AS g_al, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.neutronAlarm') AS BOOLEAN), false) AS n_al, "
-                + "COALESCE("
-                + "  TRY_CAST(json_extract_string(result_json, '$.endTime') AS DOUBLE) - TRY_CAST(json_extract_string(result_json, '$.startTime') AS DOUBLE), "
-                + "  epoch(TRY_CAST(json_extract_string(result_json, '$.endTime') AS TIMESTAMPTZ)) - epoch(TRY_CAST(json_extract_string(result_json, '$.startTime') AS TIMESTAMPTZ)), "
-                + "  TRY_CAST(json_extract_string(result_json, '$.duration') AS DOUBLE), "
-                + "  3.0) AS dur_s "
+                + "TRY(from_json(result_json, '" + OCCUPANCY_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)) "
+                + "AND result_json IS NOT NULL), "
+                + "occ AS ("
+                + "SELECT datastream_id, hr, "
+                + "COALESCE(j.gammaAlarm, false) AS g_al, "
+                + "COALESCE(j.neutronAlarm, false) AS n_al, "
+                + "COALESCE("
+                + "  TRY_CAST(j.endTime AS DOUBLE) - TRY_CAST(j.startTime AS DOUBLE), "
+                + "  epoch(TRY_CAST(j.endTime AS TIMESTAMPTZ)) - epoch(TRY_CAST(j.startTime AS TIMESTAMPTZ)), "
+                + "  j.duration, 3.0) AS dur_s, "
+                + "j.occupancyCount AS occ_num "
+                + "FROM o_raw WHERE j IS NOT NULL) "
                 + "SELECT datastream_id, hr, COUNT(*) AS cnt, "
                 + "COUNT(*) FILTER (WHERE g_al) AS g_cnt, "
                 + "COUNT(*) FILTER (WHERE n_al) AS n_cnt, "
                 + "COUNT(*) FILTER (WHERE g_al AND n_al) AS gn_cnt, "
-                + "COUNT(*) FILTER (WHERE dur_s > 0.0 AND dur_s < 1.0) AS ghost_cnt "
+                + "COUNT(*) FILTER (WHERE dur_s > 0.0 AND dur_s < 1.0) AS ghost_cnt, "
+                + "COUNT(*) FILTER (WHERE occ_num IS NOT NULL AND occ_num >= 0) AS gx_cnt "
                 + "FROM occ GROUP BY datastream_id, hr ORDER BY datastream_id, hr";
         boolean anyGammaAlarm = false;
+        boolean anyGxCounter = false;
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(aggSql)) {
             while (rs.next()) {
                 StreamDescriptor sd = streams.get(rs.getLong(1));
@@ -1544,20 +1815,24 @@ public final class SubsystemHealthBackfillWorker {
                 if (gCnt > 0) {
                     anyGammaAlarm = true;
                 }
+                if (rs.getInt(8) > 0) {
+                    anyGxCounter = true;
+                }
             }
         }
 
         // 4b. Sparse gamma-alarmed occupancy records for sub-threshold gamma alarm check & RF crosstalk correlation
         if (anyGammaAlarm) {
-            String alarmSql = "SELECT datastream_id, "
+            String alarmSql = "WITH o_raw AS ("
+                    + "SELECT datastream_id, "
                     + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
                     + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                    + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.maxGamma') AS DOUBLE), "
-                    + "         TRY_CAST(json_extract_string(result_json, '$.maxGammaCount') AS DOUBLE)) AS max_g "
+                    + "TRY(from_json(result_json, '{\"gammaAlarm\":\"BOOLEAN\",\"maxGamma\":\"DOUBLE\",\"maxGammaCount\":\"DOUBLE\"}')) AS j "
                     + "FROM " + parquetExpr + " "
                     + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                    + "AND result_json IS NOT NULL AND json_valid(result_json) "
-                    + "AND COALESCE(TRY_CAST(json_extract_string(result_json, '$.gammaAlarm') AS BOOLEAN), false)";
+                    + "AND result_json IS NOT NULL) "
+                    + "SELECT datastream_id, hr, ts_ms, COALESCE(j.maxGamma, j.maxGammaCount) AS max_g "
+                    + "FROM o_raw WHERE j IS NOT NULL AND COALESCE(j.gammaAlarm, false)";
             try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(alarmSql)) {
                 while (rs.next()) {
                     StreamDescriptor sd = streams.get(rs.getLong(1));
@@ -1574,27 +1849,29 @@ public final class SubsystemHealthBackfillWorker {
         }
 
         // 4c. Sparse daily occupancyCounter (GX) resets & midnight rollover clock skew via window LAG
-        String gxSql = "WITH gx AS ("
-                + "SELECT datastream_id, "
-                + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "CAST(phenomenon_time AS DATE) AS dt, "
-                + "TRY_CAST(json_extract_string(result_json, '$.occupancyCount') AS INTEGER) AS occ_num "
-                + "FROM " + parquetExpr + " "
-                + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)), "
-                + "lagged AS ("
-                + "SELECT datastream_id, ts_ms, dt, occ_num, "
-                + "LAG(occ_num) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_num, "
-                + "LAG(dt) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_dt "
-                + "FROM gx WHERE occ_num IS NOT NULL AND occ_num >= 0) "
-                + "SELECT datastream_id, ts_ms, occ_num FROM lagged "
-                + "WHERE prev_num IS NULL OR occ_num < prev_num OR dt <> prev_dt "
-                + "ORDER BY datastream_id, ts_ms";
-        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(gxSql)) {
-            while (rs.next()) {
-                StreamDescriptor sd = streams.get(rs.getLong(1));
-                if (sd == null) continue;
-                acc.trackDailyOccupancyCounter(sd, Instant.ofEpochMilli(rs.getLong(2)), rs.getInt(3));
+        if (anyGxCounter) {
+            String gxSql = "WITH gx_raw AS ("
+                    + "SELECT datastream_id, "
+                    + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
+                    + "CAST(phenomenon_time AS DATE) AS dt, "
+                    + "TRY(from_json(result_json, '{\"occupancyCount\":\"INTEGER\"}')) AS j "
+                    + "FROM " + parquetExpr + " "
+                    + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
+                    + "AND result_json IS NOT NULL), "
+                    + "lagged AS ("
+                    + "SELECT datastream_id, ts_ms, dt, j.occupancyCount AS occ_num, "
+                    + "LAG(j.occupancyCount) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_num, "
+                    + "LAG(dt) OVER (PARTITION BY datastream_id ORDER BY ts_ms) AS prev_dt "
+                    + "FROM gx_raw WHERE j IS NOT NULL AND j.occupancyCount IS NOT NULL AND j.occupancyCount >= 0) "
+                    + "SELECT datastream_id, ts_ms, occ_num FROM lagged "
+                    + "WHERE prev_num IS NULL OR occ_num < prev_num OR dt <> prev_dt "
+                    + "ORDER BY datastream_id, ts_ms";
+            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(gxSql)) {
+                while (rs.next()) {
+                    StreamDescriptor sd = streams.get(rs.getLong(1));
+                    if (sd == null) continue;
+                    acc.trackDailyOccupancyCounter(sd, Instant.ofEpochMilli(rs.getLong(2)), rs.getInt(3));
+                }
             }
         }
     }
@@ -1603,15 +1880,16 @@ public final class SubsystemHealthBackfillWorker {
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
-        String sql = "WITH sp AS ("
+        String sql = "WITH sp_raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.speedKPH') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.speedKph') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.speedMPH') AS DOUBLE) * 1.60934) AS spd "
+                + "TRY(from_json(result_json, '" + SPEED_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)) "
+                + "AND result_json IS NOT NULL), "
+                + "sp AS ("
+                + "SELECT datastream_id, hr, COALESCE(j.speedKPH, j.speedKph, j.speedMPH * 1.60934) AS spd "
+                + "FROM sp_raw WHERE j IS NOT NULL) "
                 + "SELECT datastream_id, hr, "
                 + "CASE WHEN spd IS NULL OR spd <= 0.0 THEN 0 "
                 + "     WHEN spd > 100.0 THEN 101 "
@@ -1653,18 +1931,17 @@ public final class SubsystemHealthBackfillWorker {
         String sql = "WITH t_raw AS ("
                 + "SELECT datastream_id, id_value, "
                 + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.tamperStatus') AS BOOLEAN), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.tamperState') AS BOOLEAN), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.tamper') AS BOOLEAN)) AS t_act "
+                + "TRY(from_json(result_json, '" + TAMPER_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)), "
-                + "t_cnt AS (SELECT COUNT(*) AS n FROM t_raw), "
+                + "AND result_json IS NOT NULL), "
                 + "t_lag AS ("
-                + "SELECT datastream_id, ts_ms, t_act, "
-                + "LAG(t_act) OVER (PARTITION BY datastream_id ORDER BY ts_ms, id_value) AS prev_act "
-                + "FROM t_raw WHERE t_act IS NOT NULL) "
-                + "SELECT datastream_id, ts_ms, t_act, (SELECT n FROM t_cnt) AS total_n FROM t_lag "
+                + "SELECT datastream_id, ts_ms, "
+                + "COALESCE(j.tamperStatus, j.tamperState, j.tamper) AS t_act, "
+                + "LAG(COALESCE(j.tamperStatus, j.tamperState, j.tamper)) OVER (PARTITION BY datastream_id ORDER BY ts_ms, id_value) AS prev_act, "
+                + "COUNT(*) OVER () AS total_n "
+                + "FROM t_raw WHERE j IS NOT NULL AND COALESCE(j.tamperStatus, j.tamperState, j.tamper) IS NOT NULL) "
+                + "SELECT datastream_id, ts_ms, t_act, total_n FROM t_lag "
                 + "WHERE prev_act IS NULL OR t_act <> prev_act "
                 + "ORDER BY ts_ms, datastream_id";
         boolean counted = false;
@@ -1689,17 +1966,17 @@ public final class SubsystemHealthBackfillWorker {
         String sql = "WITH c_raw AS ("
                 + "SELECT datastream_id, id_value, "
                 + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.isConnected') AS BOOLEAN), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.connected') AS BOOLEAN)) AS is_conn "
+                + "TRY(from_json(result_json, '" + CONN_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)), "
-                + "c_cnt AS (SELECT COUNT(*) AS n FROM c_raw), "
+                + "AND result_json IS NOT NULL), "
                 + "c_lag AS ("
-                + "SELECT datastream_id, ts_ms, is_conn, "
-                + "LAG(is_conn) OVER (PARTITION BY datastream_id ORDER BY ts_ms, id_value) AS prev_conn "
-                + "FROM c_raw WHERE is_conn IS NOT NULL) "
-                + "SELECT datastream_id, ts_ms, is_conn, (SELECT n FROM c_cnt) AS total_n FROM c_lag "
+                + "SELECT datastream_id, ts_ms, "
+                + "COALESCE(j.isConnected, j.connected) AS is_conn, "
+                + "LAG(COALESCE(j.isConnected, j.connected)) OVER (PARTITION BY datastream_id ORDER BY ts_ms, id_value) AS prev_conn, "
+                + "COUNT(*) OVER () AS total_n "
+                + "FROM c_raw WHERE j IS NOT NULL AND COALESCE(j.isConnected, j.connected) IS NOT NULL) "
+                + "SELECT datastream_id, ts_ms, is_conn, total_n FROM c_lag "
                 + "WHERE prev_conn IS NULL OR is_conn <> prev_conn "
                 + "ORDER BY ts_ms, datastream_id";
         boolean counted = false;
@@ -1724,7 +2001,7 @@ public final class SubsystemHealthBackfillWorker {
         String sql = "SELECT datastream_id, CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, result_json "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json) "
+                + "AND result_json IS NOT NULL "
                 + "ORDER BY datastream_id, ts_ms";
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
@@ -1743,7 +2020,7 @@ public final class SubsystemHealthBackfillWorker {
         String sql = "SELECT datastream_id, CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, result_json "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json) "
+                + "AND result_json IS NOT NULL "
                 + "ORDER BY datastream_id, ts_ms";
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
@@ -1759,15 +2036,15 @@ public final class SubsystemHealthBackfillWorker {
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
-        String sql = "WITH df AS ("
+        String sql = "WITH df_raw AS ("
                 + "SELECT datastream_id, CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "COALESCE(json_extract_string(result_json, '$.rapiscanMessage'), "
-                + "         json_extract_string(result_json, '$.rpmMessage'), "
-                + "         json_extract_string(result_json, '$.aspectMessage'), "
-                + "         json_extract_string(result_json, '$.line')) AS msg "
+                + "TRY(from_json(result_json, '" + DAILY_FILE_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)) "
+                + "AND result_json IS NOT NULL), "
+                + "df AS ("
+                + "SELECT datastream_id, ts_ms, COALESCE(j.rapiscanMessage, j.rpmMessage, j.aspectMessage, j.line) AS msg "
+                + "FROM df_raw WHERE j IS NOT NULL) "
                 + "SELECT datastream_id, ts_ms, msg FROM df "
                 + "WHERE msg IS NOT NULL AND ("
                 + "  msg LIKE 'SG1,%' OR msg LIKE 'SG2,%' OR msg LIKE 'SG3,%' "
@@ -1787,17 +2064,20 @@ public final class SubsystemHealthBackfillWorker {
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
-        String sql = "WITH o AS ("
+        String sql = "WITH o_raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
-                + "TRY_CAST(json_extract_string(result_json, '$.confidence') AS DOUBLE) AS conf, "
-                + "COALESCE(json_extract_string(result_json, '$.value'), json_extract_string(result_json, '$.normalizedValue'), '') AS val "
+                + "TRY(from_json(result_json, '" + OCR_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)) "
+                + "AND result_json IS NOT NULL), "
+                + "o AS ("
+                + "SELECT datastream_id, hr, j.confidence AS conf, "
+                + "COALESCE(j.value, j.normalizedValue, '') AS val "
+                + "FROM o_raw WHERE j IS NOT NULL) "
                 + "SELECT datastream_id, hr, COUNT(*) AS attempts, "
                 + "COUNT(*) FILTER (WHERE conf IS NOT NULL AND conf > 0.0 AND length(trim(val)) > 0) AS successes, "
-                + "QUANTILE_CONT(conf, 0.50) FILTER (WHERE conf IS NOT NULL AND conf >= 0.0) AS conf_p50 "
+                + "APPROX_QUANTILE(conf, 0.50) FILTER (WHERE conf IS NOT NULL AND conf >= 0.0) AS conf_p50 "
                 + "FROM o GROUP BY datastream_id, hr";
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             while (rs.next()) {
@@ -1821,37 +2101,28 @@ public final class SubsystemHealthBackfillWorker {
             Connection conn, String parquetExpr, String timeFilter, List<Long> dsIds,
             Map<Long, StreamDescriptor> streams, MonthAccumulator acc
     ) throws SQLException {
-        String sql = "WITH m AS ("
+        String sql = "WITH m_raw AS ("
                 + "SELECT datastream_id, "
                 + "CAST(floor(epoch(phenomenon_time) / 3600) AS BIGINT) * 3600 AS hr, "
                 + "CAST(epoch_ms(phenomenon_time) AS BIGINT) AS ts_ms, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.batteryCharge') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.batteryChargePct') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.battery') AS DOUBLE)) AS batt, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.estimatedFullRuntimeMin') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.batteryRuntimeMin') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.estimatedRuntimeMin') AS DOUBLE)) AS est_rt, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.coldStartStabSec') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.stabilizationTimeSec') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.stabilizationDurationSec') AS DOUBLE)) AS stab_s, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.stabilizationLockLost') AS BOOLEAN), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.stabilizationLost') AS BOOLEAN), false) AS lock_lost, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.k40PeakDriftPct') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.k40DriftPct') AS DOUBLE)) AS k40, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.energyResolutionFwhmPct') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.fwhmPct') AS DOUBLE)) AS fwhm, "
-                + "TRY_CAST(json_extract_string(result_json, '$.rtcClockSkewSec') AS DOUBLE) AS rtc_skew, "
-                + "TRY_CAST(json_extract_string(result_json, '$.gpsFixValid') AS BOOLEAN) AS gps_valid, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.lat') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.latitude') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.sensorLocation.lat') AS DOUBLE)) AS lat, "
-                + "COALESCE(TRY_CAST(json_extract_string(result_json, '$.lon') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.longitude') AS DOUBLE), "
-                + "         TRY_CAST(json_extract_string(result_json, '$.sensorLocation.lon') AS DOUBLE)) AS lon, "
-                + "json_extract_string(result_json, '$.firmwareVersion') AS fw "
+                + "TRY(from_json(result_json, '" + MOBILE_JSON_SCHEMA + "')) AS j "
                 + "FROM " + parquetExpr + " "
                 + "WHERE datastream_id IN (" + joinLongs(dsIds) + ") AND " + timeFilter + " "
-                + "AND result_json IS NOT NULL AND json_valid(result_json)) "
+                + "AND result_json IS NOT NULL), "
+                + "m AS ("
+                + "SELECT datastream_id, hr, ts_ms, "
+                + "COALESCE(j.batteryCharge, j.batteryChargePct, j.battery) AS batt, "
+                + "COALESCE(j.estimatedFullRuntimeMin, j.batteryRuntimeMin, j.estimatedRuntimeMin) AS est_rt, "
+                + "COALESCE(j.coldStartStabSec, j.stabilizationTimeSec, j.stabilizationDurationSec) AS stab_s, "
+                + "COALESCE(j.stabilizationLockLost, j.stabilizationLost, false) AS lock_lost, "
+                + "COALESCE(j.k40PeakDriftPct, j.k40DriftPct) AS k40, "
+                + "COALESCE(j.energyResolutionFwhmPct, j.fwhmPct) AS fwhm, "
+                + "j.rtcClockSkewSec AS rtc_skew, "
+                + "j.gpsFixValid AS gps_valid, "
+                + "COALESCE(j.lat, j.latitude, j.sensorLocation.lat) AS lat, "
+                + "COALESCE(j.lon, j.longitude, j.sensorLocation.lon) AS lon, "
+                + "j.firmwareVersion AS fw "
+                + "FROM m_raw WHERE j IS NOT NULL) "
                 + "SELECT datastream_id, hr, COUNT(*) AS cnt, "
                 + "MIN(batt) AS batt_min, MAX(batt) AS batt_max, "
                 + "ARG_MIN(batt, ts_ms) FILTER (WHERE batt IS NOT NULL) AS batt_first, "
@@ -1860,8 +2131,8 @@ public final class SubsystemHealthBackfillWorker {
                 + "MAX(ts_ms) FILTER (WHERE batt IS NOT NULL) AS batt_last_ms, "
                 + "AVG(est_rt) FILTER (WHERE est_rt IS NOT NULL AND est_rt > 0) AS avg_rt, "
                 + "COUNT(*) FILTER (WHERE stab_s IS NOT NULL AND stab_s > 0) AS stab_cnt, "
-                + "QUANTILE_CONT(stab_s, 0.50) FILTER (WHERE stab_s IS NOT NULL AND stab_s > 0) AS stab_p50, "
-                + "QUANTILE_CONT(stab_s, 0.95) FILTER (WHERE stab_s IS NOT NULL AND stab_s > 0) AS stab_p95, "
+                + "APPROX_QUANTILE(stab_s, 0.50) FILTER (WHERE stab_s IS NOT NULL AND stab_s > 0) AS stab_p50, "
+                + "APPROX_QUANTILE(stab_s, 0.95) FILTER (WHERE stab_s IS NOT NULL AND stab_s > 0) AS stab_p95, "
                 + "COUNT(*) FILTER (WHERE lock_lost) AS lock_loss_cnt, "
                 + "AVG(k40) FILTER (WHERE k40 IS NOT NULL) AS avg_k40, "
                 + "AVG(fwhm) FILTER (WHERE fwhm IS NOT NULL AND fwhm > 0) AS avg_fwhm, "

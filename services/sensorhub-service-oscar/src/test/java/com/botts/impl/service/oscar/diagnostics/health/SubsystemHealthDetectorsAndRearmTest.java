@@ -781,6 +781,232 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertTrue(pwr.referenceTags.contains("BACKUP-BATTERY-HEALTH"));
     }
 
+    @Test
+    public void subPoissonSiteBackgroundAndSmoothDiurnalRampAvoidFalseHvShortWhileRealFaultsStillFire() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 5 healthy lanes with smoothed/averaged sub-Poisson background (Fano ~ 0.01 across all channels & lanes)
+        for (int i = 1; i <= 5; i++) {
+            String uid = "lane-smooth-" + i;
+            List<LaneHourRollup> s = new ArrayList<>();
+            for (int h = 144; h >= 0; h--) {
+                long ts = endHour - (h * 3600L);
+                LaneHourRollup r = nominalLaneHour(uid, "LaneSmooth0" + i, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                r.gammaFanoRatio = 0.01;
+                r.gammaChannelFano = new double[]{0.01, 0.01, 0.01, 0.01};
+                s.add(r);
+            }
+            lanes.put(uid, s);
+        }
+
+        // Smooth diurnal thermal ramp lane (max Fano 4.6, zero bidirectional spikes -> diurnal ONLY, no HV short!)
+        List<LaneHourRollup> diurnalSeries = new ArrayList<>();
+        for (int h = 144; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            int hourOfDay = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            boolean afternoon = hourOfDay >= 14 && hourOfDay <= 17;
+            LaneHourRollup r = nominalLaneHour("lane-diurnal-smooth", "Lane07", "RAPISCAN_RPM", ts,
+                    afternoon ? 162.0 : 120.0, 1.4);
+            r.gammaFanoRatio = afternoon ? 4.6 : 0.02;
+            r.gammaChannelFano = afternoon ? new double[]{0.02, 4.6, 0.02, 4.4} : new double[]{0.01, 0.01, 0.01, 0.01};
+            r.gammaChannelMeans = afternoon ? new double[]{30.0, 51.0, 30.0, 51.0} : new double[]{30.0, 30.0, 30.0, 30.0};
+            r.gammaChannelMin = afternoon ? new double[]{29.0, 44.0, 29.0, 44.0} : new double[]{29.0, 29.0, 29.0, 29.0};
+            r.gammaChannelMax = afternoon ? new double[]{31.0, 56.0, 31.0, 56.0} : new double[]{31.0, 31.0, 31.0, 31.0};
+            diurnalSeries.add(r);
+        }
+        lanes.put("lane-diurnal-smooth", diurnalSeries);
+
+        // Real HV arcing lane (max Fano 38.99 across 8h)
+        List<LaneHourRollup> arcingSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-arcing", "Lane24", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            r.gammaFanoRatio = h <= 8 ? 38.99 : 0.01;
+            r.gammaChannelFano = h <= 8 ? new double[]{0.01, 0.01, 38.99, 0.01} : new double[]{0.01, 0.01, 0.01, 0.01};
+            arcingSeries.add(r);
+        }
+        lanes.put("lane-arcing", arcingSeries);
+
+        // Real collapsed/dead single channel (g2 = 0.5 cps vs 30 cps siblings)
+        List<LaneHourRollup> deadChSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-dead-ch", "LaneDeadCh", "RAPISCAN_RPM", ts, 90.5, 1.4);
+            r.gammaFanoRatio = 0.01;
+            r.gammaChannelFano = new double[]{0.01, 0.01, 0.01, 0.01};
+            r.gammaChannelMeans = h <= 8 ? new double[]{30.0, 0.5, 30.0, 30.0} : new double[]{30.0, 30.0, 30.0, 30.0};
+            deadChSeries.add(r);
+        }
+        lanes.put("lane-dead-ch", deadChSeries);
+
+        // Isolated stuck single channel while sibling channels have normal Poisson Fano ~ 1.05
+        List<LaneHourRollup> stuckSiblingSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-stuck-sib", "LaneStuckSib", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            r.gammaFanoRatio = 0.95;
+            r.gammaChannelFano = h <= 8 ? new double[]{0.01, 1.05, 1.02, 1.08} : new double[]{1.02, 1.05, 1.02, 1.08};
+            stuckSiblingSeries.add(r);
+        }
+        lanes.put("lane-stuck-sib", stuckSiblingSeries);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+
+        for (int i = 1; i <= 5; i++) {
+            assertNull("Sub-Poisson healthy peer lane-smooth-" + i + " must NOT false-fire DIAG-GAMMA-HV-SHORT",
+                    findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-smooth-" + i));
+        }
+        assertNotNull("Smooth diurnal ramp must still fire DIAG-GAMMA-DIURNAL",
+                findDtc(res, DtcCode.DIAG_GAMMA_DIURNAL, "lane-diurnal-smooth"));
+        assertNull("Smooth diurnal ramp (Fano 4.6, 0 bidirectional spikes) must NOT false-fire DIAG-GAMMA-HV-SHORT",
+                findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-diurnal-smooth"));
+
+        DiagnosticIndicator arcing = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-arcing");
+        assertNotNull("Real HV arcing (Fano 38.99) must fire DIAG-GAMMA-HV-SHORT", arcing);
+        assertEquals(Severity.CRITICAL.name(), arcing.severity);
+
+        DiagnosticIndicator deadCh = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-dead-ch");
+        assertNotNull("Collapsed/dead single channel must fire DIAG-GAMMA-HV-SHORT", deadCh);
+        assertEquals(Severity.CRITICAL.name(), deadCh.severity);
+
+        DiagnosticIndicator stuckSib = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-stuck-sib");
+        assertNotNull("Isolated stuck channel alongside Poisson siblings must fire DIAG-GAMMA-HV-SHORT", stuckSib);
+        assertEquals(Severity.CRITICAL.name(), stuckSib.severity);
+    }
+
+    @Test
+    public void siteWideNoSpeedSensorsAndNormCargoBaselineAvoidFalseOccSpeedWhileRealOutliersStillFire() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 5 healthy NORM-port lanes: NO speed sensors installed (speedSampleCount=0, speedMissingOrZero=10/hr)
+        // AND 6% natural NORM cargo gamma alarm rate (6 of 100 occupancies in 7d)
+        for (int i = 1; i <= 5; i++) {
+            String uid = "lane-norm-" + i;
+            List<LaneHourRollup> s = new ArrayList<>();
+            for (int h = 168; h >= 0; h--) {
+                long ts = endHour - (h * 3600L);
+                LaneHourRollup r = nominalLaneHour(uid, "LaneNorm0" + i, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                if (h < 10) {
+                    r.occupancyCount = 10; // 100 occs in 7d
+                    r.gammaAlarmCount = (h < 6) ? 1 : 0; // 6% NORM rate across all 5 healthy lanes
+                    r.speedSampleCount = 0;
+                    r.speedMissingOrZero = 10; // 100% missing because no physical speed sensor is installed
+                }
+                s.add(r);
+            }
+            lanes.put(uid, s);
+        }
+
+        // Outlier A: Ghost <1s occupancies (25 in 24h)
+        List<LaneHourRollup> ghostLane = new ArrayList<>();
+        for (int h = 168; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-ghost-out", "LaneGhost", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h < 10) {
+                r.occupancyCount = 10;
+                r.gammaAlarmCount = (h < 6) ? 1 : 0;
+                r.speedMissingOrZero = 10;
+            }
+            if (h == 2) {
+                r.ghostOccupancyLt1s = 25;
+            }
+            ghostLane.add(r);
+        }
+        lanes.put("lane-ghost-out", ghostLane);
+
+        // Outlier B: Had valid speed readings earlier in history (>7d ago), then lost speed sensor!
+        List<LaneHourRollup> lostSpeedLane = new ArrayList<>();
+        for (int h = 240; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-lost-speed", "LaneLostSpd", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h == 200) {
+                r.occupancyCount = 5;
+                r.speedSampleCount = 5;
+                r.speedModeKph = 8.0;
+            } else if (h < 10) {
+                r.occupancyCount = 10;
+                r.gammaAlarmCount = (h < 6) ? 1 : 0;
+                r.speedSampleCount = 0;
+                r.speedMissingOrZero = 10;
+            }
+            lostSpeedLane.add(r);
+        }
+        lanes.put("lane-lost-speed", lostSpeedLane);
+
+        // Outlier C: 20% gamma alarm rate vs 6% site peer median (> 6% * 2.2 = 13.2%)
+        List<LaneHourRollup> highAlarmLane = new ArrayList<>();
+        for (int h = 168; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-high-alarm", "LaneHighAlarm", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h < 10) {
+                r.occupancyCount = 10; // 100 occs
+                r.gammaAlarmCount = 2; // 20% > 13.2% peer-normalized threshold
+                r.speedMissingOrZero = 10;
+            }
+            highAlarmLane.add(r);
+        }
+        lanes.put("lane-high-alarm", highAlarmLane);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+
+        for (int i = 1; i <= 5; i++) {
+            assertNull("Healthy NORM-port lane without physical speed sensors must NOT false-fire DIAG-OCC-SPEED-ANOMALY",
+                    findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-norm-" + i));
+        }
+
+        DiagnosticIndicator ghost = findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-ghost-out");
+        assertNotNull("Ghost occupancies outlier must still fire DIAG-OCC-SPEED-ANOMALY", ghost);
+        assertTrue(ghost.observedText.contains("ghost (<1s)"));
+
+        DiagnosticIndicator lostSpd = findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-lost-speed");
+        assertNotNull("Lane that previously reported valid speed and then lost it must still fire DIAG-OCC-SPEED-ANOMALY", lostSpd);
+        assertTrue(lostSpd.observedText.contains("speed missing"));
+
+        DiagnosticIndicator highAl = findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-high-alarm");
+        assertNotNull("20% gamma alarm outlier vs 6% site peer median must still fire DIAG-OCC-SPEED-ANOMALY", highAl);
+        assertTrue(highAl.observedText.contains("site peer median"));
+    }
+
+    @Test
+    public void isolatedNeutronPoissonTicksDoNotFalseFireCoronaWhileRealBurstsStillFire() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // Healthy lane with 2 random Poisson tail noise ticks across 2 separate hours in 7d -> must NOT fire!
+        List<LaneHourRollup> noiseLane = new ArrayList<>();
+        for (int h = 144; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-n-noise", "LaneNoise", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            r.neutronChannelMax = new double[]{2.0, 2.0, 2.0, 2.0};
+            if (h == 10 || h == 70) {
+                r.neutronChannelSpikes = new int[]{0, 1, 0, 0}; // 2 total spikes across 2 hours
+                r.neutronChannelMax = new double[]{1.0, 5.0, 1.0, 1.0}; // verify same-hour max doesn't double-count!
+            }
+            noiseLane.add(r);
+        }
+        lanes.put("lane-n-noise", noiseLane);
+
+        // Real bursty corona lane: 6 spikes across 2 hours on n2 -> MUST fire!
+        List<LaneHourRollup> burstLane = new ArrayList<>();
+        for (int h = 144; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-n-burst", "LaneBurst", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h == 12 || h == 36) {
+                r.neutronChannelSpikes = new int[]{0, 3, 0, 0}; // 6 spikes across 2 hours >= 5 && >= 2h
+            }
+            burstLane.add(r);
+        }
+        lanes.put("lane-n-burst", burstLane);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertNull("2 isolated Poisson noise ticks in 7d must NOT false-fire DIAG-NEUTRON-CORONA",
+                findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-n-noise"));
+        assertNotNull("Real bursty single-channel neutron corona (>=5 spikes across >=2 hours) must fire DIAG-NEUTRON-CORONA",
+                findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-n-burst"));
+    }
+
     private static EvaluationResult evaluate(
             Map<String, List<LaneHourRollup>> lanes,
             Map<String, List<MobileHourRollup>> mobiles,

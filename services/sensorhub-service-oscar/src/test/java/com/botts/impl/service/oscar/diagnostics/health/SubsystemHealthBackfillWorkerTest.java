@@ -156,6 +156,8 @@ public class SubsystemHealthBackfillWorkerTest {
             addRow(rowsByMonth, laneDs.get("lane-01").get("gammaCounts"), octTs.plusSeconds(s * 60L),
                     gammaJson(octTs.plusSeconds(s * 60L), "Background", 120, 30, 30, 30, 30));
         }
+        // Inject a malformed JSON row to verify single-parse TRY(from_json(...)) ignores corrupt records cleanly
+        addRow(rowsByMonth, laneDs.get("lane-01").get("gammaCounts"), octTs.plusSeconds(900L), "{corrupt-json");
 
         // --- 6-day continuous window (2026-11-28 .. 2026-12-03T17:59Z, spanning 2026-11 & 2026-12!) ---
         Instant windowStart = Instant.parse("2026-11-28T00:00:00Z");
@@ -476,6 +478,17 @@ public class SubsystemHealthBackfillWorkerTest {
         assertTrue("Expected DIAG-MOBILE-STAB-BATT in " + firedCodes, firedCodes.contains(DtcCode.DIAG_MOBILE_STAB_BATT.code()));
         assertTrue("Expected DIAG-CONFIG-OR-REBOOT in " + firedCodes, firedCodes.contains(DtcCode.DIAG_CONFIG_OR_REBOOT.code()));
         assertNotNull("Expected activeWeatherNotice for recent rainstorm", eval.activeWeatherNotice());
+
+        // Verify zero false DIAG-GAMMA-HV-SHORT on healthy sub-Poisson peers (lane-01..04) & diurnal lane-07
+        for (String healthySlug : List.of("lane-01", "lane-02", "lane-03", "lane-04", "lane-07")) {
+            String healthyUid = "urn:osh:system:lane:" + healthySlug;
+            boolean falseHv = eval.indicators().stream()
+                    .anyMatch(i -> DtcCode.DIAG_GAMMA_HV_SHORT.code().equals(i.dtcCode) && healthyUid.equals(i.targetUid));
+            assertFalse("Healthy/diurnal " + healthySlug + " must NOT false-fire DIAG-GAMMA-HV-SHORT", falseHv);
+        }
+        assertTrue("Faulted lane-08 must fire DIAG-GAMMA-HV-SHORT",
+                eval.indicators().stream().anyMatch(i -> DtcCode.DIAG_GAMMA_HV_SHORT.code().equals(i.dtcCode)
+                        && "urn:osh:system:lane:lane-08".equals(i.targetUid)));
 
         // 4. Assert resumable checkpoint idempotency on restart (second run skips all 3 completed months!)
         SubsystemHealthManager restarted = new SubsystemHealthManager(
@@ -829,6 +842,95 @@ public class SubsystemHealthBackfillWorkerTest {
             mgr.requestStop();
             mgr.awaitStop(2, java.util.concurrent.TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    public void byteBudgetSplitsHeavyDaysWhilePackingSmallDaysAndColumnPruningSkipsAbsentStreams() throws Exception {
+        // 1. Verify byte-budget splitting + cross-day coalescing in chronological order
+        Path dir = tempFolder.newFolder("byte-budget").toPath();
+        List<ParquetFileRef> refs = new ArrayList<>();
+        // Day 1: two 230-byte files -> exceed 256-byte cap so split into 2 batches (and won't fit a 40-byte day-2 file)
+        for (int i = 0; i < 2; i++) {
+            Path f = dir.resolve("d1-" + i + ".parquet");
+            Files.writeString(f, "a".repeat(230), StandardCharsets.UTF_8);
+            LocalDate d1 = LocalDate.of(2026, 11, 1);
+            Instant ws = d1.atStartOfDay().toInstant(ZoneOffset.UTC).plusSeconds(i * 1800L);
+            refs.add(new ParquetFileRef(f, "RAW_TELEMETRY", d1, ws, ws.plusSeconds(1800)));
+        }
+        // Days 2..5: four tiny 40-byte files across 4 different UTC days -> coalesce into ONE single 160-byte batch!
+        for (int d = 2; d <= 5; d++) {
+            Path f = dir.resolve("d" + d + ".parquet");
+            Files.writeString(f, "b".repeat(40), StandardCharsets.UTF_8);
+            LocalDate dt = LocalDate.of(2026, 11, d);
+            Instant ws = dt.atStartOfDay().toInstant(ZoneOffset.UTC);
+            refs.add(new ParquetFileRef(f, "RAW_TELEMETRY", dt, ws, ws.plusSeconds(1800)));
+        }
+        List<List<Path>> batches = SubsystemHealthBackfillWorker.buildBoundedBatches(refs, 256L);
+        assertEquals("Expected 2 heavy-day batches + 1 coalesced small-days batch", 3, batches.size());
+        assertEquals(1, batches.get(0).size());
+        assertEquals(1, batches.get(1).size());
+        assertEquals(4, batches.get(2).size());
+
+        // 2. Verify single-parse TRY(from_json) + column-pruned SELECT DISTINCT datastream_id skips absent streams cleanly
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path pqRoot = tempFolder.newFolder("prune-pq").toPath();
+        Path stateDir = tempFolder.newFolder("prune-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-prune");
+
+        // Register all 11 stream types, but populate ONLY gammaCounts in the Parquet files!
+        Map<Long, StreamDescriptor> streams = new LinkedHashMap<>();
+        String uid = "urn:osh:system:lane:prune-01";
+        long dsId = 5000L;
+        long gammaDs = dsId;
+        for (String out : List.of("gammaCounts", "gammaThreshold", "neutronCounts", "speed",
+                "tamper", "connectionStatus", "setupGamma", "setupNeutron", "dailyFile")) {
+            streams.put(dsId++, new StreamDescriptor(dsId - 1, out, TargetType.LANE_RPM,
+                    uid, "Prune01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+        }
+        streams.put(dsId++, new StreamDescriptor(dsId - 1, "occupancy", TargetType.LANE_SYSTEM,
+                uid, "Prune01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+        streams.put(dsId++, new StreamDescriptor(dsId - 1, "vehicleOcr", TargetType.LANE_SYSTEM,
+                uid, "Prune01", "RAPISCAN_RPM", "Rapiscan", "", "1.0"));
+        streams.put(dsId++, new StreamDescriptor(dsId - 1, "status", TargetType.MOBILE_DEVICE,
+                "urn:osh:mobile:rs350-absent", "RS350-Absent", "MOBILE_RS350", "RS-350", "", "1.0"));
+
+        Map<String, List<RawObsRow>> rowsByMonth = new LinkedHashMap<>();
+        Instant base = Instant.parse("2026-12-01T10:00:00Z");
+        for (int s = 0; s < 1200; s++) {
+            Instant t = base.plusSeconds(s);
+            int g = 120 + (s % 5) - 2; // mean 120, var 2.0, zero dips/spikes -> zero Pass-2 excursion queries!
+            addRow(rowsByMonth, gammaDs, t, gammaJson(t, "Background", g, 30, 30, 30, g - 90));
+        }
+        Map<String, List<ParquetFileRef>> files = writeParquetFilesByMonth(pqRoot, rowsByMonth);
+
+        SubsystemDiagnosticsConfig diagCfg = new SubsystemDiagnosticsConfig();
+        diagCfg.backfillInitialDelaySeconds = 0;
+        diagCfg.backfillInterBatchPauseMs = 0;
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), diagCfg, stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                new DirectoryParquetArchiveSource(streams, files)
+        );
+
+        BackfillStatus done = mgr.getBackfillWorker().runPassSynchronously(false);
+        assertEquals(BackfillState.COMPLETED.name(), done.state);
+        assertEquals(1200L, done.observationsScanned);
+        assertEquals(1L, done.rollupsWritten);
+
+        List<LaneHourRollup> rollups = mgr.getStore().queryLaneRollups(
+                base.getEpochSecond() - 3600L, base.getEpochSecond() + 3600L, uid).get(uid);
+        assertNotNull(rollups);
+        assertEquals(1, rollups.size());
+        assertEquals(1200L, rollups.get(0).gammaSampleCount);
+        assertEquals(120.0, rollups.get(0).gammaBgMean, 0.01);
+        assertEquals(120.0, rollups.get(0).gammaBgP50, 1.0);
+        assertEquals(0, rollups.get(0).bgSuppressionDipCount);
     }
 
     // =========================================================================

@@ -239,8 +239,10 @@ public final class SubsystemHealthEvaluator {
         Set<String> powerLossTamperLanes = new HashSet<>();
         evaluatePowerLossTamper(safeLanes, safeTampers, safeDisconnects, window7dStart, nowSec, powerLossTamperLanes, triggered);
 
-        // Precompute trailing 48h occupancy rate per lane for "Will Not Occupy" peer comparison
+        // Precompute trailing 48h occupancy rate per lane + site-wide peer variance/speed/NORM-alarm baselines
         Map<String, Double> laneDailyOcc48h = computeLaneDailyOccupancy48h(safeLanes, window48hStart);
+        double sitePeerMedianGammaFano = computeSitePeerMedianGammaFano(safeLanes, window24hStart);
+        SiteOccSpeedPeerContext occSpeedPeer = computeSiteOccSpeedPeerContext(safeLanes, window7dStart);
 
         // ---------------------------------------------------------------------
         // 4. Per-Lane Physics & Statistical Detectors (DTCs 1..14 + 19)
@@ -262,14 +264,14 @@ public final class SubsystemHealthEvaluator {
             evaluateGammaDiurnal(laneUid, laneLabel, opView, family, driverModel, series, rainHours, peerBaseline, cfg, window7dStart, gammaSparkline, triggered);
             evaluateGammaDrift(laneUid, laneLabel, opView, family, driverModel, series, rainHours, safeTampers, window14dStart, gammaSparkline, triggered);
             evaluateGammaAlignment(laneUid, laneLabel, opView, family, driverModel, series, rainHours, cfg, window24hStart, gammaSparkline, triggered);
-            evaluateGammaHvShort(laneUid, laneLabel, opView, family, driverModel, series, window24hStart, window7dStart, gammaSparkline, triggered);
+            evaluateGammaHvShort(laneUid, laneLabel, opView, family, driverModel, series, safeLanes.size(), sitePeerMedianGammaFano, window24hStart, window7dStart, gammaSparkline, triggered);
             evaluateGammaSuppression(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, gammaSparkline, triggered);
             evaluateGammaHighRepeat(laneUid, laneLabel, opView, family, driverModel, series, rainHours, window24hStart, window7dStart, gammaSparkline, triggered);
             evaluateNeutronCorona(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, triggered);
             evaluateNeutronDrift(laneUid, laneLabel, opView, family, driverModel, series, window14dStart, triggered);
             evaluateRfGammaNeutron(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, triggered);
             evaluateTamperFlap(laneUid, laneLabel, opView, family, driverModel, series, safeTampers, powerLossTamperLanes, window24hStart, triggered);
-            evaluateOccSpeedAnomaly(laneUid, laneLabel, opView, family, driverModel, series, laneDailyOcc48h, cfg, window24hStart, window48hStart, window7dStart, triggered);
+            evaluateOccSpeedAnomaly(laneUid, laneLabel, opView, family, driverModel, series, laneDailyOcc48h, occSpeedPeer, cfg, window24hStart, window48hStart, window7dStart, triggered);
             evaluateCameraOpticsOcr(laneUid, laneLabel, opView, family, driverModel, series, window24hStart, window7dStart, triggered);
             evaluateConfigOrReboot(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, triggered);
         }
@@ -851,9 +853,43 @@ public final class SubsystemHealthEvaluator {
     }
 
     // =========================================================================
-    // 5. DIAG-GAMMA-HV-SHORT (Bidirectional spikes, Fano >3.0 or <0.15 >=6h/24h,
+    // 5. DIAG-GAMMA-HV-SHORT (Bidirectional spikes, HV arcing Fano >6.0 or
+    //    >3.0 paired with bidirectional spikes, isolated stuck/dead scaler,
     //    OR repeated/sustained Gamma Low (GL) faults >=5/7d or >=3/24h)
     // =========================================================================
+    private static double computeSitePeerMedianGammaFano(
+            Map<String, List<LaneHourRollup>> safeLanes,
+            long window24hStart
+    ) {
+        if (safeLanes == null || safeLanes.size() < 4) {
+            return Double.NaN;
+        }
+        List<Double> laneMedians = new ArrayList<>();
+        for (List<LaneHourRollup> series : safeLanes.values()) {
+            if (series == null || series.isEmpty()) continue;
+            List<Double> vals = new ArrayList<>();
+            for (LaneHourRollup r : series) {
+                if (r.bucketHourEpochSec < window24hStart || r.gammaSampleCount < 10L || r.gammaBgMean <= 5.0) {
+                    continue;
+                }
+                if (Double.isFinite(r.gammaFanoRatio) && r.gammaFanoRatio > 0.0) {
+                    vals.add(r.gammaFanoRatio);
+                }
+                if (r.gammaChannelFano != null && r.gammaChannelFano.length == 4) {
+                    for (int c = 0; c < 4; c++) {
+                        if (Double.isFinite(r.gammaChannelFano[c]) && r.gammaChannelFano[c] > 0.0) {
+                            vals.add(r.gammaChannelFano[c]);
+                        }
+                    }
+                }
+            }
+            if (!vals.isEmpty()) {
+                laneMedians.add(PeerBaselineNormalizer.median(vals));
+            }
+        }
+        return laneMedians.size() >= 4 ? PeerBaselineNormalizer.median(laneMedians) : Double.NaN;
+    }
+
     private static void evaluateGammaHvShort(
             String laneUid,
             String laneLabel,
@@ -861,11 +897,16 @@ public final class SubsystemHealthEvaluator {
             String family,
             String driverModel,
             List<LaneHourRollup> series,
+            int totalLanes,
+            double sitePeerMedianGammaFano,
             long window24hStart,
             long window7dStart,
             SparklineSeries sparkline,
             Map<String, TriggeredDtc> out
     ) {
+        boolean multiLaneSite = totalLanes >= 4;
+        boolean siteHasPoissonVariance = Double.isFinite(sitePeerMedianGammaFano) && sitePeerMedianGammaFano >= 0.35;
+
         int badHours = 0;
         int stuckOrDeadHours = 0;
         double maxFano = 0.0;
@@ -891,42 +932,48 @@ public final class SubsystemHealthEvaluator {
             }
             boolean hourBad = false;
             boolean hourCritical = false;
-
-            if (r.gammaFanoRatio > 3.0) {
-                hourBad = true;
-                if (r.gammaFanoRatio > maxFano) maxFano = r.gammaFanoRatio;
-            }
-            if (r.gammaSampleCount >= 10L && r.gammaBgMean > 5.0 && r.gammaFanoRatio > 0.0 && r.gammaFanoRatio < 0.15) {
-                hourBad = true;
-                hourCritical = true;
-                if (r.gammaFanoRatio < minFano) minFano = r.gammaFanoRatio;
-            }
+            boolean anyChBidirectional = false;
 
             for (int c = 0; c < 4; c++) {
                 boolean chBad = false;
-                if (r.gammaChannelBidirectionalSpikes != null && r.gammaChannelBidirectionalSpikes.length == 4
-                        && r.gammaChannelBidirectionalSpikes[c] > 0) {
-                    chBad = true;
-                }
-                if (r.gammaChannelMeans != null && r.gammaChannelMeans.length == 4
+                boolean hasBiSpikes = r.gammaChannelBidirectionalSpikes != null
+                        && r.gammaChannelBidirectionalSpikes.length == 4
+                        && r.gammaChannelBidirectionalSpikes[c] > 0;
+                boolean hasBiExcursion = r.gammaChannelMeans != null && r.gammaChannelMeans.length == 4
                         && r.gammaChannelMax != null && r.gammaChannelMax.length == 4
                         && r.gammaChannelMin != null && r.gammaChannelMin.length == 4
-                        && r.gammaChannelMeans[c] > 5.0) {
-                    if (r.gammaChannelMax[c] > r.gammaChannelMeans[c] * 1.5
-                            && r.gammaChannelMin[c] < r.gammaChannelMeans[c] * 0.5) {
-                        chBad = true;
-                    }
+                        && r.gammaChannelMeans[c] > 5.0
+                        && r.gammaChannelMax[c] > r.gammaChannelMeans[c] * 1.5
+                        && r.gammaChannelMin[c] < r.gammaChannelMeans[c] * 0.5;
+                if (hasBiSpikes || hasBiExcursion) {
+                    chBad = true;
+                    anyChBidirectional = true;
                 }
+
                 if (r.gammaChannelFano != null && r.gammaChannelFano.length == 4) {
                     double cf = r.gammaChannelFano[c];
-                    if (cf > 3.0) {
+                    if (cf > 6.0 || (cf > 3.0 && (hasBiSpikes || hasBiExcursion))) {
                         chBad = true;
                         if (cf > maxFano) maxFano = cf;
                     } else if (r.gammaSampleCount >= 10L && r.gammaChannelMeans != null
-                            && r.gammaChannelMeans[c] > 1.0 && cf > 0.0 && cf < 0.15) {
-                        chBad = true;
-                        hourCritical = true;
-                        if (cf < minFano) minFano = cf;
+                            && r.gammaChannelMeans[c] > 1.0 && cf > 0.0) {
+                        // Guard against naturally sub-Poisson smoothed/averaged background across all channels/lanes:
+                        // only treat low Fano as a stuck scaler when normal Poisson variance exists on a sibling or site peers.
+                        boolean hasPoissonSibling = false;
+                        for (int o = 0; o < 4; o++) {
+                            if (o != c && Double.isFinite(r.gammaChannelFano[o]) && r.gammaChannelFano[o] >= 0.35) {
+                                hasPoissonSibling = true;
+                                break;
+                            }
+                        }
+                        boolean stuckChannelFano = multiLaneSite
+                                ? (cf < 0.05 && (hasPoissonSibling || siteHasPoissonVariance))
+                                : (cf < 0.15 && hasPoissonSibling);
+                        if (stuckChannelFano) {
+                            chBad = true;
+                            hourCritical = true;
+                            if (cf < minFano) minFano = cf;
+                        }
                     }
                 }
                 if (r.gammaChannelMeans != null && r.gammaChannelMeans.length == 4) {
@@ -942,6 +989,24 @@ public final class SubsystemHealthEvaluator {
                 if (chBad) {
                     chHits[c]++;
                     hourBad = true;
+                }
+            }
+
+            // Gross high-Fano: require >6.0 or (>3.0 paired with bidirectional channel spikes) so smooth diurnal ramps don't false-fire HV arcing.
+            if (r.gammaFanoRatio > 6.0 || (r.gammaFanoRatio > 3.0 && anyChBidirectional)) {
+                hourBad = true;
+                if (r.gammaFanoRatio > maxFano) maxFano = r.gammaFanoRatio;
+            }
+            // Gross low-Fano: require <0.05 AND demonstrably Poisson peer baseline (or flatlined channel-less gross scaler on small sites).
+            if (r.gammaSampleCount >= 10L && r.gammaBgMean > 5.0 && r.gammaFanoRatio > 0.0 && r.gammaFanoRatio < 0.05) {
+                boolean flatGrossWithoutChannels = !multiLaneSite
+                        && r.gammaChannelFano == null
+                        && r.gammaBgMax > 0.0
+                        && Math.abs(r.gammaBgMax - r.gammaBgMin) < 1e-6;
+                if ((multiLaneSite && siteHasPoissonVariance) || flatGrossWithoutChannels) {
+                    hourBad = true;
+                    hourCritical = true;
+                    if (r.gammaFanoRatio < minFano) minFano = r.gammaFanoRatio;
                 }
             }
 
@@ -1159,12 +1224,12 @@ public final class SubsystemHealthEvaluator {
             if (r.bucketHourEpochSec < window7dStart) {
                 continue;
             }
+            boolean[] hourSpiked = new boolean[4];
             if (r.neutronChannelSpikes != null && r.neutronChannelSpikes.length == 4) {
                 for (int c = 0; c < 4; c++) {
                     if (r.neutronChannelSpikes[c] > 0) {
                         chSpikeTotal[c] += r.neutronChannelSpikes[c];
-                        chSpikeHours[c]++;
-                        faultTimes.add(SubsystemHealthModels.hourIso(r.bucketHourEpochSec));
+                        hourSpiked[c] = true;
                     }
                 }
             }
@@ -1176,10 +1241,18 @@ public final class SubsystemHealthEvaluator {
                     for (int o = 0; o < 4; o++) if (o != c) sibMax[idx++] = r.neutronChannelMax[o];
                     double sibMed = PeerBaselineNormalizer.median(sibMax);
                     if (r.neutronChannelMax[c] >= Math.max(5.0, sibMed * 5.0)) {
-                        chSpikeHours[c]++;
-                        chSpikeTotal[c] = Math.max(chSpikeTotal[c], chSpikeHours[c]);
-                        faultTimes.add(SubsystemHealthModels.hourIso(r.bucketHourEpochSec));
+                        hourSpiked[c] = true;
+                        if (chSpikeTotal[c] == 0) {
+                            chSpikeTotal[c] = 1;
+                        }
                     }
+                }
+            }
+            for (int c = 0; c < 4; c++) {
+                if (hourSpiked[c]) {
+                    chSpikeHours[c]++;
+                    chSpikeTotal[c] = Math.max(chSpikeTotal[c], chSpikeHours[c]);
+                    faultTimes.add(SubsystemHealthModels.hourIso(r.bucketHourEpochSec));
                 }
             }
             if (r.neutronSampleCount > 0L) {
@@ -1197,7 +1270,8 @@ public final class SubsystemHealthEvaluator {
         int worstCh = -1;
         int worstChSpikes = 0;
         for (int c = 0; c < 4; c++) {
-            if ((chSpikeTotal[c] >= 3 || chSpikeHours[c] >= 2) && chSpikeTotal[c] > worstChSpikes) {
+            if (((chSpikeTotal[c] >= 5 && chSpikeHours[c] >= 2) || chSpikeTotal[c] >= 8)
+                    && chSpikeTotal[c] > worstChSpikes) {
                 worstChSpikes = chSpikeTotal[c];
                 worstCh = c;
             }
@@ -1657,6 +1731,48 @@ public final class SubsystemHealthEvaluator {
         return dailyRates;
     }
 
+    private record SiteOccSpeedPeerContext(
+            int totalLanes,
+            int lanesWithAnyValidSpeed,
+            Double peerMedianGammaAlarmRatePct
+    ) {}
+
+    private static SiteOccSpeedPeerContext computeSiteOccSpeedPeerContext(
+            Map<String, List<LaneHourRollup>> safeLanes,
+            long window7dStart
+    ) {
+        if (safeLanes == null || safeLanes.isEmpty()) {
+            return new SiteOccSpeedPeerContext(0, 0, null);
+        }
+        int lanesWithSpeed = 0;
+        List<Double> peerAlarmRatesPct = new ArrayList<>();
+        for (List<LaneHourRollup> series : safeLanes.values()) {
+            if (series == null || series.isEmpty()) continue;
+            boolean hadValidSpeed = false;
+            int occ7d = 0;
+            int gAlarms7d = 0;
+            for (LaneHourRollup r : series) {
+                if (r.speedSampleCount > 0) {
+                    hadValidSpeed = true;
+                }
+                if (r.bucketHourEpochSec >= window7dStart) {
+                    occ7d += Math.max(0, r.occupancyCount);
+                    gAlarms7d += Math.max(0, r.gammaAlarmCount);
+                }
+            }
+            if (hadValidSpeed) {
+                lanesWithSpeed++;
+            }
+            if (occ7d >= 50) {
+                peerAlarmRatesPct.add((100.0 * gAlarms7d) / (double) occ7d);
+            }
+        }
+        Double peerMedAlarmRate = peerAlarmRatesPct.size() >= 4
+                ? PeerBaselineNormalizer.median(peerAlarmRatesPct)
+                : null;
+        return new SiteOccSpeedPeerContext(safeLanes.size(), lanesWithSpeed, peerMedAlarmRate);
+    }
+
     private static void evaluateOccSpeedAnomaly(
             String laneUid,
             String laneLabel,
@@ -1665,6 +1781,7 @@ public final class SubsystemHealthEvaluator {
             String driverModel,
             List<LaneHourRollup> series,
             Map<String, Double> laneDailyOcc48h,
+            SiteOccSpeedPeerContext occSpeedPeer,
             SubsystemDiagnosticsConfig cfg,
             long window24hStart,
             long window48hStart,
@@ -1685,10 +1802,14 @@ public final class SubsystemHealthEvaluator {
         int gammaAlarms7d = 0;
         int speedMissing7d = 0;
         int speedSamples7d = 0;
+        boolean laneEverHadValidSpeed = false;
         Map<Integer, Integer> speedModeHistogram = new HashMap<>();
 
         Set<LocalDate> priorDates = new HashSet<>();
         for (LaneHourRollup r : series) {
+            if (r.speedSampleCount > 0) {
+                laneEverHadValidSpeed = true;
+            }
             if (r.bucketHourEpochSec < window7dStart) {
                 continue;
             }
@@ -1726,7 +1847,12 @@ public final class SubsystemHealthEvaluator {
 
         boolean ghostAnomaly = ghost24h >= 20 && (baselineDailyGhost < 5.0 || ghost24h >= baselineDailyGhost * 3.0);
         double missingRatio = occ7d > 0 ? (double) speedMissing7d / (double) occ7d : 0.0;
-        boolean missingSpeed = occ7d >= 20 && missingRatio >= 0.40;
+        // On multi-lane sites (>=4 lanes), only alert on missing speed when this lane previously reported valid speed
+        // or >=50% of peer lanes have active speed sensors (avoids false positives on sites with no speed sensors installed).
+        boolean speedExpectedOnLane = occSpeedPeer == null || occSpeedPeer.totalLanes() < 4
+                || laneEverHadValidSpeed
+                || (occSpeedPeer.lanesWithAnyValidSpeed() * 2 >= occSpeedPeer.totalLanes());
+        boolean missingSpeed = speedExpectedOnLane && occ7d >= 20 && missingRatio >= 0.40;
 
         Double overallModalSpeed = null;
         int bestFreq = 0;
@@ -1741,7 +1867,13 @@ public final class SubsystemHealthEvaluator {
                 && overallModalSpeed > cfg.effectiveModalSpeedThresholdKph();
 
         double gammaAlarmRatePct = occ7d > 0 ? (100.0 * gammaAlarms7d) / (double) occ7d : 0.0;
-        boolean highGammaAlarmRate = occ7d >= 50 && gammaAlarmRatePct > cfg.effectiveGammaAlarmRateThresholdPct();
+        double baseGammaAlarmThrPct = cfg.effectiveGammaAlarmRateThresholdPct();
+        Double peerMedAlarmRatePct = occSpeedPeer != null ? occSpeedPeer.peerMedianGammaAlarmRatePct() : null;
+        // On multi-lane sites (>=4 active lanes), normalize against site-wide NORM baseline (2.2x peer median, 25% safety ceiling).
+        double effectiveGammaAlarmThrPct = peerMedAlarmRatePct != null
+                ? Math.min(25.0, Math.max(baseGammaAlarmThrPct, peerMedAlarmRatePct * 2.2))
+                : baseGammaAlarmThrPct;
+        boolean highGammaAlarmRate = occ7d >= 50 && gammaAlarmRatePct > effectiveGammaAlarmThrPct;
 
         // Dead Occupancy Sensor ("Will Not Occupy"): online (<5% offline) with 0 occupancies over >=48h
         // while sibling active lanes average >=10 occupancies/day
@@ -1795,8 +1927,13 @@ public final class SubsystemHealthEvaluator {
                 metric = Math.max(metric, overallModalSpeed);
             }
             if (highGammaAlarmRate && !stuckEveryOccAlarming) {
-                parts.add(String.format(Locale.US, "gamma alarm rate %.1f%% exceeds %.1f%% across %d occupancies",
-                        gammaAlarmRatePct, cfg.effectiveGammaAlarmRateThresholdPct(), occ7d));
+                if (peerMedAlarmRatePct != null && effectiveGammaAlarmThrPct > baseGammaAlarmThrPct) {
+                    parts.add(String.format(Locale.US, "gamma alarm rate %.1f%% exceeds %.1f%% (site peer median %.1f%%) across %d occupancies",
+                            gammaAlarmRatePct, effectiveGammaAlarmThrPct, peerMedAlarmRatePct, occ7d));
+                } else {
+                    parts.add(String.format(Locale.US, "gamma alarm rate %.1f%% exceeds %.1f%% across %d occupancies",
+                            gammaAlarmRatePct, effectiveGammaAlarmThrPct, occ7d));
+                }
                 metric = Math.max(metric, gammaAlarmRatePct);
             }
 
