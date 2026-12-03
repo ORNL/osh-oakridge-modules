@@ -24,7 +24,9 @@ import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.ExportRequest;
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.PrivacyChecklist;
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.SensitiveContext;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AnnotationScopeType;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.IndicatorState;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceCategory;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisorRegistry;
@@ -57,6 +59,7 @@ import java.nio.file.Path;
 import java.security.Principal;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.HashMap;
@@ -64,12 +67,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -404,6 +409,201 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertNotNull(active.get(0).get("ruleId"));
         assertNotNull(active.get(0).get("ruleVersion"));
         assertNotNull(handler);
+    }
+
+    @Test
+    public void deferForMaintenanceHidesFromDashboardExceptionStripKeepsVisibleOnHealthAndSerializesCleanly() throws Exception {
+        Instant now = Instant.parse("2026-12-03T02:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        SubsystemHealthManager mgr = buildSeededManager(now, clock);
+
+        ISensorHub hub = stubHub(Map.of(
+                "operator", List.of("operator"),
+                "viewer", List.of("viewer")
+        ));
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-defer");
+        SystemDiagnosticsServlet servlet = new SystemDiagnosticsServlet(
+                hub,
+                new GatewayTlsCertInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                mgr,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        // Before defer: activeMaintenanceCount == 1, deferredMaintenanceCount == 0, affectedSummary has 1 entry
+        ResponseCapture beforeResp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of(), beforeResp);
+        assertEquals(200, beforeResp.status);
+        JsonObject beforeJson = JsonParser.parseString(beforeResp.bodyUtf8()).getAsJsonObject();
+        JsonObject beforeStrip = beforeJson.getAsJsonObject("exceptionStrip");
+        assertEquals(1, beforeStrip.get("activeMaintenanceCount").getAsInt());
+        assertEquals(0, beforeStrip.get("deferredMaintenanceCount").getAsInt());
+        assertEquals(1, beforeStrip.getAsJsonArray("affectedSummary").size());
+        String indicatorId = beforeJson.getAsJsonArray("indicators").get(0).getAsJsonObject().get("indicatorId").getAsString();
+
+        // Acknowledge with DEFER_FOR_MAINTENANCE
+        ResponseCapture deferResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/" + indicatorId + "/acknowledge", "operator",
+                "{\"action\":\"DEFER_FOR_MAINTENANCE\",\"note\":\"Backordered PMT assembly - 6 week ETA\"}",
+                deferResp);
+        assertEquals(200, deferResp.status);
+        JsonObject deferJson = JsonParser.parseString(deferResp.bodyUtf8()).getAsJsonObject();
+        JsonObject deferredInd = deferJson.getAsJsonObject("indicator");
+        assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), deferredInd.get("state").getAsString());
+        assertTrue(deferredInd.get("resolvedAt").isJsonNull());
+        assertTrue(deferredInd.getAsJsonObject("ack").get("until").isJsonNull());
+        assertTrue(deferredInd.getAsJsonObject("ack").get("baselineRate").getAsDouble() > 0.0);
+
+        // After defer (includeDismissed=false default): hidden from Dashboard exception strip, STILL visible on /health!
+        ResponseCapture afterResp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of(), afterResp);
+        assertEquals(200, afterResp.status);
+        JsonObject afterJson = JsonParser.parseString(afterResp.bodyUtf8()).getAsJsonObject();
+        JsonObject afterStrip = afterJson.getAsJsonObject("exceptionStrip");
+        assertEquals(0, afterStrip.get("activeMaintenanceCount").getAsInt());
+        assertEquals(0, afterStrip.get("criticalMaintenanceCount").getAsInt());
+        assertEquals(1, afterStrip.get("deferredMaintenanceCount").getAsInt());
+        assertEquals(0, afterStrip.getAsJsonArray("affectedSummary").size());
+        assertEquals("DEFERRED_MAINTENANCE indicator must stay visible on /health when includeDismissed=false",
+                1, afterJson.getAsJsonArray("indicators").size());
+        assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(),
+                afterJson.getAsJsonArray("indicators").get(0).getAsJsonObject().get("state").getAsString());
+
+        // National summary strictly counts ACTIVE -> 0
+        ResponseCapture natResp = new ResponseCapture();
+        invokeGet(servlet, "/national-summary", "viewer", Map.of(), natResp);
+        assertEquals(200, natResp.status);
+        assertEquals(0, JsonParser.parseString(natResp.bodyUtf8()).getAsJsonObject().get("activeMaintenanceCount").getAsInt());
+
+        // Persists across re-evaluation & serializes cleanly in SUBSYSTEM_HEALTH reports (PDF/CSV/JSON/XLSX) and Fleet Export
+        mgr.evaluateAndFlushNow();
+        Instant start = now.minusSeconds(14 * 86_400L);
+
+        ByteArrayOutputStream pdfOut = new ByteArrayOutputStream();
+        new SubsystemHealthReport(pdfOut, start, now, null, ReportFormat.PDF, null, mgr).generate();
+        assertTrue(pdfOut.toByteArray().length > 2_000);
+
+        ByteArrayOutputStream csvOut = new ByteArrayOutputStream();
+        new SubsystemHealthReport(csvOut, start, now, null, ReportFormat.CSV, null, mgr).generate();
+        assertTrue(csvOut.toString(StandardCharsets.UTF_8).contains(IndicatorState.DEFERRED_MAINTENANCE.name()));
+
+        ByteArrayOutputStream jsonOut = new ByteArrayOutputStream();
+        new SubsystemHealthReport(jsonOut, start, now, null, ReportFormat.JSON, null, mgr).generate();
+        assertTrue(jsonOut.toString(StandardCharsets.UTF_8).contains(IndicatorState.DEFERRED_MAINTENANCE.name()));
+
+        ByteArrayOutputStream xlsxOut = new ByteArrayOutputStream();
+        new SubsystemHealthReport(xlsxOut, start, now, null, ReportFormat.XLSX, null, mgr).generate();
+        assertTrue(xlsxOut.toByteArray().length > 1_000);
+
+        ExportPreview exportPreview = mgr.previewFleetExport(new ExportRequest(
+                90, FleetReliabilityExporter.PSEUDONYM_EPHEMERAL, List.of("HUMID_COASTAL"), "1K_TO_5K"));
+        assertTrue("Fleet Reliability Export must serialize DEFERRED_MAINTENANCE and pass Privacy Gate",
+                exportPreview.privacyChecklist().passed());
+    }
+
+    @Test
+    public void resolveViaManagerKeepsIndicatorResolvedAcrossImmediateRefreshAndRearmsOnNewPostResolutionFaults() throws Exception {
+        AtomicReference<Instant> currentNow = new AtomicReference<>(Instant.parse("2026-12-03T02:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return currentNow.get(); }
+        };
+
+        OSCARServiceConfig oscarCfg = new OSCARServiceConfig();
+        oscarCfg.nodeId = "RESOLVE-TEST-NODE";
+        Path stateDir = tempFolder.newFolder("resolve-mgr-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-resolve");
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null,
+                oscarCfg,
+                new SubsystemDiagnosticsConfig(),
+                stateDir,
+                new HostHealthStatusInspector(missing, mutableClock),
+                new UpsStatusInspector(missing, mutableClock),
+                new GatewayTlsCertInspector(missing, mutableClock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                mutableClock,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        // Seed multi-day DIAG-GAMMA-HIGH-REPEAT history ending at 02:00 UTC
+        long t0Hour = currentNow.get().getEpochSecond();
+        for (int h = 72; h >= 0; h--) {
+            LaneHourRollup r = new LaneHourRollup();
+            r.bucketHourEpochSec = t0Hour - (h * 3600L);
+            r.laneUid = "urn:osh:system:lane:resolve-01";
+            r.laneLabel = "ResolveLane01";
+            r.equipmentFamily = "RAPISCAN_RPM";
+            r.gammaSampleCount = 3600;
+            r.gammaBgMean = 120.0;
+            r.gammaBgP50 = 120.0;
+            r.gammaBgP95 = 124.0;
+            r.gammaFanoRatio = 1.04;
+            r.neutronSampleCount = 3600;
+            r.neutronBgMean = 1.4;
+            if (h == 0 || h == 4 || h == 8 || h == 30 || h == 50) {
+                r.gammaHighCount = 1;
+                r.gammaHighQuickRecoveryCount = 1;
+            }
+            mgr.ingestLaneHourRollup(r);
+        }
+
+        var initialEval = mgr.evaluateAndFlushNow();
+        assertEquals(1, initialEval.indicators().size());
+        var activeInd = initialEval.indicators().get(0);
+        assertEquals(IndicatorState.ACTIVE.name(), activeInd.state);
+
+        // Advance clock to 02:15 UTC and click Mark Resolved
+        currentNow.set(Instant.parse("2026-12-03T02:15:00Z"));
+        var ackRes = mgr.acknowledgeIndicator(
+                activeInd.indicatorId, AckAction.RESOLVE, "Repaired HV cable", "tech1", false, ServiceCategory.HARDWARE_REPLACE);
+        assertNotNull(ackRes);
+        assertEquals(IndicatorState.RESOLVED.name(), ackRes.indicator().state);
+        assertNotNull(ackRes.indicator().resolvedAt);
+
+        // Immediate refresh at 02:16 UTC (ensureEvaluated runs fresh evaluation): MUST stay RESOLVED!
+        currentNow.set(Instant.parse("2026-12-03T02:16:00Z"));
+        Map<String, Object> defaultPayload = mgr.getSubsystemsPayload(null, null, false, 30);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> defaultInds = (List<Map<String, Object>>) defaultPayload.get("indicators");
+        assertEquals("Resolved indicator must not reappear in default active view immediately after RESOLVE",
+                0, defaultInds.size());
+
+        Map<String, Object> fullPayload = mgr.getSubsystemsPayload(null, null, true, 30);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> fullInds = (List<Map<String, Object>>) fullPayload.get("indicators");
+        assertEquals(1, fullInds.size());
+        assertEquals(IndicatorState.RESOLVED.name(), fullInds.get(0).get("state"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> ackMap = (Map<String, Object>) fullInds.get(0).get("ack");
+        assertEquals(0, ackMap.get("rearmCount"));
+
+        // Now advance clock +5h and ingest 3 NEW post-resolvedAt hourly rollups with Gamma High faults (03:00, 04:00, 05:00)
+        for (int h = 1; h <= 3; h++) {
+            LaneHourRollup post = new LaneHourRollup();
+            post.bucketHourEpochSec = t0Hour + (h * 3600L);
+            post.laneUid = "urn:osh:system:lane:resolve-01";
+            post.laneLabel = "ResolveLane01";
+            post.equipmentFamily = "RAPISCAN_RPM";
+            post.gammaSampleCount = 3600;
+            post.gammaBgMean = 120.0;
+            post.gammaBgP50 = 120.0;
+            post.gammaBgP95 = 124.0;
+            post.gammaFanoRatio = 1.04;
+            post.neutronSampleCount = 3600;
+            post.neutronBgMean = 1.4;
+            post.gammaHighCount = 1;
+            post.gammaHighQuickRecoveryCount = 1;
+            mgr.ingestLaneHourRollup(post);
+        }
+        currentNow.set(Instant.parse("2026-12-03T07:00:00Z"));
+        var rearmedEval = mgr.evaluateAndFlushNow();
+        assertEquals(1, rearmedEval.indicators().size());
+        var rearmed = rearmedEval.indicators().get(0);
+        assertEquals(IndicatorState.ACTIVE.name(), rearmed.state);
+        assertEquals(1, rearmed.ack.rearmCount);
+        assertNull(rearmed.resolvedAt);
     }
 
     private SubsystemHealthManager buildSeededManager(Instant now, Clock clock) throws Exception {

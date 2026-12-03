@@ -37,6 +37,10 @@ import com.botts.impl.service.oscar.diagnostics.health.advisor.DiagnosticContext
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisor;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisorRegistry;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentProfile;
+import com.botts.impl.service.oscar.diagnostics.health.rule.AssessmentContext;
+import com.botts.impl.service.oscar.diagnostics.health.rule.SubsystemAssessmentRegistry;
+import com.botts.impl.service.oscar.diagnostics.health.rule.SubsystemAssessmentRule;
+import com.botts.impl.service.oscar.diagnostics.health.rule.TriggeredAssessment;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -1170,6 +1174,494 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertEquals(Severity.ADVISORY.name(), ind.severity);
         assertTrue(ind.observedText.contains("PMT/HV aging drift"));
         assertTrue(ind.observedText.contains("drifted upward"));
+    }
+
+    @Test
+    public void resolvePostResolutionCutoffSuppressesPreResolutionHistoryAndRearmsOnNewPostResolutionData() {
+        long t0Hour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 4-lane site (SITE_MEDIAN peer normalization): lanes 1-3 nominal, lane 4 has multi-day diurnal + GH repeat
+        for (int idx = 1; idx <= 4; idx++) {
+            String uid = "urn:osh:system:lane:cut-0" + idx;
+            String label = "CutLane0" + idx;
+            List<LaneHourRollup> list = new ArrayList<>();
+            for (int h = 120; h >= 0; h--) {
+                long ts = t0Hour - (h * 3600L);
+                int hourOfDay = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+                LaneHourRollup r = nominalLaneHour(uid, label, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                if (idx == 4) {
+                    if (hourOfDay >= 15 && hourOfDay <= 17) {
+                        r.gammaBgMean = 160.0;
+                        r.gammaChannelMeans = new double[]{31.0, 49.0, 31.0, 49.0};
+                    }
+                    if (h == 0 || h == 4 || h == 10 || h == 30 || h == 50) {
+                        r.gammaHighCount = 1;
+                        r.gammaHighQuickRecoveryCount = 1;
+                    }
+                }
+                list.add(r);
+            }
+            lanes.put(uid, list);
+        }
+
+        // Initial evaluation at NOW -> both DIAG-GAMMA-DIURNAL and DIAG-GAMMA-HIGH-REPEAT are ACTIVE
+        EvaluationResult initial = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertEquals(PeerBaselineNormalizer.PEER_MODE_SITE_MEDIAN, initial.peerBaseline().peerMode());
+        DiagnosticIndicator diurnal = findDtc(initial, DtcCode.DIAG_GAMMA_DIURNAL, "urn:osh:system:lane:cut-04");
+        DiagnosticIndicator gh = findDtc(initial, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "urn:osh:system:lane:cut-04");
+        assertNotNull(diurnal);
+        assertNotNull(gh);
+        assertEquals(IndicatorState.ACTIVE.name(), diurnal.state);
+        assertEquals(IndicatorState.ACTIVE.name(), gh.state);
+
+        // Operator marks both RESOLVED at NOW + 15m (mid-hour -> pre-repair t0Hour partial bucket must be excluded!)
+        Instant resolvedAt = NOW.plusSeconds(900L);
+        diurnal.state = IndicatorState.RESOLVED.name();
+        diurnal.resolvedAt = resolvedAt.toString();
+        diurnal.ack = new AckMetadata("RESOLVE", "tech1", resolvedAt.toString(), null, "Replaced PMT", diurnal.currentRateMetric, 0);
+
+        gh.state = IndicatorState.RESOLVED.name();
+        gh.resolvedAt = resolvedAt.toString();
+        gh.ack = new AckMetadata("RESOLVE", "tech1", resolvedAt.toString(), null, "Shielded X-ray gap", gh.currentRateMetric, 0);
+
+        Map<String, DiagnosticIndicator> prevResolved = new LinkedHashMap<>();
+        prevResolved.put(diurnal.key(), diurnal);
+        prevResolved.put(gh.key(), gh);
+
+        // Even adding another fault into the pre-repair partial bucket (t0Hour < resolvedAt) must NOT re-arm!
+        List<LaneHourRollup> lane4 = lanes.get("urn:osh:system:lane:cut-04");
+        lane4.get(lane4.size() - 1).gammaHighCount = 4;
+        lane4.get(lane4.size() - 1).gammaHighQuickRecoveryCount = 4;
+
+        // Immediate refresh 5 minutes after RESOLVE -> both MUST stay RESOLVED with rearmCount == 0
+        EvaluationResult afterResolve = SubsystemHealthEvaluator.evaluate(
+                lanes, Map.of(), List.of(), List.of(), List.of(), prevResolved,
+                null, null, null, REGISTRY, CFG, resolvedAt.plusSeconds(300L));
+        assertEquals(PeerBaselineNormalizer.PEER_MODE_SITE_MEDIAN, afterResolve.peerBaseline().peerMode());
+        DiagnosticIndicator diurnalStillRes = findDtc(afterResolve, DtcCode.DIAG_GAMMA_DIURNAL, "urn:osh:system:lane:cut-04");
+        DiagnosticIndicator ghStillRes = findDtc(afterResolve, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "urn:osh:system:lane:cut-04");
+        assertNotNull(diurnalStillRes);
+        assertNotNull(ghStillRes);
+        assertEquals("Pre-resolution history must not immediately re-arm RESOLVED diurnal indicator",
+                IndicatorState.RESOLVED.name(), diurnalStillRes.state);
+        assertEquals(0, diurnalStillRes.ack.rearmCount);
+        assertEquals("Pre-resolution history (including partial hour bucket) must not re-arm RESOLVED GH indicator",
+                IndicatorState.RESOLVED.name(), ghStillRes.state);
+        assertEquals(0, ghStillRes.ack.rearmCount);
+
+        // Add NEW post-resolvedAt hourly rollups (t0Hour + 1h..4h) crossing 24h GH threshold (>=3 faults)
+        for (int h = 1; h <= 4; h++) {
+            long ts = t0Hour + (h * 3600L);
+            for (int idx = 1; idx <= 4; idx++) {
+                String uid = "urn:osh:system:lane:cut-0" + idx;
+                LaneHourRollup r = nominalLaneHour(uid, "CutLane0" + idx, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                if (idx == 4 && h <= 3) {
+                    r.gammaHighCount = 1;
+                    r.gammaHighQuickRecoveryCount = 1;
+                }
+                lanes.get(uid).add(r);
+            }
+        }
+        Map<String, DiagnosticIndicator> prevAfterResolve = new LinkedHashMap<>();
+        for (DiagnosticIndicator ind : afterResolve.indicators()) {
+            prevAfterResolve.put(ind.key(), ind);
+        }
+
+        EvaluationResult rearmedRes = SubsystemHealthEvaluator.evaluate(
+                lanes, Map.of(), List.of(), List.of(), List.of(), prevAfterResolve,
+                null, null, null, REGISTRY, CFG, Instant.ofEpochSecond(t0Hour + (4L * 3600L)));
+        DiagnosticIndicator ghRearmed = findDtc(rearmedRes, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "urn:osh:system:lane:cut-04");
+        DiagnosticIndicator diurnalStillResolved = findDtc(rearmedRes, DtcCode.DIAG_GAMMA_DIURNAL, "urn:osh:system:lane:cut-04");
+        assertNotNull(ghRearmed);
+        assertEquals("New post-resolvedAt faults crossing threshold must re-arm RESOLVED -> ACTIVE",
+                IndicatorState.ACTIVE.name(), ghRearmed.state);
+        assertEquals(1, ghRearmed.ack.rearmCount);
+        assertNull(ghRearmed.resolvedAt);
+        assertEquals("Re-armed indicator should report fresh post-resolution occurrenceCount", 3, ghRearmed.occurrenceCount);
+        assertNotNull(diurnalStillResolved);
+        assertEquals("Unrelated resolved diurnal indicator without new diurnal days must remain RESOLVED",
+                IndicatorState.RESOLVED.name(), diurnalStillResolved.state);
+    }
+
+    @Test
+    public void resolvePostResolutionCutoffCoversNetworkWeatherHostUpsAndMobileTargets() {
+        long t0Hour = NOW.getEpochSecond();
+        Instant resolvedAt = NOW.plusSeconds(900L);
+
+        // Mobile unit failing pre-resolution
+        List<MobileHourRollup> mobSeries = new ArrayList<>();
+        MobileHourRollup mPre = new MobileHourRollup();
+        mPre.bucketHourEpochSec = t0Hour;
+        mPre.deviceUid = "urn:osh:mobile:cut-rs350";
+        mPre.label = "CutRS350";
+        mPre.deviceModel = "RS-350";
+        mPre.equipmentFamily = "MOBILE_RS350";
+        mPre.estimatedFullRuntimeMin = 300.0;
+        mPre.k40PeakDriftPct = 3.2;
+        mobSeries.add(mPre);
+
+        // Network burst pre-resolution
+        long preBurstMs = NOW.minusSeconds(1800L).toEpochMilli();
+        List<DisconnectEvent> drops = new ArrayList<>(List.of(
+                new DisconnectEvent(preBurstMs, "l1", "L1", 20),
+                new DisconnectEvent(preBurstMs + 300, "l2", "L2", 20),
+                new DisconnectEvent(preBurstMs + 600, "l3", "L3", 20)
+        ));
+
+        // Host & UPS snapshots stamped at NOW (<= resolvedAt) + TLS expiring in 10d
+        List<HostHourRollup> hostSeries = new ArrayList<>();
+        HostHourRollup hPre = new HostHourRollup();
+        hPre.bucketHourEpochSec = t0Hour;
+        hPre.nvmeWearPctUsed = 88.0;
+        hPre.upsReplaceBattery = true;
+        hostSeries.add(hPre);
+
+        HostHealthStatus preHostSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04 LTS", "NVMe", 88.0, 12.0, 0L, 0L, 45.0, 2.0,
+                null, null, false, 70.0, 350_000_000_000L, 500_000_000_000L,
+                60.0, 0L, 1000, 0L, 0L, 0L, 2.0, true, null);
+        UpsStatus preUpsSnap = new UpsStatus(
+                true, true, false, 90L, 5L, UpsStatusInspector.STATUS_ONLINE,
+                "nut", "ups0", "Eaton", "OL", false, false, true, false, false,
+                100.0, 1800L, 25.0, 120.0, null, NOW.toString(), NOW.toString(), null);
+        GatewayTlsStatus tlsSnap = new GatewayTlsStatus(
+                true, "WARNING", 10L,
+                NOW.minusSeconds(86_400L).toString(), NOW.plusSeconds(10L * 86_400L).toString(),
+                "CN=oscar", "CN=oscar", false);
+
+        EvaluationResult initial = SubsystemHealthEvaluator.evaluate(
+                Map.of(), Map.of("urn:osh:mobile:cut-rs350", mobSeries), hostSeries, drops, List.of(),
+                Map.of(), preHostSnap, preUpsSnap, tlsSnap, REGISTRY, CFG, NOW);
+
+        DiagnosticIndicator mob = findDtc(initial, DtcCode.DIAG_MOBILE_STAB_BATT);
+        DiagnosticIndicator net = findDtc(initial, DtcCode.DIAG_NET_CORRELATED_DROP);
+        DiagnosticIndicator host = findDtc(initial, DtcCode.DIAG_HOST_STORAGE_THERMAL);
+        DiagnosticIndicator ups = findDtc(initial, DtcCode.DIAG_UPS_POWER_QUALITY);
+        assertNotNull(mob);
+        assertNotNull(net);
+        assertNotNull(host);
+        assertNotNull(ups);
+
+        Map<String, DiagnosticIndicator> prev = new LinkedHashMap<>();
+        for (DiagnosticIndicator ind : List.of(mob, net, host, ups)) {
+            ind.state = IndicatorState.RESOLVED.name();
+            ind.resolvedAt = resolvedAt.toString();
+            ind.ack = new AckMetadata("RESOLVE", "admin", resolvedAt.toString(), null, "Serviced", ind.currentRateMetric, 0);
+            prev.put(ind.key(), ind);
+        }
+
+        // 10 min after resolve: pre-resolution snapshots/rollups/events and <1h TLS must keep all 4 RESOLVED
+        EvaluationResult suppressed = SubsystemHealthEvaluator.evaluate(
+                Map.of(), Map.of("urn:osh:mobile:cut-rs350", mobSeries), hostSeries, drops, List.of(),
+                prev, preHostSnap, preUpsSnap, tlsSnap, REGISTRY, CFG, resolvedAt.plusSeconds(600L));
+        assertEquals(IndicatorState.RESOLVED.name(), findDtc(suppressed, DtcCode.DIAG_MOBILE_STAB_BATT).state);
+        assertEquals(IndicatorState.RESOLVED.name(), findDtc(suppressed, DtcCode.DIAG_NET_CORRELATED_DROP).state);
+        assertEquals(IndicatorState.RESOLVED.name(), findDtc(suppressed, DtcCode.DIAG_HOST_STORAGE_THERMAL).state);
+        assertEquals(IndicatorState.RESOLVED.name(), findDtc(suppressed, DtcCode.DIAG_UPS_POWER_QUALITY).state);
+
+        // Post-resolution fresh updates: new mobile rollup, new 3-lane disconnect burst, fresh host/UPS snapshots (> resolvedAt)
+        Instant later = resolvedAt.plusSeconds(3_700L);
+        MobileHourRollup mPost = new MobileHourRollup();
+        mPost.bucketHourEpochSec = t0Hour + 3600L;
+        mPost.deviceUid = "urn:osh:mobile:cut-rs350";
+        mPost.label = "CutRS350";
+        mPost.deviceModel = "RS-350";
+        mPost.equipmentFamily = "MOBILE_RS350";
+        mPost.estimatedFullRuntimeMin = 290.0;
+        mobSeries.add(mPost);
+
+        long postBurstMs = resolvedAt.plusSeconds(1200L).toEpochMilli();
+        drops.add(new DisconnectEvent(postBurstMs, "l1", "L1", 15));
+        drops.add(new DisconnectEvent(postBurstMs + 200, "l2", "L2", 15));
+        drops.add(new DisconnectEvent(postBurstMs + 400, "l3", "L3", 15));
+
+        HostHealthStatus freshHostSnap = new HostHealthStatus(
+                true, true, false, 900L, 5L, later.toString(), later.toString(),
+                "Ubuntu 24.04 LTS", "NVMe", 89.0, 11.0, 0L, 0L, 45.0, 2.0,
+                null, null, false, 70.0, 350_000_000_000L, 500_000_000_000L,
+                60.0, 0L, 1000, 0L, 0L, 0L, 2.0, true, null);
+        UpsStatus freshUpsSnap = new UpsStatus(
+                true, true, false, 90L, 5L, UpsStatusInspector.STATUS_ONLINE,
+                "nut", "ups0", "Eaton", "OL", false, false, true, false, false,
+                100.0, 1800L, 25.0, 120.0, null, later.toString(), later.toString(), null);
+
+        Map<String, DiagnosticIndicator> prevSuppressed = new LinkedHashMap<>();
+        for (DiagnosticIndicator ind : suppressed.indicators()) {
+            prevSuppressed.put(ind.key(), ind);
+        }
+
+        EvaluationResult rearmed = SubsystemHealthEvaluator.evaluate(
+                Map.of(), Map.of("urn:osh:mobile:cut-rs350", mobSeries), hostSeries, drops, List.of(),
+                prevSuppressed, freshHostSnap, freshUpsSnap, tlsSnap, REGISTRY, CFG, later);
+        assertEquals(IndicatorState.ACTIVE.name(), findDtc(rearmed, DtcCode.DIAG_MOBILE_STAB_BATT).state);
+        assertEquals(1, findDtc(rearmed, DtcCode.DIAG_MOBILE_STAB_BATT).ack.rearmCount);
+        assertEquals(IndicatorState.ACTIVE.name(), findDtc(rearmed, DtcCode.DIAG_NET_CORRELATED_DROP).state);
+        assertEquals(1, findDtc(rearmed, DtcCode.DIAG_NET_CORRELATED_DROP).ack.rearmCount);
+        assertEquals(IndicatorState.ACTIVE.name(), findDtc(rearmed, DtcCode.DIAG_HOST_STORAGE_THERMAL).state);
+        assertEquals(1, findDtc(rearmed, DtcCode.DIAG_HOST_STORAGE_THERMAL).ack.rearmCount);
+        assertEquals(IndicatorState.ACTIVE.name(), findDtc(rearmed, DtcCode.DIAG_UPS_POWER_QUALITY).state);
+        assertEquals(1, findDtc(rearmed, DtcCode.DIAG_UPS_POWER_QUALITY).ack.rearmCount);
+
+        // Verify TLS-only host:server stays RESOLVED <= 1h after resolvedAt and re-arms > 1h after resolvedAt
+        EvaluationResult tlsInit = SubsystemHealthEvaluator.evaluate(
+                Map.of(), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(), null, null, tlsSnap, REGISTRY, CFG, NOW);
+        DiagnosticIndicator tlsInd = findDtc(tlsInit, DtcCode.DIAG_HOST_STORAGE_THERMAL, "host:server");
+        assertNotNull(tlsInd);
+        tlsInd.state = IndicatorState.RESOLVED.name();
+        tlsInd.resolvedAt = resolvedAt.toString();
+        tlsInd.ack = new AckMetadata("RESOLVE", "admin", resolvedAt.toString(), null, "Rotating TLS cert", tlsInd.currentRateMetric, 0);
+
+        EvaluationResult tlsWithin1h = SubsystemHealthEvaluator.evaluate(
+                Map.of(), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(tlsInd.key(), tlsInd), null, null, tlsSnap, REGISTRY, CFG, resolvedAt.plusSeconds(1800L));
+        assertEquals("TLS warning must stay RESOLVED within 1h grace after resolvedAt",
+                IndicatorState.RESOLVED.name(), findDtc(tlsWithin1h, DtcCode.DIAG_HOST_STORAGE_THERMAL, "host:server").state);
+
+        EvaluationResult tlsAfter1h = SubsystemHealthEvaluator.evaluate(
+                Map.of(), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(tlsInd.key(), tlsInd), null, null, tlsSnap, REGISTRY, CFG, resolvedAt.plusSeconds(3660L));
+        DiagnosticIndicator tlsRearmed = findDtc(tlsAfter1h, DtcCode.DIAG_HOST_STORAGE_THERMAL, "host:server");
+        assertEquals("Unrotated expiring TLS cert must re-arm >1h after resolvedAt",
+                IndicatorState.ACTIVE.name(), tlsRearmed.state);
+        assertEquals(1, tlsRearmed.ack.rearmCount);
+
+        // Verify site:weather (2-lane rainfall) stays RESOLVED across pre-resolution rain and clears activeWeatherNotice
+        Map<String, List<LaneHourRollup>> weatherLanes = new LinkedHashMap<>();
+        for (int i = 1; i <= 2; i++) {
+            String uid = "lane-wx-" + i;
+            List<LaneHourRollup> s = new ArrayList<>();
+            for (int h = 12; h >= 0; h--) {
+                long ts = t0Hour - (h * 3600L);
+                LaneHourRollup r = nominalLaneHour(uid, "WxLane" + i, "RAPISCAN_RPM", ts, 120.0, 1.5);
+                if (h == 3) {
+                    r.gammaBgMean = 158.0;
+                    r.gammaChannelMeans = new double[]{39.5, 39.6, 39.4, 39.5};
+                } else if (h == 2) {
+                    r.gammaBgMean = 142.0;
+                    r.gammaChannelMeans = new double[]{35.5, 35.6, 35.4, 35.5};
+                } else if (h == 1) {
+                    r.gammaBgMean = 128.0;
+                    r.gammaChannelMeans = new double[]{32.0, 32.1, 31.9, 32.0};
+                }
+                s.add(r);
+            }
+            weatherLanes.put(uid, s);
+        }
+        EvaluationResult wxInit = SubsystemHealthEvaluator.evaluate(
+                weatherLanes, Map.of(), List.of(), List.of(), List.of(),
+                Map.of(), null, null, null, REGISTRY, CFG, NOW);
+        DiagnosticIndicator wxInd = findDtc(wxInit, DtcCode.DIAG_WEATHER_RAINFALL, "site:weather");
+        assertNotNull(wxInd);
+        assertNotNull(wxInit.activeWeatherNotice());
+        wxInd.state = IndicatorState.RESOLVED.name();
+        wxInd.resolvedAt = resolvedAt.toString();
+        wxInd.ack = new AckMetadata("RESOLVE", "op1", resolvedAt.toString(), null, "Storm passed", wxInd.currentRateMetric, 0);
+        EvaluationResult wxAfterResolve = SubsystemHealthEvaluator.evaluate(
+                weatherLanes, Map.of(), List.of(), List.of(), List.of(),
+                Map.of(wxInd.key(), wxInd), null, null, null, REGISTRY, CFG, resolvedAt.plusSeconds(300L));
+        assertEquals(IndicatorState.RESOLVED.name(), findDtc(wxAfterResolve, DtcCode.DIAG_WEATHER_RAINFALL, "site:weather").state);
+        assertNull("Resolved weather indicator should suppress stale activeWeatherNotice", wxAfterResolve.activeWeatherNotice());
+
+        // Verify custom SPI plugin rule (priority < 100) also respects post-resolvedAt cutoff
+        SubsystemAssessmentRule customRule = new SubsystemAssessmentRule() {
+            @Override public String ruleId() { return "acme.test.custom-gh-rule"; }
+            @Override public String version() { return "1.0.0"; }
+            @Override public String displayName() { return "Custom GH Rule"; }
+            @Override public String description() { return "Fires when >=2 GH faults exist in context"; }
+            @Override public DtcCode targetDtc() { return DtcCode.DIAG_GAMMA_HIGH_REPEAT; }
+            @Override public int priority() { return 50; }
+            @Override public List<String> supportedFamilies() { return List.of("RAPISCAN_RPM"); }
+            @Override public boolean supports(EquipmentProfile p) { return p != null && "RAPISCAN_RPM".equals(p.equipmentFamily()); }
+            @Override public List<TriggeredAssessment> evaluate(AssessmentContext ctx) {
+                List<TriggeredAssessment> out = new ArrayList<>();
+                for (Map.Entry<String, List<LaneHourRollup>> e : ctx.laneRollupsByUid().entrySet()) {
+                    int cnt = 0;
+                    for (LaneHourRollup r : e.getValue()) cnt += r.gammaHighCount;
+                    if (cnt >= 2) {
+                        out.add(new TriggeredAssessment(
+                                DtcCode.DIAG_GAMMA_HIGH_REPEAT, Severity.ADVISORY, e.getKey(), "SpiLane",
+                                null, "RAPISCAN_RPM", "Rapiscan", cnt, 7, cnt, "Custom SPI GH=" + cnt,
+                                Map.of(), null, List.of(), ruleId(), version(), null));
+                    }
+                }
+                return out;
+            }
+        };
+        SubsystemAssessmentRegistry spiRegistry = SubsystemAssessmentRegistry.withExtraRules(customRule);
+        List<LaneHourRollup> spiSeries = new ArrayList<>();
+        LaneHourRollup spiPre = nominalLaneHour("lane-spi", "SpiLane", "RAPISCAN_RPM", t0Hour, 120.0, 1.4);
+        spiPre.gammaHighCount = 2;
+        spiSeries.add(spiPre);
+
+        EvaluationResult spiInit = SubsystemHealthEvaluator.evaluate(
+                Map.of("lane-spi", spiSeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(), null, null, null, REGISTRY, spiRegistry, CFG, NOW);
+        DiagnosticIndicator spiInd = findDtc(spiInit, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-spi");
+        assertNotNull(spiInd);
+        assertEquals("acme.test.custom-gh-rule", spiInd.ruleId);
+
+        spiInd.state = IndicatorState.RESOLVED.name();
+        spiInd.resolvedAt = resolvedAt.toString();
+        EvaluationResult spiResolved = SubsystemHealthEvaluator.evaluate(
+                Map.of("lane-spi", spiSeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(spiInd.key(), spiInd), null, null, null, REGISTRY, spiRegistry, CFG, resolvedAt.plusSeconds(300L));
+        assertEquals("Custom SPI rule must respect post-resolvedAt cutoff",
+                IndicatorState.RESOLVED.name(), findDtc(spiResolved, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-spi").state);
+
+        LaneHourRollup spiPost = nominalLaneHour("lane-spi", "SpiLane", "RAPISCAN_RPM", t0Hour + 3600L, 120.0, 1.4);
+        spiPost.gammaHighCount = 2;
+        spiSeries.add(spiPost);
+        EvaluationResult spiRearmed = SubsystemHealthEvaluator.evaluate(
+                Map.of("lane-spi", spiSeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(spiInd.key(), spiInd), null, null, null, REGISTRY, spiRegistry, CFG, Instant.ofEpochSecond(t0Hour + 3600L));
+        DiagnosticIndicator spiActive = findDtc(spiRearmed, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-spi");
+        assertEquals(IndicatorState.ACTIVE.name(), spiActive.state);
+        assertEquals("acme.test.custom-gh-rule", spiActive.ruleId);
+        assertEquals(1, spiActive.ack.rearmCount);
+    }
+
+    @Test
+    public void deferredMaintenancePersistsIndefinitelyRearmsOnEscalationAutoResolvesAndSortsCorrectly() {
+        long endHour = NOW.getEpochSecond();
+        List<LaneHourRollup> ghSeries = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-defer", "LaneDefer", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h < 6) {
+                r.gammaHighCount = 1;
+                r.gammaHighQuickRecoveryCount = 1;
+            }
+            ghSeries.add(r);
+        }
+        Map<String, List<LaneHourRollup>> lanes = Map.of("lane-defer", ghSeries);
+
+        EvaluationResult initial = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        DiagnosticIndicator ind = findDtc(initial, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-defer");
+        assertNotNull(ind);
+        assertEquals(IndicatorState.ACTIVE.name(), ind.state);
+
+        // Mark DEFERRED_MAINTENANCE (indefinite, until == null)
+        ind.state = IndicatorState.DEFERRED_MAINTENANCE.name();
+        ind.ack = new AckMetadata("DEFER_FOR_MAINTENANCE", "op1", NOW.toString(), null,
+                "Backordered PMT - ETA 6 weeks", ind.currentRateMetric, 0);
+
+        // 1. Persists indefinitely across repeated evaluations (even 45 days later at steady rate)
+        Instant fortyFiveDaysLater = NOW.plusSeconds(45L * 86_400L);
+        long laterEndHour = fortyFiveDaysLater.getEpochSecond();
+        List<LaneHourRollup> laterSeries = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-defer", "LaneDefer", "RAPISCAN_RPM", laterEndHour - h * 3600L, 120.0, 1.4);
+            if (h < 6) {
+                r.gammaHighCount = 1;
+                r.gammaHighQuickRecoveryCount = 1;
+            }
+            laterSeries.add(r);
+        }
+        EvaluationResult stillDeferred = SubsystemHealthEvaluator.evaluate(
+                Map.of("lane-defer", laterSeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(ind.key(), ind), null, null, null, REGISTRY, CFG, fortyFiveDaysLater);
+        DiagnosticIndicator deferred45d = findDtc(stillDeferred, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-defer");
+        assertNotNull(deferred45d);
+        assertEquals("DEFERRED_MAINTENANCE must persist indefinitely without timer expiry",
+                IndicatorState.DEFERRED_MAINTENANCE.name(), deferred45d.state);
+        assertEquals(0, deferred45d.ack.rearmCount);
+
+        // 2. Auto-rearms DEFERRED_MAINTENANCE -> ACTIVE on >=2.0x rate escalation
+        for (int i = laterSeries.size() - 6; i < laterSeries.size(); i++) {
+            laterSeries.get(i).gammaHighCount = 3;
+            laterSeries.get(i).gammaHighQuickRecoveryCount = 3;
+        }
+        EvaluationResult rateRearmed = SubsystemHealthEvaluator.evaluate(
+                Map.of("lane-defer", laterSeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(deferred45d.key(), deferred45d), null, null, null, REGISTRY, CFG, fortyFiveDaysLater);
+        DiagnosticIndicator rearmedByRate = findDtc(rateRearmed, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-defer");
+        assertEquals("Rate doubling (>=2.0x) must wake DEFERRED_MAINTENANCE back to ACTIVE",
+                IndicatorState.ACTIVE.name(), rearmedByRate.state);
+        assertEquals(1, rearmedByRate.ack.rearmCount);
+
+        // 3. Auto-rearms DEFERRED_MAINTENANCE -> ACTIVE on severity escalation (ADVISORY -> MAINTENANCE)
+        List<LaneHourRollup> driftSeries = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            double bg = h <= 24 ? 142.0 : 120.0; // +18.3% -> ADVISORY
+            driftSeries.add(nominalLaneHour("lane-defer-sev", "LaneDeferSev", "RAPISCAN_RPM", endHour - h * 3600L, bg, 1.4));
+        }
+        EvaluationResult driftAdv = evaluate(Map.of("lane-defer-sev", driftSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        DiagnosticIndicator driftInd = findDtc(driftAdv, DtcCode.DIAG_GAMMA_DRIFT, "lane-defer-sev");
+        assertNotNull(driftInd);
+        assertEquals(Severity.ADVISORY.name(), driftInd.severity);
+        driftInd.state = IndicatorState.DEFERRED_MAINTENANCE.name();
+        driftInd.ack = new AckMetadata("DEFER_FOR_MAINTENANCE", "op1", NOW.toString(), null,
+                "Waiting parts", 100.0, 0); // High baselineRate so ONLY severity escalation triggers!
+
+        for (int i = driftSeries.size() - 25; i < driftSeries.size(); i++) {
+            driftSeries.get(i).gammaBgMean = 156.0; // +30% -> MAINTENANCE
+        }
+        EvaluationResult driftEsc = evaluate(Map.of("lane-defer-sev", driftSeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(driftInd.key(), driftInd), null, null, null);
+        DiagnosticIndicator driftRearmed = findDtc(driftEsc, DtcCode.DIAG_GAMMA_DRIFT, "lane-defer-sev");
+        assertEquals(Severity.MAINTENANCE.name(), driftRearmed.severity);
+        assertEquals("Severity escalation must wake DEFERRED_MAINTENANCE back to ACTIVE",
+                IndicatorState.ACTIVE.name(), driftRearmed.state);
+        assertEquals(1, driftRearmed.ack.rearmCount);
+
+        // 4. Auto-transitions DEFERRED_MAINTENANCE -> RESOLVED when fault clears naturally
+        List<LaneHourRollup> healthySeries = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            healthySeries.add(nominalLaneHour("lane-defer", "LaneDefer", "RAPISCAN_RPM", laterEndHour - h * 3600L, 120.0, 1.4));
+        }
+        EvaluationResult cleared = SubsystemHealthEvaluator.evaluate(
+                Map.of("lane-defer", healthySeries), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(deferred45d.key(), deferred45d), null, null, null, REGISTRY, CFG, fortyFiveDaysLater);
+        DiagnosticIndicator autoResolved = findDtc(cleared, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-defer");
+        assertNotNull(autoResolved);
+        assertEquals("Natural fault clearance must auto-transition DEFERRED_MAINTENANCE -> RESOLVED",
+                IndicatorState.RESOLVED.name(), autoResolved.state);
+        assertNotNull(autoResolved.resolvedAt);
+
+        // 5. Verify stateSortRank ordering: ACTIVE < DEFERRED_MAINTENANCE < SNOOZED < DISMISSED_AT_BASELINE < RESOLVED
+        Map<String, List<LaneHourRollup>> sortLanes = new LinkedHashMap<>();
+        Map<String, DiagnosticIndicator> sortPrev = new LinkedHashMap<>();
+        String[] sortStates = {
+                IndicatorState.RESOLVED.name(),
+                IndicatorState.DISMISSED_AT_BASELINE.name(),
+                IndicatorState.SNOOZED.name(),
+                IndicatorState.DEFERRED_MAINTENANCE.name(),
+                IndicatorState.ACTIVE.name()
+        };
+        for (int i = 0; i < sortStates.length; i++) {
+            String uid = "lane-sort-" + i;
+            List<LaneHourRollup> s = new ArrayList<>();
+            for (int h = 24; h >= 0; h--) {
+                LaneHourRollup r = nominalLaneHour(uid, "Sort" + i, "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+                if (i > 0 && h < 6) {
+                    r.gammaHighCount = 1;
+                    r.gammaHighQuickRecoveryCount = 1;
+                }
+                s.add(r);
+            }
+            sortLanes.put(uid, s);
+            DiagnosticIndicator p = new DiagnosticIndicator();
+            p.indicatorId = "sort-id-" + i;
+            p.dtcCode = DtcCode.DIAG_GAMMA_HIGH_REPEAT.code();
+            p.targetUid = uid;
+            p.targetLabel = "Sort" + i;
+            p.severity = Severity.ADVISORY.name();
+            p.state = sortStates[i];
+            p.resolvedAt = IndicatorState.RESOLVED.name().equals(sortStates[i]) ? NOW.minusSeconds(3600L).toString() : null;
+            p.ack = new AckMetadata("TEST", "op1", NOW.toString(),
+                    IndicatorState.SNOOZED.name().equals(sortStates[i]) ? NOW.plusSeconds(86_400L).toString() : null,
+                    "note", 10.0, 0);
+            sortPrev.put(p.key(), p);
+        }
+        EvaluationResult sorted = evaluate(sortLanes, Map.of(), List.of(), List.of(), List.of(), sortPrev, null, null, null);
+        assertEquals(5, sorted.indicators().size());
+        assertEquals(IndicatorState.ACTIVE.name(), sorted.indicators().get(0).state);
+        assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), sorted.indicators().get(1).state);
+        assertEquals(IndicatorState.SNOOZED.name(), sorted.indicators().get(2).state);
+        assertEquals(IndicatorState.DISMISSED_AT_BASELINE.name(), sorted.indicators().get(3).state);
+        assertEquals(IndicatorState.RESOLVED.name(), sorted.indicators().get(4).state);
     }
 
     private static EvaluationResult evaluate(

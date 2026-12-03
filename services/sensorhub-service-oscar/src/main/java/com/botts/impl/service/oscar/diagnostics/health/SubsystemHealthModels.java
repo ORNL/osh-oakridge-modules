@@ -79,6 +79,7 @@ public final class SubsystemHealthModels {
 
     public enum IndicatorState {
         ACTIVE,
+        DEFERRED_MAINTENANCE,
         SNOOZED,
         DISMISSED_AT_BASELINE,
         RESOLVED
@@ -88,6 +89,7 @@ public final class SubsystemHealthModels {
         SNOOZE_24H,
         SNOOZE_7D,
         SNOOZE_30D,
+        DEFER_FOR_MAINTENANCE,
         DISMISS_AT_BASELINE,
         RESOLVE,
         REOPEN;
