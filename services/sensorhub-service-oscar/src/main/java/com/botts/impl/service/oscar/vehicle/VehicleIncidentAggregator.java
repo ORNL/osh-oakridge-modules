@@ -40,16 +40,21 @@ import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.common.IdEncoder;
 import org.sensorhub.api.data.IDataStreamInfo;
 import org.sensorhub.api.data.IObsData;
+import org.sensorhub.api.database.IDatabaseRegistry;
+import org.sensorhub.api.database.IFederatedDatabase;
 import org.sensorhub.api.database.IObsSystemDatabase;
 import org.sensorhub.api.datastore.command.CommandFilter;
 import org.sensorhub.api.datastore.command.CommandStatusFilter;
 import org.sensorhub.api.datastore.command.CommandStreamFilter;
+import org.sensorhub.api.datastore.command.ICommandStatusStore;
 import org.sensorhub.api.datastore.obs.DataStreamFilter;
 import org.sensorhub.api.datastore.obs.DataStreamKey;
 import org.sensorhub.api.datastore.obs.IObsStore;
 import org.sensorhub.api.datastore.obs.ObsFilter;
 import org.sensorhub.api.module.IModule;
 import org.sensorhub.api.system.ISystemDriver;
+import org.sensorhub.impl.database.registry.FederatedDatabase;
+import org.sensorhub.impl.datastore.mem.InMemoryCommandStatusStore;
 import org.sensorhub.impl.utils.rad.RADHelper;
 import org.sensorhub.impl.utils.rad.model.Adjudication;
 import org.sensorhub.impl.utils.rad.model.IsotopeAnalysis;
@@ -59,6 +64,8 @@ import org.sensorhub.impl.utils.rad.model.VehicleOcrResult;
 import org.sensorhub.impl.utils.rad.model.WebIdAnalysis;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -73,8 +80,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Node-wide vehicle-pass correlation and aggregation engine shared by
@@ -797,6 +806,7 @@ public final class VehicleIncidentAggregator {
             // without issuing per-row CommandStore SQL queries or JSON parses on non-matching rows
             scanAdjudicationsSinglePass(
                     db,
+                    module.getParentHub().getDatabaseRegistry(),
                     candidateLanes,
                     laneTopology,
                     start,
@@ -1718,6 +1728,7 @@ public final class VehicleIncidentAggregator {
 
     private static void scanAdjudicationsSinglePass(
             IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry,
             Set<String> candidateLanes,
             LaneTopology laneTopology,
             Instant start,
@@ -1964,7 +1975,7 @@ public final class VehicleIncidentAggregator {
                             ? bigIdLookupKey(cmdStreamBigIds.iterator().next())
                             : "";
                     int preSeq = 1;
-                    try (var stream = db.getCommandStatusStore().select(preFilter)) {
+                    try (var stream = selectCommandStatusesForSpec(db, dbRegistry, preFilter, spec)) {
                         var it = stream.iterator();
                         while (it.hasNext()) {
                             ICommandStatus st = it.next();
@@ -2008,7 +2019,7 @@ public final class VehicleIncidentAggregator {
                 ? bigIdLookupKey(cmdStreamBigIds.iterator().next())
                 : "";
         int seq = 1;
-        try (var stream = db.getCommandStatusStore().select(statusFilter.build())) {
+        try (var stream = selectCommandStatusesForSpec(db, dbRegistry, statusFilter.build(), spec)) {
             var it = stream.iterator();
             while (it.hasNext()) {
                 RawAdjudicationEntry parsed = parseRawAdjudicationStatus(
@@ -2022,6 +2033,262 @@ public final class VehicleIncidentAggregator {
                 String normVehicle = normalizeVehicleId(parsed.vehicleId());
                 if (spec.matchMode().matches(normVehicle, spec.normalizedVehicleId())) {
                     adjMatchedObsIds.add(parsed.occupancyObsId());
+                }
+            }
+        }
+    }
+
+    private static final String RESULT_TEXT_PUSHDOWN_METHOD_NAME = "selectEntriesMatchingResultText";
+
+    private static final ClassValue<Optional<Method>> RESULT_TEXT_PUSHDOWN_METHOD_CACHE = new ClassValue<>() {
+        @Override
+        protected Optional<Method> computeValue(Class<?> type) {
+            try {
+                Method method = type.getMethod(
+                        RESULT_TEXT_PUSHDOWN_METHOD_NAME,
+                        CommandStatusFilter.class,
+                        String.class,
+                        boolean.class,
+                        int.class);
+                if (!Stream.class.isAssignableFrom(method.getReturnType())) {
+                    return Optional.empty();
+                }
+                if (!Modifier.isPublic(method.getDeclaringClass().getModifiers())) {
+                    method.trySetAccessible();
+                }
+                return Optional.of(method);
+            } catch (NoSuchMethodException | SecurityException e) {
+                return Optional.empty();
+            }
+        }
+    };
+
+    private record ResultTextPushdownTarget(
+            ICommandStatusStore store,
+            Method method,
+            CommandStatusFilter filter
+    ) {}
+
+    /**
+     * Returns {@code true} when {@code spec} expresses a positive alphanumeric vehicle-ID predicate
+     * whose matching adjudication rows are a guaranteed subset of a case-insensitive SQL result-text
+     * pre-filter on {@code normalizedVehicleId}.
+     */
+    static boolean supportsResultTextPushdown(VehicleIncidentSpec spec) {
+        if (spec == null || spec.matchMode() == null) {
+            return false;
+        }
+        String token = normalizeVehicleId(spec.normalizedVehicleId());
+        if (token.isEmpty()) {
+            return false;
+        }
+        return switch (spec.matchMode()) {
+            case EQUALS, CONTAINS, STARTS_WITH -> true;
+            case NOT_EQUALS, IS_EMPTY, IS_NOT_EMPTY -> false;
+        };
+    }
+
+    /**
+     * Selects completed adjudication command statuses using PostgreSQL zero-index result-text
+     * pushdown ({@code PostgisCommandStatusStore.selectEntriesMatchingResultText}) via reflection
+     * when available across all active backing command-status stores, falling back seamlessly to
+     * {@code db.getCommandStatusStore().select(filter)} otherwise.
+     *
+     * <p>Always passes {@code orderedNewestFirst = true} and {@code maxRows = 0} (unbounded matches
+     * for the specific vehicle token) so {@code totalMatchedBeforeLimit} remains exact, and callers
+     * still validate every returned row via {@code parseRawAdjudicationStatus} and
+     * {@code spec.matchMode().matches(...)}.</p>
+     */
+    static Stream<ICommandStatus> selectCommandStatusesForSpec(
+            IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry,
+            CommandStatusFilter filter,
+            VehicleIncidentSpec spec
+    ) {
+        ICommandStatusStore primaryStore = db != null ? db.getCommandStatusStore() : null;
+        if (primaryStore == null) {
+            return Stream.empty();
+        }
+        if (supportsResultTextPushdown(spec)) {
+            String normalizedAlnumToken = normalizeVehicleId(spec.normalizedVehicleId());
+            List<ResultTextPushdownTarget> targets = resolveResultTextPushdownTargets(db, dbRegistry, filter);
+            if (targets != null && !targets.isEmpty()) {
+                Stream<ICommandStatus> pushed = invokeResultTextPushdown(targets, normalizedAlnumToken);
+                if (pushed != null) {
+                    return pushed;
+                }
+            }
+        }
+        return primaryStore.select(filter);
+    }
+
+    private static List<ResultTextPushdownTarget> resolveResultTextPushdownTargets(
+            IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry,
+            CommandStatusFilter filter
+    ) {
+        ICommandStatusStore directStore = db.getCommandStatusStore();
+        if (directStore != null) {
+            Method directMethod = findSelectEntriesMatchingResultTextMethod(directStore.getClass());
+            if (directMethod != null) {
+                return List.of(new ResultTextPushdownTarget(directStore, directMethod, filter));
+            }
+        }
+
+        Collection<IObsSystemDatabase> obsDbs = extractUnderlyingObsDatabases(db, dbRegistry);
+        if (obsDbs == null || obsDbs.isEmpty()) {
+            return null;
+        }
+
+        List<ResultTextPushdownTarget> targets = new ArrayList<>();
+        for (IObsSystemDatabase subDb : obsDbs) {
+            if (subDb == null) {
+                continue;
+            }
+            ICommandStatusStore subStore = subDb.getCommandStatusStore();
+            if (isKnownEmptyCommandStatusStore(subStore)) {
+                continue;
+            }
+            CommandStatusFilter scopedFilter = scopeFilterForDatabase(filter, subDb);
+            if (scopedFilter == null) {
+                continue;
+            }
+            Method pushdownMethod = findSelectEntriesMatchingResultTextMethod(subStore.getClass());
+            if (pushdownMethod == null) {
+                return null;
+            }
+            targets.add(new ResultTextPushdownTarget(subStore, pushdownMethod, scopedFilter));
+        }
+        return targets.isEmpty() ? null : targets;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Collection<IObsSystemDatabase> extractUnderlyingObsDatabases(
+            IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry
+    ) {
+        if (db instanceof IFederatedDatabase && dbRegistry != null && db == dbRegistry.getFederatedDatabase()) {
+            Collection<IObsSystemDatabase> registered = dbRegistry.getObsSystemDatabases();
+            if (registered != null) {
+                return registered;
+            }
+        }
+        if (db instanceof FederatedDatabase) {
+            try {
+                Method m = FederatedDatabase.class.getDeclaredMethod("getAllObsDatabases");
+                m.trySetAccessible();
+                Object res = m.invoke(db);
+                if (res instanceof Collection<?> col) {
+                    return (Collection<IObsSystemDatabase>) col;
+                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static boolean isKnownEmptyCommandStatusStore(ICommandStatusStore store) {
+        // O(1) in-memory checks only: NEVER call isEmpty() or getNumRecords() on PostGIS stores,
+        // which execute SELECT COUNT(*) against the full historical command-status table.
+        // Use exact class checks for EmptyCommandStatusStore so concrete subclasses overriding
+        // selectEntries (e.g., store adapters or test doubles) are never misclassified as empty.
+        if (store == null
+                || store.getClass() == org.sensorhub.api.datastore.command.EmptyCommandStatusStore.class
+                || store.getClass() == org.sensorhub.impl.datastore.command.EmptyCommandStatusStore.class) {
+            return true;
+        }
+        return store instanceof InMemoryCommandStatusStore && store.isEmpty();
+    }
+
+    private static CommandStatusFilter scopeFilterForDatabase(CommandStatusFilter filter, IObsSystemDatabase subDb) {
+        if (filter == null || filter.getCommandFilter() == null) {
+            return filter;
+        }
+        CommandStreamFilter csFilter = filter.getCommandFilter().getCommandStreamFilter();
+        if (csFilter == null) {
+            return filter;
+        }
+        Collection<BigId> streamIds = csFilter.getInternalIDs();
+        if (streamIds == null || streamIds.isEmpty()) {
+            return filter;
+        }
+        Integer dbNum;
+        try {
+            dbNum = subDb.getDatabaseNum();
+        } catch (UnsupportedOperationException e) {
+            return filter;
+        }
+        if (dbNum == null) {
+            return filter;
+        }
+        int targetScope = dbNum;
+        List<BigId> matchingIds = new ArrayList<>(streamIds.size());
+        for (BigId id : streamIds) {
+            if (id != null && id.getScope() == targetScope) {
+                matchingIds.add(id);
+            }
+        }
+        if (matchingIds.isEmpty()) {
+            return null;
+        }
+        if (matchingIds.size() == streamIds.size()) {
+            return filter;
+        }
+        CommandFilter scopedCmdFilter = CommandFilter.Builder.from(filter.getCommandFilter())
+                .withCommandStreams(matchingIds)
+                .build();
+        return CommandStatusFilter.Builder.from(filter)
+                .withCommands(scopedCmdFilter)
+                .build();
+    }
+
+    private static Method findSelectEntriesMatchingResultTextMethod(Class<?> storeClass) {
+        return storeClass != null ? RESULT_TEXT_PUSHDOWN_METHOD_CACHE.get(storeClass).orElse(null) : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Stream<ICommandStatus> invokeResultTextPushdown(
+            List<ResultTextPushdownTarget> targets,
+            String normalizedAlnumToken
+    ) {
+        List<Stream<Map.Entry<BigId, ICommandStatus>>> opened = new ArrayList<>(targets.size());
+        try {
+            for (ResultTextPushdownTarget target : targets) {
+                Object raw = target.method().invoke(
+                        target.store(),
+                        target.filter(),
+                        normalizedAlnumToken,
+                        true,
+                        0);
+                if (!(raw instanceof Stream<?> stream)) {
+                    closeAllQuietly(opened);
+                    return null;
+                }
+                opened.add((Stream<Map.Entry<BigId, ICommandStatus>>) stream);
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            closeAllQuietly(opened);
+            return null;
+        }
+
+        if (opened.size() == 1) {
+            return opened.get(0)
+                    .filter(Objects::nonNull)
+                    .map(Map.Entry::getValue)
+                    .filter(Objects::nonNull);
+        }
+
+        return opened.stream()
+                .flatMap(s -> s.filter(Objects::nonNull).map(Map.Entry::getValue).filter(Objects::nonNull))
+                .onClose(() -> closeAllQuietly(opened));
+    }
+
+    private static void closeAllQuietly(List<Stream<Map.Entry<BigId, ICommandStatus>>> streams) {
+        for (Stream<Map.Entry<BigId, ICommandStatus>> s : streams) {
+            if (s != null) {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
                 }
             }
         }
