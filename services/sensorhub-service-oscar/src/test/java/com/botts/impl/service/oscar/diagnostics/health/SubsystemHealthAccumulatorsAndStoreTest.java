@@ -299,4 +299,127 @@ public class SubsystemHealthAccumulatorsAndStoreTest {
         assertFalse("Symlink target must be rejected via NOFOLLOW_LINKS", status.configured());
         assertFalse(status.available());
     }
+
+    @Test
+    public void compactShardSerializationLaneSortPreservesBoxedZerosAndColdLruCache() throws Exception {
+        Instant now = Instant.parse("2026-12-03T02:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path stateDir = tempFolder.newFolder("oscar-compact-state").toPath();
+
+        SubsystemHealthStore store = new SubsystemHealthStore(
+                stateDir, 30, clock, LoggerFactory.getLogger(SubsystemHealthAccumulatorsAndStoreTest.class));
+
+        // Populate two cold lanes in August 2026 (outside 30d hot ring) with high-precision floats,
+        // zero counters, empty strings, all-zero spike arrays, and boxed Double(0.0) / Boolean(false).
+        long h1 = Instant.parse("2026-08-10T01:00:00Z").getEpochSecond();
+        long h2 = Instant.parse("2026-08-10T02:00:00Z").getEpochSecond();
+
+        LaneHourRollup lane2H1 = new LaneHourRollup();
+        lane2H1.bucketHourEpochSec = h1;
+        lane2H1.laneUid = "urn:osh:system:lane:lane-02";
+        lane2H1.laneLabel = "Lane02";
+        lane2H1.driverModel = "";
+        lane2H1.gammaSampleCount = 3600;
+        lane2H1.gammaBgMean = 107.8638888888889;
+        lane2H1.gammaChannelMeans = new double[]{26.591666666666665, 27.111111111, 26.888888888, 27.272222222};
+        lane2H1.gammaChannelBidirectionalSpikes = new int[]{0, 0, 0, 0};
+        lane2H1.nightLowLumaPct = 0.0; // Boxed Double(0.0) MUST be preserved!
+
+        LaneHourRollup lane1H2 = new LaneHourRollup();
+        lane1H2.bucketHourEpochSec = h2;
+        lane1H2.laneUid = "urn:osh:system:lane:lane-01";
+        lane1H2.laneLabel = "Lane01";
+        lane1H2.gammaSampleCount = 3600;
+        lane1H2.gammaBgMean = 120.1234567;
+        lane1H2.gammaChannelBidirectionalSpikes = new int[]{0, 2, 0, 0}; // Non-zero spike array preserved!
+
+        LaneHourRollup lane1H1 = new LaneHourRollup();
+        lane1H1.bucketHourEpochSec = h1;
+        lane1H1.laneUid = "urn:osh:system:lane:lane-01";
+        lane1H1.laneLabel = "Lane01";
+        lane1H1.gammaSampleCount = 3600;
+        lane1H1.gammaBgMean = 119.9994;
+
+        store.upsertLaneRollup(lane2H1);
+        store.upsertLaneRollup(lane1H2);
+        store.upsertLaneRollup(lane1H1);
+
+        HostHourRollup hostCold = new HostHourRollup();
+        hostCold.bucketHourEpochSec = h1;
+        hostCold.nvmeWearPctUsed = 0.0;
+        hostCold.backupEnabled = Boolean.FALSE;
+        store.upsertHostRollup(hostCold);
+        store.flushDirtyRollups();
+
+        // Inspect raw gzipped lane shard lines to verify compact format and (laneUid, hour) sort order
+        Path augShard = store.lanesRollupDir().resolve("2026-08.ndjson.gz");
+        List<String> rawLines = new java.util.ArrayList<>();
+        try (var in = new java.util.zip.GZIPInputStream(Files.newInputStream(augShard));
+             var br = new java.io.BufferedReader(new java.io.InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                rawLines.add(line);
+            }
+        }
+        assertEquals(3, rawLines.size());
+        assertTrue("First line must be lane-01 h1", rawLines.get(0).contains("lane-01") && rawLines.get(0).contains(String.valueOf(h1)));
+        assertTrue("Second line must be lane-01 h2", rawLines.get(1).contains("lane-01") && rawLines.get(1).contains(String.valueOf(h2)));
+        assertTrue("Third line must be lane-02 h1", rawLines.get(2).contains("lane-02"));
+
+        String lane2Json = rawLines.get(2);
+        assertFalse("Redundant bucketHourUtc should be omitted", lane2Json.contains("\"bucketHourUtc\""));
+        assertFalse("Default-zero primitive counters should be omitted", lane2Json.contains("\"gammaHighCount\""));
+        assertFalse("Empty string fields should be omitted", lane2Json.contains("\"driverModel\""));
+        assertFalse("All-zero spike int[] should be omitted", lane2Json.contains("\"gammaChannelBidirectionalSpikes\""));
+        assertTrue("Floats should be rounded to 3 decimals", lane2Json.contains("107.864"));
+        assertTrue("Boxed Double(0.0) nightLowLumaPct must be preserved", lane2Json.contains("\"nightLowLumaPct\":0.0"));
+        assertTrue("Non-zero spike array must be preserved", rawLines.get(1).contains("\"gammaChannelBidirectionalSpikes\":[0,2,0,0]"));
+
+        // Verify cold LRU cache avoids re-reading disk on repeated multi-lane 180d queries
+        SubsystemHealthStore reader = new SubsystemHealthStore(
+                stateDir, 30, clock, LoggerFactory.getLogger(SubsystemHealthAccumulatorsAndStoreTest.class));
+        assertEquals(0L, reader.coldLaneDiskReadCount());
+
+        var firstAll = reader.queryLaneRollups(h1 - 3600, now.getEpochSecond(), null);
+        assertEquals(1L, reader.coldLaneDiskReadCount());
+        assertEquals(2, firstAll.get("urn:osh:system:lane:lane-01").size());
+        LaneHourRollup parsedLane2 = firstAll.get("urn:osh:system:lane:lane-02").get(0);
+        assertEquals("2026-08-10T01:00:00Z", parsedLane2.bucketHourUtc);
+        assertEquals(107.864, parsedLane2.gammaBgMean, 1e-6);
+        assertEquals(26.592, parsedLane2.gammaChannelMeans[0], 1e-6);
+        assertNotNull("Boxed Double(0.0) must round-trip non-null", parsedLane2.nightLowLumaPct);
+        assertEquals(0.0, parsedLane2.nightLowLumaPct, 1e-9);
+
+        // Second all-lanes query hits bounded LRU cache (0 additional disk reads!)
+        var secondAll = reader.queryLaneRollups(h1 - 3600, now.getEpochSecond(), null);
+        assertEquals(1L, reader.coldLaneDiskReadCount());
+        assertEquals(2, secondAll.get("urn:osh:system:lane:lane-01").size());
+
+        // Single-lane query on fresh uncached store filters lines without loading siblings
+        SubsystemHealthStore singleReader = new SubsystemHealthStore(
+                stateDir, 30, clock, LoggerFactory.getLogger(SubsystemHealthAccumulatorsAndStoreTest.class));
+        var lane1Only = singleReader.queryLaneRollups(h1 - 3600, now.getEpochSecond(), "urn:osh:system:lane:lane-01");
+        assertEquals(1, lane1Only.size());
+        assertEquals(2, lane1Only.get("urn:osh:system:lane:lane-01").size());
+        assertFalse(lane1Only.containsKey("urn:osh:system:lane:lane-02"));
+
+        // Host boxed Boolean(false) and Double(0.0) preserved cleanly
+        var hostRows = reader.queryHostRollups(h1 - 3600, now.getEpochSecond());
+        assertEquals(1, hostRows.size());
+        assertEquals(Boolean.FALSE, hostRows.get(0).backupEnabled);
+        assertEquals(0.0, hostRows.get(0).nvmeWearPctUsed, 1e-9);
+
+        // Writing an update to the cold month invalidates the cold LRU cache cleanly
+        LaneHourRollup lane2H2 = new LaneHourRollup();
+        lane2H2.bucketHourEpochSec = h2;
+        lane2H2.laneUid = "urn:osh:system:lane:lane-02";
+        lane2H2.laneLabel = "Lane02";
+        lane2H2.gammaSampleCount = 3600;
+        lane2H2.gammaBgMean = 109.5;
+        reader.upsertLaneRollup(lane2H2);
+        reader.flushDirtyRollups();
+        var afterWrite = reader.queryLaneRollups(h1 - 3600, now.getEpochSecond(), null);
+        assertEquals(2L, reader.coldLaneDiskReadCount());
+        assertEquals(2, afterWrite.get("urn:osh:system:lane:lane-02").size());
+    }
 }

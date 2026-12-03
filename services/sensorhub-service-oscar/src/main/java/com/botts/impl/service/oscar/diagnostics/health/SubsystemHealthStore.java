@@ -23,6 +23,10 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Mob
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.reflect.TypeToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,6 +38,8 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -44,6 +50,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.time.Clock;
 import java.time.Instant;
@@ -97,6 +104,7 @@ public final class SubsystemHealthStore {
     public static final int MAX_ANNOTATIONS = 5_000;
     public static final int MAX_INDICATORS = 2_000;
     public static final long MAX_STATE_FILE_BYTES = 8L * 1024L * 1024L;
+    static final int MAX_CACHED_COLD_LANE_MONTHS = 4;
 
     private static final DateTimeFormatter SHARD_MONTH_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM", Locale.ROOT).withZone(ZoneOffset.UTC);
@@ -106,6 +114,50 @@ public final class SubsystemHealthStore {
             PosixFilePermission.OWNER_WRITE
     );
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+
+    private static final Map<Class<?>, Set<String>> PRIMITIVE_ZERO_FIELDS = Map.of(
+            LaneHourRollup.class, collectFieldsByType(LaneHourRollup.class, false),
+            MobileHourRollup.class, collectFieldsByType(MobileHourRollup.class, false),
+            HostHourRollup.class, collectFieldsByType(HostHourRollup.class, false)
+    );
+    private static final Map<Class<?>, Set<String>> FLOATING_FIELDS = Map.of(
+            LaneHourRollup.class, collectFieldsByType(LaneHourRollup.class, true),
+            MobileHourRollup.class, collectFieldsByType(MobileHourRollup.class, true),
+            HostHourRollup.class, collectFieldsByType(HostHourRollup.class, true)
+    );
+    private static final Set<String> OMITTABLE_ZERO_INT_ARRAY_FIELDS = Set.of(
+            "gammaChannelBidirectionalSpikes",
+            "neutronChannelSpikes"
+    );
+
+    private record CachedColdLaneMonth(
+            long fileSize,
+            long lastModifiedMillis,
+            Map<String, List<LaneHourRollup>> byLaneUid
+    ) {}
+
+    private static Set<String> collectFieldsByType(Class<?> clazz, boolean floatingOnly) {
+        Set<String> names = new HashSet<>();
+        for (Field f : clazz.getDeclaredFields()) {
+            int mod = f.getModifiers();
+            if (Modifier.isStatic(mod) || Modifier.isTransient(mod)) {
+                continue;
+            }
+            Class<?> t = f.getType();
+            if (floatingOnly) {
+                if (t == double.class || t == Double.class || t == float.class || t == Float.class || t == double[].class) {
+                    names.add(f.getName());
+                }
+            } else {
+                if (t == int.class || t == long.class || t == double.class || t == float.class || t == boolean.class) {
+                    if (!"bucketHourEpochSec".equals(f.getName())) {
+                        names.add(f.getName());
+                    }
+                }
+            }
+        }
+        return Set.copyOf(names);
+    }
 
     private static final class PersistedIndicatorsFile {
         int schemaVersion = STATE_SCHEMA_VERSION;
@@ -138,6 +190,15 @@ public final class SubsystemHealthStore {
     private final Logger logger;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private final Object shardIoLock = new Object();
+    private final Object coldCacheLock = new Object();
+    private final Map<String, CachedColdLaneMonth> coldLaneMonthCache =
+            new LinkedHashMap<>(8, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedColdLaneMonth> eldest) {
+                    return size() > MAX_CACHED_COLD_LANE_MONTHS;
+                }
+            };
+    private long coldLaneDiskReadCount = 0L;
 
     // Hot RAM ring keyed by (laneUid -> sorted hourEpochSec -> rollup)
     private final Map<String, TreeMap<Long, LaneHourRollup>> hotLaneRollups = new LinkedHashMap<>();
@@ -445,8 +506,8 @@ public final class SubsystemHealthStore {
                     merged.put(live.laneUid + "|" + live.bucketHourEpochSec, live);
                 }
                 List<LaneHourRollup> sorted = new ArrayList<>(merged.values());
-                sorted.sort(Comparator.comparingLong((LaneHourRollup r) -> r.bucketHourEpochSec)
-                        .thenComparing(r -> r.laneUid != null ? r.laneUid : ""));
+                sorted.sort(Comparator.comparing((LaneHourRollup r) -> r.laneUid != null ? r.laneUid : "")
+                        .thenComparingLong(r -> r.bucketHourEpochSec));
                 writeShardAtomically(lanesRollupDir, month, sorted);
             }
 
@@ -461,8 +522,8 @@ public final class SubsystemHealthStore {
                     merged.put(live.deviceUid + "|" + live.bucketHourEpochSec, live);
                 }
                 List<MobileHourRollup> sorted = new ArrayList<>(merged.values());
-                sorted.sort(Comparator.comparingLong((MobileHourRollup r) -> r.bucketHourEpochSec)
-                        .thenComparing(r -> r.deviceUid != null ? r.deviceUid : ""));
+                sorted.sort(Comparator.comparing((MobileHourRollup r) -> r.deviceUid != null ? r.deviceUid : "")
+                        .thenComparingLong(r -> r.bucketHourEpochSec));
                 writeShardAtomically(mobileRollupDir, month, sorted);
             }
 
@@ -564,8 +625,8 @@ public final class SubsystemHealthStore {
                     writtenCount++;
                 }
                 List<LaneHourRollup> sorted = new ArrayList<>(merged.values());
-                sorted.sort(Comparator.comparingLong((LaneHourRollup r) -> r.bucketHourEpochSec)
-                        .thenComparing(r -> r.laneUid != null ? r.laneUid : ""));
+                sorted.sort(Comparator.comparing((LaneHourRollup r) -> r.laneUid != null ? r.laneUid : "")
+                        .thenComparingLong(r -> r.bucketHourEpochSec));
                 writeShardAtomically(lanesRollupDir, monthKey, sorted);
             }
 
@@ -597,8 +658,8 @@ public final class SubsystemHealthStore {
                     writtenCount++;
                 }
                 List<MobileHourRollup> sorted = new ArrayList<>(merged.values());
-                sorted.sort(Comparator.comparingLong((MobileHourRollup r) -> r.bucketHourEpochSec)
-                        .thenComparing(r -> r.deviceUid != null ? r.deviceUid : ""));
+                sorted.sort(Comparator.comparing((MobileHourRollup r) -> r.deviceUid != null ? r.deviceUid : "")
+                        .thenComparingLong(r -> r.bucketHourEpochSec));
                 writeShardAtomically(mobileRollupDir, monthKey, sorted);
             }
 
@@ -1002,17 +1063,32 @@ public final class SubsystemHealthStore {
 
         if (startEpochSec < hotCutoff) {
             Set<String> coldMonths = monthsCoveringRange(startEpochSec, Math.min(endEpochSec, hotCutoff));
-            for (String month : coldMonths) {
-                for (LaneHourRollup r : readShard(lanesRollupDir, month, LaneHourRollup.class)) {
-                    if (r == null || r.laneUid == null) {
-                        continue;
+            if (laneUidFilter == null) {
+                for (String month : coldMonths) {
+                    Map<String, List<LaneHourRollup>> monthByLane = readOrCacheColdLaneMonth(month);
+                    for (Map.Entry<String, List<LaneHourRollup>> e : monthByLane.entrySet()) {
+                        String uid = e.getKey();
+                        for (LaneHourRollup r : e.getValue()) {
+                            if (r.bucketHourEpochSec >= startEpochSec && r.bucketHourEpochSec <= endEpochSec) {
+                                result.computeIfAbsent(uid, k -> new TreeMap<>())
+                                        .putIfAbsent(r.bucketHourEpochSec, r);
+                            }
+                        }
                     }
-                    if (laneUidFilter != null && !laneUidFilter.equals(r.laneUid)) {
-                        continue;
-                    }
-                    if (r.bucketHourEpochSec >= startEpochSec && r.bucketHourEpochSec <= endEpochSec) {
-                        result.computeIfAbsent(r.laneUid, k -> new TreeMap<>())
-                                .putIfAbsent(r.bucketHourEpochSec, r);
+                }
+            } else {
+                String uidJsonToken = GSON.toJson(laneUidFilter);
+                for (String month : coldMonths) {
+                    List<LaneHourRollup> cachedLane = lookupCachedColdLane(month, laneUidFilter);
+                    List<LaneHourRollup> rows = cachedLane != null
+                            ? cachedLane
+                            : readShard(lanesRollupDir, month, LaneHourRollup.class, uidJsonToken);
+                    for (LaneHourRollup r : rows) {
+                        if (r != null && laneUidFilter.equals(r.laneUid)
+                                && r.bucketHourEpochSec >= startEpochSec && r.bucketHourEpochSec <= endEpochSec) {
+                            result.computeIfAbsent(r.laneUid, k -> new TreeMap<>())
+                                    .putIfAbsent(r.bucketHourEpochSec, r);
+                        }
                     }
                 }
             }
@@ -1047,8 +1123,9 @@ public final class SubsystemHealthStore {
 
         if (startEpochSec < hotCutoff) {
             Set<String> coldMonths = monthsCoveringRange(startEpochSec, Math.min(endEpochSec, hotCutoff));
+            String deviceJsonToken = deviceUidFilter != null ? GSON.toJson(deviceUidFilter) : null;
             for (String month : coldMonths) {
-                for (MobileHourRollup r : readShard(mobileRollupDir, month, MobileHourRollup.class)) {
+                for (MobileHourRollup r : readShard(mobileRollupDir, month, MobileHourRollup.class, deviceJsonToken)) {
                     if (r == null || r.deviceUid == null) {
                         continue;
                     }
@@ -1226,7 +1303,90 @@ public final class SubsystemHealthStore {
         return months;
     }
 
+    long coldLaneDiskReadCount() {
+        synchronized (coldCacheLock) {
+            return coldLaneDiskReadCount;
+        }
+    }
+
+    private Map<String, List<LaneHourRollup>> readOrCacheColdLaneMonth(String monthKey) {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            return Map.of();
+        }
+        Path shardFile = lanesRollupDir.resolve(monthKey + SHARD_EXT);
+        BasicFileAttributes attrs = readRegularFileAttributes(shardFile);
+        if (attrs == null) {
+            synchronized (coldCacheLock) {
+                coldLaneMonthCache.remove(monthKey);
+            }
+            return Map.of();
+        }
+        long size = attrs.size();
+        long mtime = attrs.lastModifiedTime().toMillis();
+        synchronized (coldCacheLock) {
+            CachedColdLaneMonth cached = coldLaneMonthCache.get(monthKey);
+            if (cached != null && cached.fileSize() == size && cached.lastModifiedMillis() == mtime) {
+                return cached.byLaneUid();
+            }
+        }
+
+        List<LaneHourRollup> rows = readShard(lanesRollupDir, monthKey, LaneHourRollup.class, null);
+        Map<String, List<LaneHourRollup>> grouped = new LinkedHashMap<>();
+        for (LaneHourRollup r : rows) {
+            if (r != null && r.laneUid != null) {
+                grouped.computeIfAbsent(r.laneUid, k -> new ArrayList<>()).add(r);
+            }
+        }
+        Map<String, List<LaneHourRollup>> immutable = new LinkedHashMap<>(grouped.size());
+        for (Map.Entry<String, List<LaneHourRollup>> e : grouped.entrySet()) {
+            immutable.put(e.getKey(), List.copyOf(e.getValue()));
+        }
+        Map<String, List<LaneHourRollup>> frozen = java.util.Collections.unmodifiableMap(immutable);
+
+        synchronized (coldCacheLock) {
+            coldLaneDiskReadCount++;
+            coldLaneMonthCache.put(monthKey, new CachedColdLaneMonth(size, mtime, frozen));
+        }
+        return frozen;
+    }
+
+    private List<LaneHourRollup> lookupCachedColdLane(String monthKey, String laneUid) {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            return null;
+        }
+        Path shardFile = lanesRollupDir.resolve(monthKey + SHARD_EXT);
+        BasicFileAttributes attrs = readRegularFileAttributes(shardFile);
+        if (attrs == null) {
+            return List.of();
+        }
+        long size = attrs.size();
+        long mtime = attrs.lastModifiedTime().toMillis();
+        synchronized (coldCacheLock) {
+            CachedColdLaneMonth cached = coldLaneMonthCache.get(monthKey);
+            if (cached != null && cached.fileSize() == size && cached.lastModifiedMillis() == mtime) {
+                return cached.byLaneUid().getOrDefault(laneUid, List.of());
+            }
+        }
+        return null;
+    }
+
+    private static BasicFileAttributes readRegularFileAttributes(Path path) {
+        if (path == null || Files.isSymbolicLink(path)) {
+            return null;
+        }
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return attrs != null && attrs.isRegularFile() ? attrs : null;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
     private <T> List<T> readShard(Path dir, String monthKey, Class<T> clazz) {
+        return readShard(dir, monthKey, clazz, null);
+    }
+
+    private <T> List<T> readShard(Path dir, String monthKey, Class<T> clazz, String requiredJsonSubstring) {
         if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
             return List.of();
         }
@@ -1243,9 +1403,13 @@ public final class SubsystemHealthStore {
                 if (line.isBlank()) {
                     continue;
                 }
+                if (requiredJsonSubstring != null && !line.contains(requiredJsonSubstring)) {
+                    continue;
+                }
                 try {
                     T parsed = GSON.fromJson(line, clazz);
                     if (parsed != null) {
+                        hydrateBucketHourUtc(parsed);
                         items.add(parsed);
                     }
                 } catch (Exception ignored) {
@@ -1256,6 +1420,116 @@ public final class SubsystemHealthStore {
             logger.warn("Ignoring unreadable subsystem health shard {}: {}", shardFile, e.getMessage());
         }
         return items;
+    }
+
+    private static void hydrateBucketHourUtc(Object rec) {
+        if (rec instanceof LaneHourRollup lr && isBlank(lr.bucketHourUtc)) {
+            lr.bucketHourUtc = SubsystemHealthModels.hourIso(lr.bucketHourEpochSec);
+        } else if (rec instanceof MobileHourRollup mr && isBlank(mr.bucketHourUtc)) {
+            mr.bucketHourUtc = SubsystemHealthModels.hourIso(mr.bucketHourEpochSec);
+        } else if (rec instanceof HostHourRollup hr && isBlank(hr.bucketHourUtc)) {
+            hr.bucketHourUtc = SubsystemHealthModels.hourIso(hr.bucketHourEpochSec);
+        }
+    }
+
+    static String toCompactShardJson(Object rec) {
+        if (rec == null) {
+            return "null";
+        }
+        JsonElement tree = GSON.toJsonTree(rec);
+        if (!tree.isJsonObject()) {
+            return GSON.toJson(rec);
+        }
+        Class<?> clazz = rec.getClass();
+        Set<String> primitiveZeroFields = PRIMITIVE_ZERO_FIELDS.getOrDefault(clazz, Set.of());
+        Set<String> floatingFields = FLOATING_FIELDS.getOrDefault(clazz, Set.of());
+
+        JsonObject src = tree.getAsJsonObject();
+        JsonObject out = new JsonObject();
+        for (Map.Entry<String, JsonElement> entry : src.entrySet()) {
+            String key = entry.getKey();
+            JsonElement val = entry.getValue();
+            if (val == null || val.isJsonNull() || "bucketHourUtc".equals(key)) {
+                continue;
+            }
+            if (val.isJsonPrimitive()) {
+                JsonPrimitive prim = val.getAsJsonPrimitive();
+                if (prim.isString()) {
+                    String s = prim.getAsString();
+                    if (s.isEmpty()) {
+                        continue;
+                    }
+                    out.addProperty(key, s);
+                } else if (prim.isBoolean()) {
+                    boolean b = prim.getAsBoolean();
+                    if (!b && primitiveZeroFields.contains(key)) {
+                        continue;
+                    }
+                    out.addProperty(key, b);
+                } else if (prim.isNumber()) {
+                    if (floatingFields.contains(key)) {
+                        double d = prim.getAsDouble();
+                        if (!Double.isFinite(d)) {
+                            continue;
+                        }
+                        double rounded = SubsystemHealthModels.round3(d);
+                        if (rounded == 0.0) {
+                            rounded = 0.0; // avoid -0.0
+                            if (primitiveZeroFields.contains(key)) {
+                                continue;
+                            }
+                        }
+                        out.addProperty(key, rounded);
+                    } else {
+                        long l = prim.getAsLong();
+                        if (l == 0L && primitiveZeroFields.contains(key)) {
+                            continue;
+                        }
+                        out.addProperty(key, l);
+                    }
+                } else {
+                    out.add(key, val);
+                }
+            } else if (val.isJsonArray()) {
+                JsonArray arr = val.getAsJsonArray();
+                if (arr.isEmpty()) {
+                    continue;
+                }
+                if (OMITTABLE_ZERO_INT_ARRAY_FIELDS.contains(key) && isAllZeroNumberArray(arr)) {
+                    continue;
+                }
+                if (floatingFields.contains(key)) {
+                    JsonArray roundedArr = new JsonArray(arr.size());
+                    for (JsonElement el : arr) {
+                        if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+                            double d = el.getAsDouble();
+                            double r = Double.isFinite(d) ? SubsystemHealthModels.round3(d) : 0.0;
+                            roundedArr.add(r == 0.0 ? 0.0 : r);
+                        } else {
+                            roundedArr.add(el);
+                        }
+                    }
+                    out.add(key, roundedArr);
+                } else {
+                    out.add(key, arr);
+                }
+            } else {
+                out.add(key, val);
+            }
+        }
+        return GSON.toJson(out);
+    }
+
+    private static boolean isAllZeroNumberArray(JsonArray arr) {
+        for (JsonElement el : arr) {
+            if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+                return false;
+            }
+            if (el.getAsDouble() != 0.0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void writeShardAtomically(Path dir, String monthKey, Collection<?> records) throws IOException {
@@ -1271,7 +1545,7 @@ public final class SubsystemHealthStore {
                  var writer = new BufferedWriter(new OutputStreamWriter(gzOut, StandardCharsets.UTF_8))) {
                 setOwnerReadWritePermissions(temp);
                 for (Object rec : records) {
-                    writer.write(GSON.toJson(rec));
+                    writer.write(toCompactShardJson(rec));
                     writer.write('\n');
                 }
                 writer.flush();
@@ -1279,6 +1553,11 @@ public final class SubsystemHealthStore {
             }
             moveAtomically(temp, target);
             setOwnerReadWritePermissions(target);
+            if (lanesRollupDir.equals(dir)) {
+                synchronized (coldCacheLock) {
+                    coldLaneMonthCache.remove(monthKey);
+                }
+            }
         } finally {
             try {
                 Files.deleteIfExists(temp);

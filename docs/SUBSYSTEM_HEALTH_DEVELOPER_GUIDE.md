@@ -119,7 +119,7 @@ All 19 built-in rules run inside [`SubsystemHealthEvaluator`](../services/sensor
 | `backfillEnabled` | `true` | `boolean` | Enables automatic newest-first historical backfill from sealed Parquet archives. |
 | `backfillMaxMonths` | `120` | `1..240` months | Maximum UTC calendar months scanned newest-first (`120` = 10 years). |
 | `backfillInitialDelaySeconds` | `45` | `0..3600` s | Startup warmup delay before background backfill starts (`OSCAR_SUBSYSTEM_BACKFILL_DELAY_SEC` override). |
-| `backfillInterBatchPauseMs` | `250` | `0..10000` ms | Sleep pause between `<= 16 MiB` / `<= 64`-file Parquet batches so backfill yields to interactive queries. |
+| `backfillInterBatchPauseMs` | `750` | `0..10000` ms | Sleep pause between `<= 16 MiB` / `<= 64`-file Parquet batches so background backfill leaves ample CPU headroom on 4-core hosts and yields to interactive queries. |
 | `disabledRuleIds` | `""` | CSV rule IDs | Comma/whitespace-separated Layer 1 `ruleId` values to skip during evaluation. |
 | `ruleParameterOverridesJson` | `""` | JSON object | Per-rule numeric parameter overrides; out-of-range values are safely clamped to each parameter's `[min, max]` bounds. |
 

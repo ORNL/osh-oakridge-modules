@@ -116,7 +116,7 @@ public class SubsystemDiagnosticsConfig {
             label = "Backfill Inter-Batch Pause (ms)",
             desc = "Pause in milliseconds between bounded Parquet file batches so background historical backfill never competes with live telemetry or operator queries"
     )
-    public int backfillInterBatchPauseMs = 250;
+    public int backfillInterBatchPauseMs = 750;
 
     @DisplayInfo(
             label = "Disabled Assessment Rule IDs",
