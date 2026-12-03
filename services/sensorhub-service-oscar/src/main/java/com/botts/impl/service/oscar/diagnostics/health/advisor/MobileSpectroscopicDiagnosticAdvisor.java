@@ -82,38 +82,37 @@ public final class MobileSpectroscopicDiagnosticAdvisor implements EquipmentDiag
         List<String> tags = new ArrayList<>();
 
         if (ctx.flag("batteryDecay")) {
-            causes.add("Possible aging Li-ion pack or MDS AGM battery losing charge capacity or approaching LVD cutoff");
-            checks.add("Inspect Li-ion / MDS AGM battery pack capacity, charger contacts, and LVD cutoff behavior; plan pack replacement before runtime falls below shift needs.");
-            tags.add("BATTERY-HEALTH");
+            causes.add("Possible aging battery pack losing charge capacity, poor charger contact, or early low-voltage cutoff");
+            checks.add("Verify charger dock contacts, power cable seating, and full-charge behavior; coordinate with qualified equipment support to evaluate battery health and plan servicing before runtime drops below shift needs.");
+            tags.add("POWER-AND-BATTERY");
         }
         if (ctx.flag("stabilizationIssue") || ctx.flag("k40OrFwhmDrift")) {
-            causes.add("Possible crystal, SiPM, or PMT thermal disequilibrium, gain stabilization lock loss, or energy calibration drift");
-            checks.add("Allow full thermal stabilization in ambient operating temperature, verify K-40 / gain stabilization lock, and perform an energy calibration and FWHM resolution check.");
-            tags.add("K40-STABILIZATION");
-            tags.add("ENERGY-FWHM");
+            causes.add("Possible detector thermal disequilibrium after a temperature transition, gain stabilization lock loss, or energy response drift");
+            checks.add("Allow the unit to reach thermal equilibrium at ambient operating temperature away from heat or cold vents and verify stabilization lock; if drift persists, coordinate with qualified technicians or radiation safety staff before recalibrating or servicing the detector.");
+            tags.add("STABILIZATION-AND-CALIBRATION");
+            tags.add("QUALIFIED-TECH-REVIEW");
         }
         if (ctx.flag("rtcOrGpsIssue")) {
-            causes.add("Possible mobile RTC clock drift relative to OSCAR host or obstructed GPS antenna sky view");
-            checks.add("Verify NTP / host clock synchronization on the mobile unit and inspect GPS antenna cabling and sky view.");
-            tags.add("RTC-NTP-SYNC");
-            tags.add("GPS-FIX");
+            causes.add("Possible mobile clock drift relative to the OSCAR host or obstructed GPS antenna sky view");
+            checks.add("Verify NTP/host clock synchronization on the mobile unit and check that the GPS antenna has an unobstructed sky view and secure external cabling.");
+            tags.add("CLOCK-AND-GPS");
         }
         if (causes.isEmpty()) {
-            causes.add("Possible mobile power pack aging, gain stabilization drift, or timing/GPS link degradation");
+            causes.add("Possible mobile battery aging, thermal/gain stabilization drift, or timing/GPS sync degradation");
         }
         if (checks.isEmpty()) {
-            checks.add("Inspect battery health, gain stabilization / K-40 calibration, and host clock/GPS synchronization.");
+            checks.add("Verify charger contacts, ambient thermal equilibrium, and host clock/GPS synchronization; coordinate with qualified equipment support if readings remain degraded.");
         }
         if (tags.isEmpty()) {
-            tags.add("MOBILE-SPECTROSCOPIC");
+            tags.add("MOBILE-READINESS");
         }
 
         return Optional.of(new AdvisorGuidance(
                 ADVISOR_ID,
-                "Degraded mobile battery runtime, stabilization drift, or RTC skew can shorten secondary inspection shifts or reduce nuclide identification confidence.",
+                "Degraded mobile battery runtime, stabilization drift, or clock skew can shorten secondary inspection shifts or reduce nuclide identification confidence.",
                 causes,
                 checks,
-                ctx.stringMetric("detail", "Compare 30-day battery decay slope, K-40 peak drift, and FWHM trends prior to field deployment."),
+                ctx.stringMetric("detail", "Review 30-day battery runtime trend, K-40 peak drift, and FWHM resolution trends with qualified technicians prior to field deployment."),
                 tags
         ));
     }

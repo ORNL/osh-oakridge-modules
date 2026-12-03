@@ -80,7 +80,7 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                 if (ctx.flag("correlatedBurst")) {
                     causes.add("Possible shared Ethernet switch port/power fault, fiber uplink interruption, or common lane power circuit trip");
                     checks.add("Inspect the shared Ethernet switch, fiber uplink transceivers, and lane power circuit BEFORE servicing individual RPMs.");
-                    tags.add("CORRELATED-OUTAGE");
+                    tags.add("SHARED-NETWORK-FABRIC");
                 }
                 if (ctx.flag("nicDegraded")) {
                     causes.add("Possible host NIC link-speed negotiation downgrade (e.g., 1000 -> 100 Mbps), faulty patch cable, or packet error burst");
@@ -109,7 +109,7 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                     checks.add("Inspect shared Ethernet switch, uplinks, host NIC, and NTP synchronization.");
                 }
                 if (tags.isEmpty()) {
-                    tags.add("NETWORK-INFRA");
+                    tags.add("SHARED-NETWORK-FABRIC");
                 }
                 yield Optional.of(new AdvisorGuidance(
                         ADVISOR_ID,
@@ -126,18 +126,18 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                 List<String> tags = new ArrayList<>();
                 if (ctx.flag("smartWear")) {
                     causes.add("Possible NVMe SSD or USB backup drive approaching rated write-endurance limit or reporting media errors");
-                    checks.add("Verify an up-to-date OSCAR_BACKUP external drive and schedule SSD/media replacement before spare capacity is exhausted.");
-                    tags.add("NVME-SMART");
+                    checks.add("Confirm an up-to-date OSCAR_BACKUP external drive is available and coordinate with system administrators to review drive SMART diagnostics and plan preventive storage service.");
+                    tags.add("STORAGE-HEALTH");
                 }
                 if (ctx.flag("thermalThrottle")) {
                     causes.add("Possible server enclosure airflow obstruction, dust buildup, or failing cooling fan causing CPU thermal throttling");
-                    checks.add("Inspect server cabinet ventilation, air filters, cooling fans, and ambient room temperature.");
-                    tags.add("CPU-THERMAL");
+                    checks.add("Inspect external server cabinet ventilation, air filters, cooling fans, and ambient room temperature.");
+                    tags.add("HOST-THERMAL");
                 }
                 if (ctx.flag("diskBurnRate")) {
                     causes.add("Projected disk growth may cross the 85% retention pressure threshold within 30 days");
                     checks.add("Review video/Parquet retention settings and verify scheduled archival cleanup is completing cleanly.");
-                    tags.add("DISK-FORECAST");
+                    tags.add("STORAGE-CAPACITY");
                 }
                 if (ctx.flag("staleBackup")) {
                     causes.add("Possible disconnected OSCAR_BACKUP USB drive or failed scheduled incremental backup run");
@@ -146,14 +146,14 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                 }
                 if (ctx.flag("tlsExpiry")) {
                     causes.add("HTTPS gateway TLS certificate is approaching expiration");
-                    checks.add("Rotate or renew the OSCAR HTTPS gateway certificate before expiration to avoid browser/client trust interruption.");
-                    tags.add("TLS-EXPIRY");
+                    checks.add("Coordinate with system administrators to rotate or renew the OSCAR HTTPS gateway certificate before expiration to avoid browser/client trust interruption.");
+                    tags.add("TLS-CERT-EXPIRY");
                 }
                 if (causes.isEmpty()) {
                     causes.add("Possible host storage, cooling, backup, or TLS maintenance condition");
                 }
                 if (checks.isEmpty()) {
-                    checks.add("Inspect host SMART metrics, disk capacity, cooling, backup status, and TLS certificate validity.");
+                    checks.add("Review host SMART metrics, disk capacity, cooling, backup status, and TLS certificate validity.");
                 }
                 yield Optional.of(new AdvisorGuidance(
                         ADVISOR_ID,
@@ -161,33 +161,35 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                         causes,
                         checks,
                         ctx.stringMetric("detail", "Metrics sourced read-only from /run/oscar-host-health/status.json and gateway TLS inspector (zero docker.sock)."),
-                        tags.isEmpty() ? List.of("HOST-HEALTH") : tags
+                        tags.isEmpty() ? List.of("HOST-STORAGE-THERMAL") : tags
                 ));
             }
             case DIAG_UPS_POWER_QUALITY -> {
                 List<String> causes = new ArrayList<>();
                 List<String> checks = new ArrayList<>();
-                List<String> tags = new ArrayList<>(List.of("UPS-POWER"));
+                List<String> tags = new ArrayList<>(List.of("UPS-POWER-QUALITY"));
                 if (ctx.flag("replaceBattery")) {
-                    causes.add("UPS controller is actively reporting a battery replacement fault");
-                    checks.add("Schedule immediate UPS battery cartridge replacement and verify graceful shutdown thresholds.");
-                    tags.add("UPS-REPLACE-BATTERY");
+                    causes.add("UPS controller is reporting a battery health or replacement warning");
+                    checks.add("Verify the warning on the UPS front panel or status log and coordinate with facilities/IT support to evaluate the battery pack and schedule service while confirming graceful shutdown thresholds.");
+                    tags.add("POWER-AND-BATTERY");
                 }
                 if (ctx.flag("runtimeDecay")) {
                     causes.add("Possible UPS battery cell aging reducing full-charge hold-up runtime");
-                    checks.add("Perform a controlled UPS battery health test and verify runtime remains above graceful PostgreSQL checkpoint shutdown margins.");
-                    tags.add("UPS-RUNTIME-DECAY");
+                    checks.add("Coordinate with facilities/IT support to evaluate UPS battery hold-up capacity and verify runtime remains safely above graceful PostgreSQL checkpoint shutdown margins.");
+                    if (!tags.contains("POWER-AND-BATTERY")) {
+                        tags.add("POWER-AND-BATTERY");
+                    }
                 }
                 if (ctx.flag("brownouts") || ctx.flag("outageBursts")) {
                     causes.add("Possible unstable utility mains voltage, brownouts, or recurring site AC interruptions");
-                    checks.add("Inspect facility power conditioning, UPS input voltage logs, and upstream breaker load.");
-                    tags.add("UTILITY-BROWNOUT");
+                    checks.add("Review facility power conditioning, UPS input voltage logs, and upstream breaker load with facilities staff.");
+                    tags.add("UTILITY-POWER-QUALITY");
                 }
                 if (causes.isEmpty()) {
                     causes.add("Possible utility power instability or UPS battery degradation");
                 }
                 if (checks.isEmpty()) {
-                    checks.add("Inspect UPS health status, battery age, and facility AC input power quality.");
+                    checks.add("Review UPS health status, battery age, and facility AC input power quality with facilities/IT support.");
                 }
                 yield Optional.of(new AdvisorGuidance(
                         ADVISOR_ID,
@@ -200,17 +202,23 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
             }
             case DIAG_POWER_LOSS_TAMPER -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
-                    "Simultaneous portal tampers or sustained tamper-to-disconnect sequences indicate probable AC power loss across multiple lanes.",
+                    ctx.flag("shortBatteryRuntime")
+                            ? "Site AC power loss with rapid portal dropout (<2 hours) indicates limited portal backup battery margin and heightened risk of immediate lane outage."
+                            : "Simultaneous portal tampers or sustained tamper-to-disconnect sequences indicate probable AC power loss across multiple lanes.",
                     List.of(
                             "Possible site-wide AC power outage or tripped lane distribution breaker",
-                            "Possible portal backup batteries depleting 5-9 hours after AC loss"
+                            ctx.flag("shortBatteryRuntime")
+                                    ? "Possible aging portal backup battery depleting well before nominal ~6-8h runtime"
+                                    : "Possible portal backup batteries depleting 5-9 hours after AC loss"
                     ),
                     List.of(
                             "Verify facility AC mains, UPS status, and lane power distribution breakers immediately.",
-                            "Inspect portal backup batteries after AC restoration."
+                            "After AC power is restored, coordinate with qualified maintenance to evaluate portal backup battery health and charger status."
                     ),
-                    "Multi-lane tamper correlation elevates power-loss awareness before batteries reach low-voltage disconnect.",
-                    List.of("SITE-POWER-LOSS", "UPS-CORRELATION")
+                    "Multi-lane tamper correlation and tamper-to-disconnect timing elevate power-loss and backup battery capacity awareness.",
+                    ctx.flag("shortBatteryRuntime")
+                            ? List.of("POWER-AND-BATTERY", "AC-POWER-LOSS", "BACKUP-BATTERY-HEALTH", "QUALIFIED-TECH-REVIEW")
+                            : List.of("POWER-AND-BATTERY", "AC-POWER-LOSS")
             ));
             default -> {
                 if (ctx.domain() == DiagnosticDomain.HOST || ctx.domain() == DiagnosticDomain.NETWORK) {

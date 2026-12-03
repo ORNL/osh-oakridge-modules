@@ -131,7 +131,7 @@ public final class SubsystemHealthModels {
     }
 
     /**
-     * Complete catalog of 18 OSCAR v4.1.0 Predictive Subsystem Health Diagnostic Trouble Codes (DTCs).
+     * Complete catalog of 19 OSCAR v4.1.0 Predictive Subsystem Health Diagnostic Trouble Codes (DTCs).
      */
     public enum DtcCode {
         DIAG_GAMMA_DIURNAL("DIAG-GAMMA-DIURNAL", DiagnosticDomain.SENSORS, Severity.MAINTENANCE, SubsystemType.GAMMA),
@@ -151,7 +151,8 @@ public final class SubsystemHealthModels {
         DIAG_MOBILE_STAB_BATT("DIAG-MOBILE-STAB-BATT", DiagnosticDomain.SENSORS, Severity.ADVISORY, SubsystemType.MOBILE),
         DIAG_NET_CORRELATED_DROP("DIAG-NET-CORRELATED-DROP", DiagnosticDomain.NETWORK, Severity.MAINTENANCE, SubsystemType.NETWORK),
         DIAG_HOST_STORAGE_THERMAL("DIAG-HOST-STORAGE-THERMAL", DiagnosticDomain.HOST, Severity.MAINTENANCE, SubsystemType.STORAGE),
-        DIAG_UPS_POWER_QUALITY("DIAG-UPS-POWER-QUALITY", DiagnosticDomain.HOST, Severity.MAINTENANCE, SubsystemType.UPS);
+        DIAG_UPS_POWER_QUALITY("DIAG-UPS-POWER-QUALITY", DiagnosticDomain.HOST, Severity.MAINTENANCE, SubsystemType.UPS),
+        DIAG_CONFIG_OR_REBOOT("DIAG-CONFIG-OR-REBOOT", DiagnosticDomain.SENSORS, Severity.ADVISORY, SubsystemType.GAMMA);
 
         private final String code;
         private final DiagnosticDomain domain;
@@ -288,10 +289,19 @@ public final class SubsystemHealthModels {
         public int speedArtifactGt100Count;
         public Double speedModeKph;
 
-        // Tamper
+        // Tamper & backup-battery survival during AC outage
         public int tamperTransitionCount;
         public int tamperActiveSeconds;
         public Double tamperMedianDwellSec;
+        public Double tamperToOfflineMinutes;
+
+        // Setup / controller reboot, parameter change, detector-mask & clock-skew observables
+        public int unexpectedPowerCycleCount;
+        public int setupConfigChangeCount;
+        public int detectorDisabledMaskChanged;
+        public String latestDetectorMask;
+        public String setupChangeSummary;
+        public Double controllerClockSkewMinutes;
 
         // Availability, camera, OCR & WebRelay
         public int rpmDisconnectCount;

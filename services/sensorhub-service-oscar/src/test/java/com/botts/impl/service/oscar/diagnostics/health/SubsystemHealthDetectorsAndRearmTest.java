@@ -15,6 +15,8 @@
 
 package com.botts.impl.service.oscar.diagnostics.health;
 
+import com.botts.impl.service.oscar.OSCARServiceConfig;
+import com.botts.impl.service.oscar.diagnostics.GatewayTlsCertInspector;
 import com.botts.impl.service.oscar.diagnostics.GatewayTlsCertInspector.GatewayTlsStatus;
 import com.botts.impl.service.oscar.diagnostics.UpsStatusInspector;
 import com.botts.impl.service.oscar.diagnostics.UpsStatusInspector.UpsStatus;
@@ -35,15 +37,22 @@ import com.botts.impl.service.oscar.diagnostics.health.advisor.DiagnosticContext
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisor;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisorRegistry;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentProfile;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -52,10 +61,13 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Exhaustive physics, statistical, smart re-arming, and modular advisor test suite covering
- * all 18 OSCAR v4.1.0 Predictive Subsystem Health DTC codes.
+ * Exhaustive physics, statistical, smart re-arming, safety-first awareness, and modular advisor
+ * test suite covering all 19 OSCAR v4.1.0 Predictive Subsystem Health DTC codes.
  */
 public class SubsystemHealthDetectorsAndRearmTest {
+
+    @Rule
+    public final TemporaryFolder tempFolder = new TemporaryFolder();
 
     private static final Instant NOW = Instant.parse("2026-12-03T02:00:00Z");
     private static final SubsystemDiagnosticsConfig CFG = new SubsystemDiagnosticsConfig();
@@ -127,7 +139,8 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertEquals(Severity.MAINTENANCE.name(), diurnal.severity);
         assertEquals("rapiscan-rpm", diurnal.advisorId);
         assertTrue(diurnal.reachbackNotes.contains("g2"));
-        assertTrue(diurnal.referenceTags.contains("DET-RPM-RAP-CM01"));
+        assertTrue(diurnal.referenceTags.contains("THERMAL-SWING"));
+        assertTrue(diurnal.referenceTags.contains("QUALIFIED-TECH-REVIEW"));
 
         // Small-site (<4 lanes) automatically falls back to SELF_BASELINE
         Map<String, List<LaneHourRollup>> smallSite = Map.of("urn:osh:system:lane:lane-04", lanes.get("urn:osh:system:lane:lane-04"));
@@ -213,7 +226,8 @@ public class SubsystemHealthDetectorsAndRearmTest {
         DiagnosticIndicator hv = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-hv");
         assertNotNull(hv);
         assertEquals(Severity.CRITICAL.name(), hv.severity);
-        assertTrue(hv.referenceTags.contains("VD-580"));
+        assertTrue(hv.referenceTags.contains("HV-NOISE-AND-STABILITY"));
+        assertTrue(hv.referenceTags.contains("QUALIFIED-TECH-REVIEW"));
 
         assertNotNull(findDtc(res, DtcCode.DIAG_GAMMA_SUPPRESSION, "lane-supp"));
         DiagnosticIndicator gh = findDtc(res, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-supp");
@@ -312,15 +326,14 @@ public class SubsystemHealthDetectorsAndRearmTest {
 
         DiagnosticIndicator corona = findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-ncorona");
         assertNotNull(corona);
-        assertTrue(corona.referenceTags.contains("PMFX"));
-        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-RM01"));
-        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-CM04"));
-        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-CM29"));
-        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-CM32"));
+        assertTrue(corona.referenceTags.contains("CABINET-MOISTURE"));
+        assertTrue(corona.referenceTags.contains("NEUTRON-STABILITY"));
+        assertTrue(corona.referenceTags.contains("QUALIFIED-TECH-REVIEW"));
 
         DiagnosticIndicator rf = findDtc(res, DtcCode.DIAG_RF_GAMMA_NEUTRON, "lane-ncorona");
         assertNotNull(rf);
-        assertTrue(rf.referenceTags.contains("FAIR-RITE-FERRITE"));
+        assertTrue(rf.referenceTags.contains("RF-CROSSTALK-SUSPECT"));
+        assertTrue(rf.referenceTags.contains("QUALIFIED-TECH-REVIEW"));
 
         DiagnosticIndicator ndrift = findDtc(res, DtcCode.DIAG_NEUTRON_DRIFT, "lane-ndrift");
         assertNotNull(ndrift);
@@ -336,31 +349,31 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertNotNull(occ);
         assertTrue(occ.observedText.contains("22 kph"));
         assertTrue(occ.observedText.contains("gamma alarm rate"));
-        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM14"));
-        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM11"));
-        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM17"));
-        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM15"));
-        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM16"));
+        assertTrue(occ.referenceTags.contains("TRAFFIC-AND-OCCUPANCY"));
+        assertTrue(occ.referenceTags.contains("OCCUPANCY-SENSORS"));
+        assertTrue(occ.referenceTags.contains("TRANSIT-SPEED"));
+        assertTrue(occ.referenceTags.contains("ALARM-RATE-REVIEW"));
 
-        // Verify Rapiscan Rev 4.0 pointers for tamper chatter (CM31) and comm/network drops (CM12/CM09/CM38)
+        // Verify non-prescriptive, topic-tagged Rapiscan guidance for tamper chatter and comm/network drops
         EquipmentProfile rapProfile = new EquipmentProfile("RAPISCAN_RPM", "RapiscanSensor", "VM-250", "NETWORK", "lane-1", "Lane01");
         AdvisorGuidance rapTamper = REGISTRY.advise(new DiagnosticContext(
                 DtcCode.DIAG_TAMPER_FLAP.code(), DtcCode.DIAG_TAMPER_FLAP.domain(), Severity.ADVISORY,
                 DtcCode.DIAG_TAMPER_FLAP.subsystemType(), rapProfile, "Tamper chatter", Map.of()));
-        assertTrue(rapTamper.referenceTags().contains("DET-RPM-RAP-CM31"));
+        assertTrue(rapTamper.referenceTags().contains("TAMPER-SWITCH"));
+        assertTrue(rapTamper.referenceTags().contains("CABINET-DOOR"));
 
         AdvisorGuidance rapNet = REGISTRY.advise(new DiagnosticContext(
                 DtcCode.DIAG_NET_CORRELATED_DROP.code(), DtcCode.DIAG_NET_CORRELATED_DROP.domain(), Severity.MAINTENANCE,
                 DtcCode.DIAG_NET_CORRELATED_DROP.subsystemType(), rapProfile, "Portal comms drops", Map.of()));
         assertEquals("rapiscan-rpm", rapNet.advisorId());
-        assertTrue(rapNet.referenceTags().contains("DET-RPM-RAP-CM12"));
-        assertTrue(rapNet.referenceTags().contains("DET-RPM-RAP-CM09"));
-        assertTrue(rapNet.referenceTags().contains("DET-RPM-RAP-CM38"));
+        assertTrue(rapNet.referenceTags().contains("SHARED-NETWORK-FABRIC"));
+        assertTrue(rapNet.referenceTags().contains("PORTAL-COMMS"));
+        assertTrue(rapNet.referenceTags().contains("QUALIFIED-TECH-REVIEW"));
 
         DiagnosticIndicator cam = findDtc(res, DtcCode.DIAG_CAM_OPTICS_OCR, "lane-occ");
         assertNotNull(cam);
         assertEquals("camera-ocr", cam.advisorId);
-        assertTrue(cam.referenceTags.contains("IR-ILLUMINATOR"));
+        assertTrue(cam.referenceTags.contains("OPTICS-AND-ILLUMINATION"));
         assertTrue(cam.referenceTags.contains("VEHICLE-OCR"));
     }
 
@@ -462,13 +475,14 @@ public class SubsystemHealthDetectorsAndRearmTest {
         DiagnosticIndicator host = findDtc(res, DtcCode.DIAG_HOST_STORAGE_THERMAL);
         assertNotNull(host);
         assertEquals(Severity.CRITICAL.name(), host.severity);
-        assertTrue(host.referenceTags.contains("NVME-SMART"));
-        assertTrue(host.referenceTags.contains("TLS-EXPIRY"));
+        assertTrue(host.referenceTags.contains("STORAGE-HEALTH"));
+        assertTrue(host.referenceTags.contains("TLS-CERT-EXPIRY"));
 
         DiagnosticIndicator ups = findDtc(res, DtcCode.DIAG_UPS_POWER_QUALITY);
         assertNotNull(ups);
         assertEquals(Severity.CRITICAL.name(), ups.severity);
-        assertTrue(ups.referenceTags.contains("UPS-REPLACE-BATTERY"));
+        assertTrue(ups.referenceTags.contains("UPS-POWER-QUALITY"));
+        assertTrue(ups.referenceTags.contains("POWER-AND-BATTERY"));
     }
 
     @Test
@@ -562,6 +576,209 @@ public class SubsystemHealthDetectorsAndRearmTest {
         ));
         assertEquals("generic-fallback", unknown.advisorId());
         assertFalse(unknown.recommendedChecks().isEmpty());
+    }
+
+    @Test
+    public void allBuiltInAdvisorsAvoidPrescriptiveInvasiveProcedureCodesAndEscalateComplexWork() {
+        List<EquipmentProfile> profiles = List.of(
+                new EquipmentProfile("RAPISCAN_RPM", "RapiscanSensor", "VM-250", "GAMMA", "lane-r", "LaneRap"),
+                new EquipmentProfile("ASPECT_RPM", "AspectSensor", "Yantar-1A", "GAMMA", "lane-a", "LaneAsp"),
+                new EquipmentProfile("MOBILE_RS350", "Rs350Sensor", "RS-350", "MOBILE", "mob-1", "RS350-01"),
+                new EquipmentProfile("CAMERA_RTSP", "FfmpegCamera", "RTSP", "CAMERA", "cam-1", "Cam01"),
+                new EquipmentProfile("HOST_SERVER", "HostAgent", "Ubuntu", "STORAGE", "host:server", "Host"),
+                new EquipmentProfile("UPS_POWER", "UpsAgent", "Eaton", "UPS", "host:ups", "UPS"),
+                new EquipmentProfile("UNKNOWN_VENDOR", "UnknownDriver", "Model-X", "GAMMA", "lane-u", "LaneU")
+        );
+        Set<DtcCode> requiresQualifiedEscalation = Set.of(
+                DtcCode.DIAG_GAMMA_DIURNAL,
+                DtcCode.DIAG_GAMMA_DRIFT,
+                DtcCode.DIAG_GAMMA_ALIGNMENT,
+                DtcCode.DIAG_GAMMA_HV_SHORT,
+                DtcCode.DIAG_NEUTRON_CORONA,
+                DtcCode.DIAG_NEUTRON_DRIFT,
+                DtcCode.DIAG_RF_GAMMA_NEUTRON,
+                DtcCode.DIAG_CONFIG_OR_REBOOT
+        );
+
+        for (EquipmentProfile profile : profiles) {
+            for (DtcCode code : DtcCode.values()) {
+                AdvisorGuidance g = REGISTRY.advise(new DiagnosticContext(
+                        code.code(),
+                        code.domain(),
+                        code.defaultSeverity(),
+                        code.subsystemType(),
+                        profile,
+                        "Observed telemetry deviation",
+                        Map.of("repeatedGammaLow", true, "detectorMaskDisabled", true, "shortBatteryRuntime", true)
+                ));
+                assertNotNull(g);
+                for (String tag : g.referenceTags()) {
+                    assertFalse("No prescriptive CM procedure code in referenceTags (" + g.advisorId() + "/" + code.code() + "): " + tag,
+                            tag.toUpperCase(Locale.ROOT).contains("DET-RPM-RAP-CM") || tag.toUpperCase(Locale.ROOT).contains("DET-RPM-RAP-RM"));
+                }
+                String joinedChecks = String.join(" ", g.recommendedChecks()).toLowerCase(Locale.ROOT);
+                assertFalse("No prescriptive CM procedure code in recommendedChecks (" + g.advisorId() + "/" + code.code() + ")",
+                        joinedChecks.contains("det-rpm-rap-cm") || joinedChecks.contains("det-rpm-rap-rm"));
+                assertFalse("No prescriptive board/divider/PMT replacement instructions in recommendedChecks",
+                        joinedChecks.contains("vd-580") || joinedChecks.contains("mca8000d") || joinedChecks.contains("fair-rite"));
+                if (requiresQualifiedEscalation.contains(code)
+                        && !profile.equipmentFamily().equals("CAMERA_RTSP")
+                        && !profile.equipmentFamily().equals("HOST_SERVER")
+                        && !profile.equipmentFamily().equals("UPS_POWER")
+                        && !profile.equipmentFamily().equals("MOBILE_RS350")) {
+                    assertTrue("Complex detector DTC " + code.code() + " (" + g.advisorId() + ") must advise coordinating with qualified personnel",
+                            joinedChecks.contains("qualified") || joinedChecks.contains("reachback"));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void configOrRebootDetectorCatchesPowerCycleParameterDriftDetectorMaskDropAndClockSkew() throws Exception {
+        Instant baseMidnight = Instant.parse("2026-12-01T00:02:00Z");
+        Instant evalNow = Instant.parse("2026-12-03T02:00:00Z");
+        Clock clock = Clock.fixed(evalNow, ZoneOffset.UTC);
+        Path stateDir = tempFolder.newFolder("config-reboot-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-cfg");
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), new SubsystemDiagnosticsConfig(), stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthDetectorsAndRearmTest.class)
+        );
+
+        String laneUid = "urn:osh:system:lane:cfg-01";
+        // 1. Normal midnight setup baseline (00:02 UTC -> within 15 min, establishes baseline)
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", baseMidnight, "SG1,500,5,5,10,7.0");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", baseMidnight, "SG2,1111,0.069,0.455,1,1001,A");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", baseMidnight, "SG3,0.069,0.455,20,0.0,1.10.1");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", baseMidnight.plusSeconds(60), "GX,42,1500");
+
+        // 2. Mid-day GX counter reset (42 -> 1 at 14:00 UTC) -> unexpected power cycle!
+        Instant midDay = Instant.parse("2026-12-01T14:00:00Z");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", midDay, "GX,1,1500");
+
+        // 3. Skewed midnight rollover next day (00:24 UTC -> 24 min > 15 min skew)
+        Instant skewedMidnight = Instant.parse("2026-12-02T00:24:00Z");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", skewedMidnight, "SG1,500,5,5,10,7.0");
+
+        // Evaluate after reboot + clock skew (no mask drop yet -> ADVISORY)
+        EvaluationResult advisoryRes = mgr.evaluateAndFlushNow();
+        DiagnosticIndicator advCfg = findDtc(advisoryRes, DtcCode.DIAG_CONFIG_OR_REBOOT, laneUid);
+        assertNotNull("Unexpected power cycle + clock skew must emit DIAG-CONFIG-OR-REBOOT", advCfg);
+        assertEquals(Severity.ADVISORY.name(), advCfg.severity);
+        assertTrue(advCfg.observedText.contains("power cycle"));
+        assertTrue(advCfg.observedText.contains("24 min"));
+
+        // 4. Mid-day program-mode edit changing nSigma (7.0 -> 9.0) and masking detector g4 offline (1111 -> 1110) -> MAINTENANCE!
+        Instant editTime = Instant.parse("2026-12-02T15:00:00Z");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", editTime, "SG1,500,5,5,10,9.0");
+        mgr.recordDailyFileLine(laneUid, "LaneCfg01", "RAPISCAN_RPM", "", editTime, "SG2,1110,0.069,0.455,1,1001,A");
+
+        EvaluationResult maintRes = mgr.evaluateAndFlushNow();
+        DiagnosticIndicator maintCfg = findDtc(maintRes, DtcCode.DIAG_CONFIG_OR_REBOOT, laneUid);
+        assertNotNull(maintCfg);
+        assertEquals("Detector mask drop in SG2 must escalate DIAG-CONFIG-OR-REBOOT to MAINTENANCE",
+                Severity.MAINTENANCE.name(), maintCfg.severity);
+        assertTrue(maintCfg.observedText.contains("1110"));
+        assertTrue(maintCfg.observedText.contains("nSigma"));
+        assertTrue(maintCfg.referenceTags.contains("DETECTOR-MASK"));
+        assertTrue(maintCfg.referenceTags.contains("CONFIG-AND-BASELINE"));
+    }
+
+    @Test
+    public void deadOccupancySensorStuckEveryOccAlarmRepeatedGammaLowAndShortBackupBatteryRuntime() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // Active peer lane: 24 occupancies/day over 48h (1/hour)
+        List<LaneHourRollup> peerActive = new ArrayList<>();
+        // Dead occupancy lane ("Will Not Occupy"): online 48h with 0 offline, 0 occupancies
+        List<LaneHourRollup> deadOccLane = new ArrayList<>();
+        // Stuck every-occupancy alarming lane: 10 occupancies in 24h, 9 alarmed (90% >= 85%)
+        List<LaneHourRollup> stuckAlarmLane = new ArrayList<>();
+        // Repeated Gamma Low (GL) lane: nominal Fano (1.02), zero spikes, but 5 GL faults in 7d (3 in 24h)
+        List<LaneHourRollup> glLane = new ArrayList<>();
+
+        for (int h = 72; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+
+            LaneHourRollup p = nominalLaneHour("lane-peer-active", "LanePeerActive", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            p.occupancyCount = 1; // 24/day
+            p.speedSampleCount = 1;
+            p.speedModeKph = 8.0;
+            peerActive.add(p);
+
+            LaneHourRollup d = nominalLaneHour("lane-dead-occ", "LaneDeadOcc", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            d.occupancyCount = 0;
+            d.rpmOfflineSeconds = 0;
+            deadOccLane.add(d);
+
+            LaneHourRollup st = nominalLaneHour("lane-stuck-alarm", "LaneStuckAlarm", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h <= 9) {
+                st.occupancyCount = 1;
+                st.gammaAlarmCount = (h == 0) ? 0 : 1; // 9 of 10 = 90%
+                st.speedSampleCount = 1;
+                st.speedModeKph = 8.0;
+            }
+            stuckAlarmLane.add(st);
+
+            LaneHourRollup gl = nominalLaneHour("lane-gl-repeat", "LaneGlRepeat", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h == 2 || h == 6 || h == 10 || h == 40 || h == 60) {
+                gl.gammaLowCount = 1; // 5 in 7d, 3 in 24h, Fano remains 1.05
+            }
+            glLane.add(gl);
+        }
+
+        lanes.put("lane-peer-active", peerActive);
+        lanes.put("lane-dead-occ", deadOccLane);
+        lanes.put("lane-stuck-alarm", stuckAlarmLane);
+        lanes.put("lane-gl-repeat", glLane);
+
+        // AC power outage (simultaneous tamper across 2 lanes) followed 45 min later by RPM comm loss (<120m!)
+        long outageStartMs = NOW.minusSeconds(7200).toEpochMilli();
+        List<TamperEvent> tampers = List.of(
+                new TamperEvent(outageStartMs, "lane-peer-active", "LanePeerActive", 3600),
+                new TamperEvent(outageStartMs + 8_000L, "lane-dead-occ", "LaneDeadOcc", 3600)
+        );
+        List<DisconnectEvent> disconnects = List.of(
+                new DisconnectEvent(outageStartMs + (45L * 60_000L), "lane-dead-occ", "LaneDeadOcc", 600)
+        );
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), disconnects, tampers, Map.of(), null, null, null);
+
+        // 1. Dead Occupancy Sensor ("Will Not Occupy")
+        DiagnosticIndicator deadOcc = findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-dead-occ");
+        assertNotNull("Online lane with 0 occupancies over 48h while peer averages 24/day must trigger DIAG-OCC-SPEED-ANOMALY", deadOcc);
+        assertEquals(Severity.ADVISORY.name(), deadOcc.severity);
+        assertTrue(deadOcc.observedText.contains("0 occupancies over 48+ hours"));
+        assertTrue(deadOcc.referenceTags.contains("OCCUPANCY-SENSORS"));
+
+        // 2. Stuck Every-Occupancy Alarming -> escalated to MAINTENANCE
+        DiagnosticIndicator stuck = findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-stuck-alarm");
+        assertNotNull("Lane alarming on 90% of >=5 occupancies in 24h must trigger DIAG-OCC-SPEED-ANOMALY", stuck);
+        assertEquals(Severity.MAINTENANCE.name(), stuck.severity);
+        assertTrue(stuck.observedText.contains("Alarming on nearly every occupancy"));
+        assertTrue(stuck.referenceTags.contains("ALARM-RATE-REVIEW"));
+
+        // 3. Repeated Gamma Low (GL) faults without elevated Fano ratio
+        DiagnosticIndicator glInd = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-gl-repeat");
+        assertNotNull("Repeated Gamma Low (GL) faults must trigger DIAG-GAMMA-HV-SHORT even with nominal Fano", glInd);
+        assertEquals(Severity.MAINTENANCE.name(), glInd.severity);
+        assertTrue(glInd.observedText.contains("Gamma Low (GL)"));
+        assertTrue(glInd.referenceTags.contains("GAMMA-LOW-FAULTS"));
+
+        // 4. Measured RPM backup-battery runtime (<120 min) on AC outage
+        DiagnosticIndicator pwr = findDtc(res, DtcCode.DIAG_POWER_LOSS_TAMPER, "site:power");
+        assertNotNull(pwr);
+        assertEquals(Severity.CRITICAL.name(), pwr.severity);
+        assertTrue("Observed text must include measured 45 min backup survival duration",
+                pwr.observedText.contains("45 min"));
+        assertTrue(pwr.observedText.toLowerCase(Locale.ROOT).contains("aging backup battery"));
+        assertTrue(pwr.referenceTags.contains("BACKUP-BATTERY-HEALTH"));
     }
 
     private static EvaluationResult evaluate(

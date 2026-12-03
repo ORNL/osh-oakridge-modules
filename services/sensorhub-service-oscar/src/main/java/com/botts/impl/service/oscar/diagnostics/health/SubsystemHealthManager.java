@@ -67,6 +67,8 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -144,6 +146,36 @@ public final class SubsystemHealthManager {
         double latestGammaThreshold = 0.0;
         long lastGammaHighMs = 0L;
         long lastGammaAlarmMs = 0L;
+
+        // Setup, daily occupancy counter & reboot tracking (SG1..SG3, SN1..SN2, GX)
+        Integer lastDailyOccupancyCounter;
+        LocalDate lastDailyOccupancyDateUtc;
+        LocalDate lastMidnightSetupDateUtc;
+        long lastPowerCycleRecordedMs = 0L;
+        boolean hasSg1Snapshot = false;
+        int sgHighBg;
+        int sgLowBg;
+        int sgHoldin;
+        double sgNSigma;
+        boolean hasSg2Snapshot = false;
+        String sgDetectors;
+        double sgControlLld;
+        double sgControlUld;
+        boolean hasSg3Snapshot = false;
+        double sgSlaveLld;
+        double sgSlaveUld;
+        int sgBgTime;
+        double sgBgSigma;
+        boolean hasSn1Snapshot = false;
+        int snHighBg;
+        double snAlpha;
+        double snZMax;
+        int snBgTime;
+        boolean hasSn2Snapshot = false;
+        double snControlLld;
+        double snControlUld;
+        double snSlaveLld;
+        double snSlaveUld;
     }
 
     private static final class LiveLaneHourAccumulator {
@@ -191,6 +223,14 @@ public final class SubsystemHealthManager {
         int tamperTransitionCount;
         int tamperActiveSeconds;
         final P2QuantileEstimator tamperDwellP50 = new P2QuantileEstimator(0.50);
+        Double tamperToOfflineMinutes;
+
+        int unexpectedPowerCycleCount;
+        int setupConfigChangeCount;
+        int detectorDisabledMaskChanged;
+        String latestDetectorMask;
+        String setupChangeSummary;
+        Double controllerClockSkewMinutes;
 
         int rpmDisconnectCount;
         int rpmOfflineSeconds;
@@ -303,6 +343,15 @@ public final class SubsystemHealthManager {
             r.tamperTransitionCount = tamperTransitionCount;
             r.tamperActiveSeconds = tamperActiveSeconds;
             r.tamperMedianDwellSec = tamperDwellP50.count() > 0 ? tamperDwellP50.quantile() : null;
+            r.tamperToOfflineMinutes = tamperToOfflineMinutes != null ? SubsystemHealthModels.round1(tamperToOfflineMinutes) : null;
+
+            r.unexpectedPowerCycleCount = unexpectedPowerCycleCount;
+            r.setupConfigChangeCount = setupConfigChangeCount;
+            r.detectorDisabledMaskChanged = detectorDisabledMaskChanged;
+            r.latestDetectorMask = latestDetectorMask;
+            r.setupChangeSummary = setupChangeSummary;
+            r.controllerClockSkewMinutes = controllerClockSkewMinutes != null
+                    ? SubsystemHealthModels.round1(controllerClockSkewMinutes) : null;
 
             r.rpmDisconnectCount = rpmDisconnectCount;
             r.rpmOfflineSeconds = rpmOfflineSeconds;
@@ -801,6 +850,10 @@ public final class SubsystemHealthManager {
                         ev -> handleSpeedDataEvent(laneUid, laneLabel, family, opView, ev));
                 subscribeOutputIfPresent(sensor.getOutputs().get("connectionStatus"), "rpm-conn:" + laneUid + ":" + sId,
                         ev -> handleRpmConnDataEvent(laneUid, laneLabel, family, opView, ev));
+                subscribeOutputIfPresent(sensor.getOutputs().get("setupGamma"), "rpm-setup-gamma:" + laneUid + ":" + sId,
+                        ev -> handleSetupGammaDataEvent(laneUid, laneLabel, family, opView, ev));
+                subscribeOutputIfPresent(sensor.getOutputs().get("setupNeutron"), "rpm-setup-neutron:" + laneUid + ":" + sId,
+                        ev -> handleSetupNeutronDataEvent(laneUid, laneLabel, family, opView, ev));
             }
         }
     }
@@ -935,18 +988,58 @@ public final class SubsystemHealthManager {
         }
     }
 
+    private void handleSetupGammaDataEvent(String laneUid, String laneLabel, String family, String opView, DataEvent ev) {
+        if (ev == null || ev.getRecords() == null) return;
+        for (DataBlock rec : ev.getRecords()) {
+            if (rec == null || rec.getAtomCount() < 16) continue;
+            Instant ts = extractTimestamp(ev, rec);
+            int highBg = (int) Math.round(safeAtomDouble(rec, 1));
+            int lowBg = (int) Math.round(safeAtomDouble(rec, 2));
+            int holdin = (int) Math.round(safeAtomDouble(rec, 4));
+            double nSigma = safeAtomDouble(rec, 5);
+            String detectors = safeAtomString(rec, 6);
+            double cLld = safeAtomDouble(rec, 7);
+            double cUld = safeAtomDouble(rec, 8);
+            double sLld = safeAtomDouble(rec, 12);
+            double sUld = safeAtomDouble(rec, 13);
+            int bgTime = (int) Math.round(safeAtomDouble(rec, 14));
+            double bgSigma = safeAtomDouble(rec, 15);
+            recordSetupGamma(laneUid, laneLabel, family, opView, ts,
+                    highBg, lowBg, holdin, nSigma, detectors, cLld, cUld, sLld, sUld, bgTime, bgSigma);
+        }
+    }
+
+    private void handleSetupNeutronDataEvent(String laneUid, String laneLabel, String family, String opView, DataEvent ev) {
+        if (ev == null || ev.getRecords() == null) return;
+        for (DataBlock rec : ev.getRecords()) {
+            if (rec == null || rec.getAtomCount() < 11) continue;
+            Instant ts = extractTimestamp(ev, rec);
+            int highBg = (int) Math.round(safeAtomDouble(rec, 1));
+            double alpha = safeAtomDouble(rec, 3);
+            double zMax = safeAtomDouble(rec, 4);
+            int bgTime = (int) Math.round(safeAtomDouble(rec, 6));
+            double cLld = safeAtomDouble(rec, 7);
+            double cUld = safeAtomDouble(rec, 8);
+            double sLld = safeAtomDouble(rec, 9);
+            double sUld = safeAtomDouble(rec, 10);
+            recordSetupNeutron(laneUid, laneLabel, family, opView, ts,
+                    highBg, alpha, zMax, bgTime, cLld, cUld, sLld, sUld);
+        }
+    }
+
     private void handleOccupancyDataEvent(String laneUid, String laneLabel, String family, String opView, DataEvent ev) {
         if (ev == null || ev.getRecords() == null) return;
         for (DataBlock rec : ev.getRecords()) {
             if (rec == null || rec.getAtomCount() < 8) continue;
             Instant ts = extractTimestamp(ev, rec);
+            int dailyCounter = (int) Math.round(safeAtomDouble(rec, 1));
             double startS = safeAtomDouble(rec, 2);
             double endS = safeAtomDouble(rec, 3);
             double dur = (endS > startS && startS > 0.0) ? (endS - startS) : 3.0;
             boolean gammaAlarm = rec.getBooleanValue(5);
             boolean neutronAlarm = rec.getBooleanValue(6);
             double maxGamma = safeAtomDouble(rec, 7);
-            recordOccupancy(laneUid, laneLabel, family, opView, ts, dur, gammaAlarm, neutronAlarm, maxGamma, null);
+            recordOccupancy(laneUid, laneLabel, family, opView, ts, dur, gammaAlarm, neutronAlarm, maxGamma, null, dailyCounter);
         }
     }
 
@@ -1009,7 +1102,7 @@ public final class SubsystemHealthManager {
                 st.lastGammaHighMs = ts.toEpochMilli();
             } else if (stateUpper.contains("GAMMA LOW")) {
                 acc.gammaLowCount++;
-                acc.addFaultTick(ts, "GAMMA_HIGH", Severity.ADVISORY.name());
+                acc.addFaultTick(ts, "GAMMA_LOW", Severity.MAINTENANCE.name());
             } else if (stateUpper.contains("ALARM")) {
                 st.lastGammaAlarmMs = ts.toEpochMilli();
             } else {
@@ -1128,6 +1221,23 @@ public final class SubsystemHealthManager {
             double maxGammaCount,
             Double speedKph
     ) {
+        recordOccupancy(laneUid, laneLabel, equipmentFamily, operationalView, timestamp,
+                durationSeconds, gammaAlarm, neutronAlarm, maxGammaCount, speedKph, null);
+    }
+
+    public void recordOccupancy(
+            String laneUid,
+            String laneLabel,
+            String equipmentFamily,
+            String operationalView,
+            Instant timestamp,
+            double durationSeconds,
+            boolean gammaAlarm,
+            boolean neutronAlarm,
+            double maxGammaCount,
+            Double speedKph,
+            Integer dailyOccupancyCounter
+    ) {
         Instant ts = timestamp != null ? timestamp : clock.instant();
         LiveLaneRuntimeState st = ensureLaneState(laneUid, laneLabel, equipmentFamily, "", operationalView);
         LiveLaneHourAccumulator acc = getOrRotateLaneAcc(st, ts);
@@ -1164,7 +1274,412 @@ public final class SubsystemHealthManager {
                 acc.speedHistogramKph[bin]++;
                 acc.speedSampleCount++;
             }
+            if (dailyOccupancyCounter != null && dailyOccupancyCounter >= 0) {
+                trackDailyOccupancyCounter(st, acc, ts, dailyOccupancyCounter);
+            }
         }
+    }
+
+    /**
+     * Passively inspects a raw Rapiscan daily-file CSV line ({@code SG1}, {@code SG2}, {@code SG3},
+     * {@code SN1}, {@code SN2}, or {@code GX}) for unexpected power cycles, program-mode parameter edits,
+     * disabled detector bitmask changes, and controller midnight rollover clock skew.
+     */
+    public void recordDailyFileLine(
+            String laneUid,
+            String laneLabel,
+            String equipmentFamily,
+            String operationalView,
+            Instant timestamp,
+            String csvLine
+    ) {
+        if (csvLine == null || csvLine.isBlank()) {
+            return;
+        }
+        String[] tokens = csvLine.split(",");
+        if (tokens.length < 2) {
+            return;
+        }
+        String msgType = tokens[0].trim().toUpperCase(Locale.ROOT);
+        Instant ts = timestamp != null ? timestamp : clock.instant();
+        LiveLaneRuntimeState st = ensureLaneState(laneUid, laneLabel, equipmentFamily, "", operationalView);
+        LiveLaneHourAccumulator acc = getOrRotateLaneAcc(st, ts);
+
+        synchronized (acc) {
+            try {
+                switch (msgType) {
+                    case "SG1" -> {
+                        if (tokens.length >= 6) {
+                            applySg1Snapshot(st, acc, ts,
+                                    Integer.parseInt(tokens[1].trim()),
+                                    Integer.parseInt(tokens[2].trim()),
+                                    Integer.parseInt(tokens[4].trim()),
+                                    Double.parseDouble(tokens[5].trim()));
+                        }
+                    }
+                    case "SG2" -> {
+                        if (tokens.length >= 4) {
+                            applySg2Snapshot(st, acc, ts,
+                                    tokens[1].trim(),
+                                    Double.parseDouble(tokens[2].trim()),
+                                    Double.parseDouble(tokens[3].trim()));
+                        }
+                    }
+                    case "SG3" -> {
+                        if (tokens.length >= 5) {
+                            applySg3Snapshot(st, acc, ts,
+                                    Double.parseDouble(tokens[1].trim()),
+                                    Double.parseDouble(tokens[2].trim()),
+                                    Integer.parseInt(tokens[3].trim()),
+                                    Double.parseDouble(tokens[4].trim()));
+                        }
+                    }
+                    case "SN1" -> {
+                        if (tokens.length >= 7) {
+                            applySn1Snapshot(st, acc, ts,
+                                    Integer.parseInt(tokens[1].trim()),
+                                    Double.parseDouble(tokens[3].trim()),
+                                    Double.parseDouble(tokens[4].trim()),
+                                    Integer.parseInt(tokens[6].trim()));
+                        }
+                    }
+                    case "SN2" -> {
+                        if (tokens.length >= 5) {
+                            applySn2Snapshot(st, acc, ts,
+                                    Double.parseDouble(tokens[1].trim()),
+                                    Double.parseDouble(tokens[2].trim()),
+                                    Double.parseDouble(tokens[3].trim()),
+                                    Double.parseDouble(tokens[4].trim()));
+                        }
+                    }
+                    case "GX" -> {
+                        int counter = Integer.parseInt(tokens[1].trim());
+                        trackDailyOccupancyCounter(st, acc, ts, counter);
+                    }
+                    default -> {
+                        // Other daily-file lines (GB, NB, GS, GA, NS, NA, SP, TT, TC) are ingested via typed streams.
+                    }
+                }
+            } catch (NumberFormatException ignored) {
+                // Ignore malformed lines without throwing onto live threads.
+            }
+        }
+    }
+
+    public void recordSetupGamma(
+            String laneUid,
+            String laneLabel,
+            String equipmentFamily,
+            String operationalView,
+            Instant timestamp,
+            int highBgFault,
+            int lowBgFault,
+            int occupancyHoldin,
+            double nSigma,
+            String detectorsMask,
+            double controlLld,
+            double controlUld,
+            double slaveLld,
+            double slaveUld,
+            int backgroundTime,
+            double backgroundSigma
+    ) {
+        Instant ts = timestamp != null ? timestamp : clock.instant();
+        LiveLaneRuntimeState st = ensureLaneState(laneUid, laneLabel, equipmentFamily, "", operationalView);
+        LiveLaneHourAccumulator acc = getOrRotateLaneAcc(st, ts);
+        synchronized (acc) {
+            boolean c1 = applySg1Snapshot(st, acc, ts, highBgFault, lowBgFault, occupancyHoldin, nSigma);
+            boolean c2 = applySg2Snapshot(st, acc, ts, detectorsMask, controlLld, controlUld);
+            boolean c3 = applySg3Snapshot(st, acc, ts, slaveLld, slaveUld, backgroundTime, backgroundSigma);
+            if (!c1 && !c2 && !c3) {
+                // Timing checks already ran inside the individual apply helpers (deduped within 60s).
+            }
+        }
+    }
+
+    public void recordSetupNeutron(
+            String laneUid,
+            String laneLabel,
+            String equipmentFamily,
+            String operationalView,
+            Instant timestamp,
+            int highBgFault,
+            double alphaValue,
+            double zMaxValue,
+            int backgroundTime,
+            double controlLld,
+            double controlUld,
+            double slaveLld,
+            double slaveUld
+    ) {
+        Instant ts = timestamp != null ? timestamp : clock.instant();
+        LiveLaneRuntimeState st = ensureLaneState(laneUid, laneLabel, equipmentFamily, "", operationalView);
+        LiveLaneHourAccumulator acc = getOrRotateLaneAcc(st, ts);
+        synchronized (acc) {
+            applySn1Snapshot(st, acc, ts, highBgFault, alphaValue, zMaxValue, backgroundTime);
+            applySn2Snapshot(st, acc, ts, controlLld, controlUld, slaveLld, slaveUld);
+        }
+    }
+
+    private void trackDailyOccupancyCounter(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            int counter
+    ) {
+        LocalDate curDate = ts.atZone(ZoneOffset.UTC).toLocalDate();
+        double distMin = minutesFromUtcMidnight(ts);
+        if (st.lastDailyOccupancyCounter != null && st.lastDailyOccupancyDateUtc != null) {
+            boolean sameDay = curDate.equals(st.lastDailyOccupancyDateUtc);
+            if (sameDay && counter < st.lastDailyOccupancyCounter && counter <= 1 && distMin > 30.0) {
+                recordUnexpectedPowerCycle(st, acc, ts);
+            } else if (!sameDay && counter <= 1 && distMin > 15.0 && distMin <= 120.0) {
+                acc.controllerClockSkewMinutes = maxNullable(acc.controllerClockSkewMinutes, distMin);
+            }
+        }
+        st.lastDailyOccupancyCounter = counter;
+        st.lastDailyOccupancyDateUtc = curDate;
+    }
+
+    private boolean applySg1Snapshot(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            int highBg,
+            int lowBg,
+            int holdin,
+            double nSigma
+    ) {
+        boolean hadBaseline = st.hasSg1Snapshot;
+        List<String> diffs = new ArrayList<>();
+        if (hadBaseline) {
+            if (st.sgHighBg != highBg) diffs.add("GH_fault " + st.sgHighBg + "->" + highBg);
+            if (st.sgLowBg != lowBg) diffs.add("GL_fault " + st.sgLowBg + "->" + lowBg);
+            if (st.sgHoldin != holdin) diffs.add("holdIn " + st.sgHoldin + "->" + holdin);
+            if (Math.abs(st.sgNSigma - nSigma) > 1e-4) {
+                diffs.add(String.format(Locale.US, "nSigma %.2f->%.2f", st.sgNSigma, nSigma));
+            }
+        }
+        st.hasSg1Snapshot = true;
+        st.sgHighBg = highBg;
+        st.sgLowBg = lowBg;
+        st.sgHoldin = holdin;
+        st.sgNSigma = nSigma;
+        return recordSetupTimingAndDiffs(st, acc, ts, hadBaseline, diffs, false);
+    }
+
+    private boolean applySg2Snapshot(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            String detectorsMask,
+            double cLld,
+            double cUld
+    ) {
+        String normMask = detectorsMask != null ? detectorsMask.trim() : "";
+        boolean hadBaseline = st.hasSg2Snapshot;
+        boolean maskDropped = false;
+        List<String> diffs = new ArrayList<>();
+        if (hadBaseline) {
+            if (!normMask.isEmpty() && !Objects.equals(st.sgDetectors, normMask)) {
+                diffs.add("detectors " + st.sgDetectors + "->" + normMask);
+                maskDropped = detectorMaskDroppedActiveChannel(st.sgDetectors, normMask);
+            }
+            if (Math.abs(st.sgControlLld - cLld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "ctrlLLD %.3f->%.3f", st.sgControlLld, cLld));
+            }
+            if (Math.abs(st.sgControlUld - cUld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "ctrlULD %.3f->%.3f", st.sgControlUld, cUld));
+            }
+        }
+        st.hasSg2Snapshot = true;
+        if (!normMask.isEmpty()) {
+            st.sgDetectors = normMask;
+            acc.latestDetectorMask = normMask;
+        }
+        st.sgControlLld = cLld;
+        st.sgControlUld = cUld;
+        return recordSetupTimingAndDiffs(st, acc, ts, hadBaseline, diffs, maskDropped);
+    }
+
+    private boolean applySg3Snapshot(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            double sLld,
+            double sUld,
+            int bgTime,
+            double bgSigma
+    ) {
+        boolean hadBaseline = st.hasSg3Snapshot;
+        List<String> diffs = new ArrayList<>();
+        if (hadBaseline) {
+            if (Math.abs(st.sgSlaveLld - sLld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "slaveLLD %.3f->%.3f", st.sgSlaveLld, sLld));
+            }
+            if (Math.abs(st.sgSlaveUld - sUld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "slaveULD %.3f->%.3f", st.sgSlaveUld, sUld));
+            }
+            if (st.sgBgTime != bgTime) diffs.add("gammaBgTime " + st.sgBgTime + "->" + bgTime);
+            if (Math.abs(st.sgBgSigma - bgSigma) > 1e-4) {
+                diffs.add(String.format(Locale.US, "bgSigma %.2f->%.2f", st.sgBgSigma, bgSigma));
+            }
+        }
+        st.hasSg3Snapshot = true;
+        st.sgSlaveLld = sLld;
+        st.sgSlaveUld = sUld;
+        st.sgBgTime = bgTime;
+        st.sgBgSigma = bgSigma;
+        return recordSetupTimingAndDiffs(st, acc, ts, hadBaseline, diffs, false);
+    }
+
+    private boolean applySn1Snapshot(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            int highBg,
+            double alpha,
+            double zMax,
+            int bgTime
+    ) {
+        boolean hadBaseline = st.hasSn1Snapshot;
+        List<String> diffs = new ArrayList<>();
+        if (hadBaseline) {
+            if (st.snHighBg != highBg) diffs.add("NH_fault " + st.snHighBg + "->" + highBg);
+            if (Math.abs(st.snAlpha - alpha) > 1e-4) {
+                diffs.add(String.format(Locale.US, "nAlpha %.2f->%.2f", st.snAlpha, alpha));
+            }
+            if (Math.abs(st.snZMax - zMax) > 1e-3) {
+                diffs.add(String.format(Locale.US, "nZMax %.1f->%.1f", st.snZMax, zMax));
+            }
+            if (st.snBgTime != bgTime) diffs.add("nBgTime " + st.snBgTime + "->" + bgTime);
+        }
+        st.hasSn1Snapshot = true;
+        st.snHighBg = highBg;
+        st.snAlpha = alpha;
+        st.snZMax = zMax;
+        st.snBgTime = bgTime;
+        return recordSetupTimingAndDiffs(st, acc, ts, hadBaseline, diffs, false);
+    }
+
+    private boolean applySn2Snapshot(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            double cLld,
+            double cUld,
+            double sLld,
+            double sUld
+    ) {
+        boolean hadBaseline = st.hasSn2Snapshot;
+        List<String> diffs = new ArrayList<>();
+        if (hadBaseline) {
+            if (Math.abs(st.snControlLld - cLld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "nCtrlLLD %.3f->%.3f", st.snControlLld, cLld));
+            }
+            if (Math.abs(st.snControlUld - cUld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "nCtrlULD %.3f->%.3f", st.snControlUld, cUld));
+            }
+            if (Math.abs(st.snSlaveLld - sLld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "nSlaveLLD %.3f->%.3f", st.snSlaveLld, sLld));
+            }
+            if (Math.abs(st.snSlaveUld - sUld) > 1e-4) {
+                diffs.add(String.format(Locale.US, "nSlaveULD %.3f->%.3f", st.snSlaveUld, sUld));
+            }
+        }
+        st.hasSn2Snapshot = true;
+        st.snControlLld = cLld;
+        st.snControlUld = cUld;
+        st.snSlaveLld = sLld;
+        st.snSlaveUld = sUld;
+        return recordSetupTimingAndDiffs(st, acc, ts, hadBaseline, diffs, false);
+    }
+
+    private boolean recordSetupTimingAndDiffs(
+            LiveLaneRuntimeState st,
+            LiveLaneHourAccumulator acc,
+            Instant ts,
+            boolean hadBaseline,
+            List<String> diffs,
+            boolean maskDropped
+    ) {
+        double distMin = minutesFromUtcMidnight(ts);
+        LocalDate curDate = ts.atZone(ZoneOffset.UTC).toLocalDate();
+        boolean changed = !diffs.isEmpty();
+
+        if (changed) {
+            acc.setupConfigChangeCount++;
+            appendSetupSummary(acc, String.join(", ", diffs));
+            acc.addFaultTick(ts, maskDropped ? "DETECTOR_MASK_CHANGE" : "SETUP_CHANGE",
+                    maskDropped ? Severity.MAINTENANCE.name() : Severity.ADVISORY.name());
+        }
+        if (maskDropped) {
+            acc.detectorDisabledMaskChanged++;
+        }
+
+        if (distMin <= 30.0) {
+            st.lastMidnightSetupDateUtc = curDate;
+            if (distMin > 15.0) {
+                acc.controllerClockSkewMinutes = maxNullable(acc.controllerClockSkewMinutes, distMin);
+            }
+        } else if (distMin <= 120.0 && !changed && !curDate.equals(st.lastMidnightSetupDateUtc)) {
+            st.lastMidnightSetupDateUtc = curDate;
+            acc.controllerClockSkewMinutes = maxNullable(acc.controllerClockSkewMinutes, distMin);
+        } else if (hadBaseline && !changed) {
+            // Setup lines re-emitted mid-day without parameter edits -> unexpected controller restart / power cycle
+            recordUnexpectedPowerCycle(st, acc, ts);
+        }
+        return changed;
+    }
+
+    private void recordUnexpectedPowerCycle(LiveLaneRuntimeState st, LiveLaneHourAccumulator acc, Instant ts) {
+        long nowMs = ts.toEpochMilli();
+        if (st.lastPowerCycleRecordedMs > 0L && Math.abs(nowMs - st.lastPowerCycleRecordedMs) <= 60_000L) {
+            return;
+        }
+        st.lastPowerCycleRecordedMs = nowMs;
+        acc.unexpectedPowerCycleCount++;
+        acc.addFaultTick(ts, "POWER_CYCLE", Severity.ADVISORY.name());
+    }
+
+    private static void appendSetupSummary(LiveLaneHourAccumulator acc, String snippet) {
+        if (snippet == null || snippet.isBlank()) {
+            return;
+        }
+        if (acc.setupChangeSummary == null || acc.setupChangeSummary.isBlank()) {
+            acc.setupChangeSummary = snippet.length() > 160 ? snippet.substring(0, 160) : snippet;
+        } else if (!acc.setupChangeSummary.contains(snippet) && acc.setupChangeSummary.length() < 140) {
+            String combined = acc.setupChangeSummary + "; " + snippet;
+            acc.setupChangeSummary = combined.length() > 160 ? combined.substring(0, 160) : combined;
+        }
+    }
+
+    private static double minutesFromUtcMidnight(Instant ts) {
+        var zdt = ts.atZone(ZoneOffset.UTC);
+        double exactMins = (zdt.getHour() * 60.0) + zdt.getMinute() + (zdt.getSecond() / 60.0);
+        return Math.min(exactMins, 1440.0 - exactMins);
+    }
+
+    private static boolean detectorMaskDroppedActiveChannel(String prevMask, String newMask) {
+        if (prevMask == null || newMask == null || prevMask.isBlank() || newMask.isBlank()) {
+            return false;
+        }
+        String p = prevMask.trim();
+        String n = newMask.trim();
+        if (p.equals(n)) {
+            return false;
+        }
+        int minLen = Math.min(p.length(), n.length());
+        for (int i = 0; i < minLen; i++) {
+            if (p.charAt(i) == '1' && n.charAt(i) == '0') {
+                return true;
+            }
+        }
+        int pOnes = 0;
+        int nOnes = 0;
+        for (int i = 0; i < p.length(); i++) if (p.charAt(i) == '1') pOnes++;
+        for (int i = 0; i < n.length(); i++) if (n.charAt(i) == '1') nOnes++;
+        return nOnes < pOnes;
     }
 
     public void recordSpeed(
@@ -1241,6 +1756,14 @@ public final class SubsystemHealthManager {
                 st.rpmOfflineSinceMs = nowMs;
                 acc.rpmDisconnectCount++;
                 acc.addFaultTick(ts, "RPM_OFFLINE", Severity.MAINTENANCE.name());
+                if (st.tamperActive && st.tamperSinceMs > 0L && nowMs > st.tamperSinceMs) {
+                    double elapsedMin = (nowMs - st.tamperSinceMs) / 60_000.0;
+                    if (elapsedMin >= 1.0 && elapsedMin <= 720.0) {
+                        acc.tamperToOfflineMinutes = acc.tamperToOfflineMinutes == null
+                                ? elapsedMin
+                                : Math.min(acc.tamperToOfflineMinutes, elapsedMin);
+                    }
+                }
                 recordDisconnectEvent(new DisconnectEvent(nowMs, st.laneUid, st.laneLabel, 1L));
             } else if (connected && !st.rpmOnline) {
                 long downSec = st.rpmOfflineSinceMs > 0L ? Math.max(1L, (nowMs - st.rpmOfflineSinceMs) / 1000L) : 1L;

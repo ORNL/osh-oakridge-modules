@@ -81,32 +81,31 @@ public final class CameraAndOcrDiagnosticAdvisor implements EquipmentDiagnosticA
         List<String> tags = new ArrayList<>();
 
         if (ctx.flag("nightLowLuma")) {
-            causes.add("Possible failed IR illuminator, dirty/fouled camera lens, or physical obstruction");
-            checks.add("Inspect the camera IR illuminator, clean the housing glass/lens, and verify clear nighttime lane illumination.");
-            tags.add("IR-ILLUMINATOR");
-            tags.add("OPTICS");
+            causes.add("Possible failed IR illuminator, dirty/fogged camera housing glass, or physical obstruction");
+            checks.add("Visually check nighttime lane illumination and IR illuminator operation, and clean the exterior housing glass/lens when safely accessible.");
+            tags.add("OPTICS-AND-ILLUMINATION");
         }
         if (ctx.flag("ocrConfidenceDrop")) {
             causes.add("Possible camera mount movement, focus drift, glare, or lighting change reducing OCR readability");
-            checks.add("Verify camera aim, focus, bracket rigidity, and lane lighting against recent container/plate captures.");
+            checks.add("Review recent container/plate captures for glare, blur, or framing shift, and check camera mount stability and lane lighting.");
             tags.add("VEHICLE-OCR");
         }
         if (ctx.flag("rtspChurn") || ctx.flag("webrelayErrors")) {
-            causes.add("Possible PoE switch port instability, Ethernet cabling degradation, or WebRelay controller network/power error");
-            checks.add("Check the PoE switch port power budget, outdoor Ethernet cabling/connectors, and WebRelay controller reachability.");
-            tags.add("POE-RTSP");
+            causes.add("Possible PoE switch port instability, outdoor Ethernet cabling degradation, or WebRelay controller network/power error");
+            checks.add("Check the PoE switch port power budget, external Ethernet cabling/connectors, and WebRelay controller reachability.");
+            tags.add("CAMERA-LINK-AND-POWER");
             if (ctx.flag("webrelayErrors")) {
-                tags.add("WEBRELAY-QUAD");
+                tags.add("WEBRELAY-STATUS");
             }
         }
         if (causes.isEmpty()) {
             causes.add("Possible camera stream instability, optical fouling, or OCR/relay degradation");
         }
         if (checks.isEmpty()) {
-            checks.add("Inspect camera PoE link, optics/IR illuminator, OCR confidence trend, and WebRelay status.");
+            checks.add("Inspect camera PoE link, exterior optics/IR illuminator, OCR confidence trend, and WebRelay status.");
         }
         if (tags.isEmpty()) {
-            tags.add("CAMERA-OPTICS");
+            tags.add("OPTICS-AND-ILLUMINATION");
         }
 
         return Optional.of(new AdvisorGuidance(

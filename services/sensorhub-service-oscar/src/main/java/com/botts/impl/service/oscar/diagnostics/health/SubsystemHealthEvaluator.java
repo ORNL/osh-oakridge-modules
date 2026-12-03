@@ -63,7 +63,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 /**
- * Layer 1 Statistical &amp; Physics Diagnostic Evaluator implementing all 18 OSCAR v4.1.0 DTCs,
+ * Layer 1 Statistical &amp; Physics Diagnostic Evaluator implementing all 19 OSCAR v4.1.0 DTCs,
  * rainfall {@code Rn-222 -> Pb-214} washout suppression, correlated multi-lane outage clustering,
  * Smart Re-Arming acknowledgement state machine, and Layer 2 {@link EquipmentDiagnosticAdvisorRegistry}
  * enrichment.
@@ -155,6 +155,7 @@ public final class SubsystemHealthEvaluator {
 
         long nowSec = evalTime.getEpochSecond();
         long window24hStart = nowSec - 86_400L;
+        long window48hStart = nowSec - (48L * 3600L);
         long window7dStart = nowSec - (7L * 86_400L);
         long window14dStart = nowSec - (14L * 86_400L);
         long window30dStart = nowSec - (30L * 86_400L);
@@ -233,13 +234,16 @@ public final class SubsystemHealthEvaluator {
 
         // ---------------------------------------------------------------------
         // 3. Site-Wide Power-Loss Tamper (>=2 lanes within <=30s OR sustained
-        //    tamper >=1h followed 5-9h later by RPM comm loss)
+        //    tamper >=1h followed by RPM comm loss, including <120m early depletion)
         // ---------------------------------------------------------------------
         Set<String> powerLossTamperLanes = new HashSet<>();
-        evaluatePowerLossTamper(safeLanes, safeTampers, window7dStart, nowSec, powerLossTamperLanes, triggered);
+        evaluatePowerLossTamper(safeLanes, safeTampers, safeDisconnects, window7dStart, nowSec, powerLossTamperLanes, triggered);
+
+        // Precompute trailing 48h occupancy rate per lane for "Will Not Occupy" peer comparison
+        Map<String, Double> laneDailyOcc48h = computeLaneDailyOccupancy48h(safeLanes, window48hStart);
 
         // ---------------------------------------------------------------------
-        // 4. Per-Lane Physics & Statistical Detectors (DTCs 1..14)
+        // 4. Per-Lane Physics & Statistical Detectors (DTCs 1..14 + 19)
         // ---------------------------------------------------------------------
         for (Map.Entry<String, List<LaneHourRollup>> entry : safeLanes.entrySet()) {
             String laneUid = entry.getKey();
@@ -258,15 +262,16 @@ public final class SubsystemHealthEvaluator {
             evaluateGammaDiurnal(laneUid, laneLabel, opView, family, driverModel, series, rainHours, peerBaseline, cfg, window7dStart, gammaSparkline, triggered);
             evaluateGammaDrift(laneUid, laneLabel, opView, family, driverModel, series, rainHours, safeTampers, window14dStart, gammaSparkline, triggered);
             evaluateGammaAlignment(laneUid, laneLabel, opView, family, driverModel, series, rainHours, cfg, window24hStart, gammaSparkline, triggered);
-            evaluateGammaHvShort(laneUid, laneLabel, opView, family, driverModel, series, window24hStart, gammaSparkline, triggered);
+            evaluateGammaHvShort(laneUid, laneLabel, opView, family, driverModel, series, window24hStart, window7dStart, gammaSparkline, triggered);
             evaluateGammaSuppression(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, gammaSparkline, triggered);
             evaluateGammaHighRepeat(laneUid, laneLabel, opView, family, driverModel, series, rainHours, window24hStart, window7dStart, gammaSparkline, triggered);
             evaluateNeutronCorona(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, triggered);
             evaluateNeutronDrift(laneUid, laneLabel, opView, family, driverModel, series, window14dStart, triggered);
             evaluateRfGammaNeutron(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, triggered);
             evaluateTamperFlap(laneUid, laneLabel, opView, family, driverModel, series, safeTampers, powerLossTamperLanes, window24hStart, triggered);
-            evaluateOccSpeedAnomaly(laneUid, laneLabel, opView, family, driverModel, series, cfg, window24hStart, window7dStart, triggered);
+            evaluateOccSpeedAnomaly(laneUid, laneLabel, opView, family, driverModel, series, laneDailyOcc48h, cfg, window24hStart, window48hStart, window7dStart, triggered);
             evaluateCameraOpticsOcr(laneUid, laneLabel, opView, family, driverModel, series, window24hStart, window7dStart, triggered);
+            evaluateConfigOrReboot(laneUid, laneLabel, opView, family, driverModel, series, window7dStart, triggered);
         }
 
         // ---------------------------------------------------------------------
@@ -846,7 +851,8 @@ public final class SubsystemHealthEvaluator {
     }
 
     // =========================================================================
-    // 5. DIAG-GAMMA-HV-SHORT (Bidirectional spikes, Fano >3.0 or <0.15 >=6h/24h)
+    // 5. DIAG-GAMMA-HV-SHORT (Bidirectional spikes, Fano >3.0 or <0.15 >=6h/24h,
+    //    OR repeated/sustained Gamma Low (GL) faults >=5/7d or >=3/24h)
     // =========================================================================
     private static void evaluateGammaHvShort(
             String laneUid,
@@ -856,6 +862,7 @@ public final class SubsystemHealthEvaluator {
             String driverModel,
             List<LaneHourRollup> series,
             long window24hStart,
+            long window7dStart,
             SparklineSeries sparkline,
             Map<String, TriggeredDtc> out
     ) {
@@ -864,9 +871,21 @@ public final class SubsystemHealthEvaluator {
         double maxFano = 0.0;
         double minFano = Double.POSITIVE_INFINITY;
         int[] chHits = new int[4];
+        int gammaLow7d = 0;
+        int gammaLow24h = 0;
         List<String> faultTimes = new ArrayList<>();
 
         for (LaneHourRollup r : series) {
+            if (r.bucketHourEpochSec < window7dStart) {
+                continue;
+            }
+            if (r.gammaLowCount > 0) {
+                gammaLow7d += r.gammaLowCount;
+                if (r.bucketHourEpochSec >= window24hStart) {
+                    gammaLow24h += r.gammaLowCount;
+                }
+                faultTimes.add(SubsystemHealthModels.hourIso(r.bucketHourEpochSec));
+            }
             if (r.bucketHourEpochSec < window24hStart || r.gammaSampleCount < 5L) {
                 continue;
             }
@@ -933,20 +952,39 @@ public final class SubsystemHealthEvaluator {
             }
         }
 
-        if (badHours >= 6) {
+        boolean repeatedGammaLow = gammaLow7d >= 5 || gammaLow24h >= 3;
+        if (badHours >= 6 || repeatedGammaLow) {
             List<String> impacted = new ArrayList<>();
             for (int c = 0; c < 4; c++) {
                 if (chHits[c] >= 3) impacted.add("g" + (c + 1));
             }
             String chStr = impacted.isEmpty() ? "gamma channel(s)" : String.join(", ", impacted);
-            Severity sev = (stuckOrDeadHours >= 3 || badHours >= 12 || maxFano > 6.0)
+            Severity sev = (stuckOrDeadHours >= 3 || badHours >= 12 || maxFano > 6.0 || gammaLow24h >= 6)
                     ? Severity.CRITICAL
                     : Severity.MAINTENANCE;
-            String detail = stuckOrDeadHours >= 3
-                    ? String.format(Locale.US, "Stuck/dead scaler or ground-short behavior on %s across %d hours in 24h (min Fano %.2f, max Fano %.2f).",
-                            chStr, badHours, Double.isFinite(minFano) ? minFano : 0.0, maxFano)
-                    : String.format(Locale.US, "Bidirectional HV spikes or excess noise (max Fano %.2f) on %s across %d hours in 24h.",
-                            maxFano, chStr, badHours);
+            String detail;
+            if (badHours >= 6) {
+                String baseDetail = stuckOrDeadHours >= 3
+                        ? String.format(Locale.US, "Stuck/dead scaler or ground-short behavior on %s across %d hours in 24h (min Fano %.2f, max Fano %.2f)",
+                                chStr, badHours, Double.isFinite(minFano) ? minFano : 0.0, maxFano)
+                        : String.format(Locale.US, "Bidirectional HV spikes or excess noise (max Fano %.2f) on %s across %d hours in 24h",
+                                maxFano, chStr, badHours);
+                detail = repeatedGammaLow
+                        ? String.format(Locale.US, "%s; additionally, %d Gamma Low (GL) faults occurred in 7d (%d in 24h).", baseDetail, gammaLow7d, gammaLow24h)
+                        : baseDetail + ".";
+            } else {
+                detail = String.format(Locale.US,
+                        "Repeated Gamma Low (GL) faults observed (%d in 7d, %d in last 24h) — possible unpowered, disconnected, degraded, or heavily blocked gamma channel.",
+                        gammaLow7d, gammaLow24h);
+            }
+            Map<String, Object> metrics = new LinkedHashMap<>();
+            metrics.put("channelDetail", detail);
+            metrics.put("badHours24h", badHours);
+            metrics.put("maxFano", SubsystemHealthModels.round2(maxFano));
+            metrics.put("repeatedGammaLow", repeatedGammaLow);
+            metrics.put("gammaLow7d", gammaLow7d);
+            metrics.put("gammaLow24h", gammaLow24h);
+
             putTriggered(out, new TriggeredDtc(
                     DtcCode.DIAG_GAMMA_HV_SHORT,
                     sev,
@@ -955,11 +993,11 @@ public final class SubsystemHealthEvaluator {
                     opView,
                     family,
                     driverModel,
-                    badHours,
-                    1,
-                    Math.max(badHours, maxFano),
+                    Math.max(badHours, gammaLow7d),
+                    repeatedGammaLow && badHours < 6 ? 7 : 1,
+                    Math.max(Math.max(badHours, maxFano), Math.max(gammaLow7d, gammaLow24h * 2.0)),
                     detail,
-                    Map.of("channelDetail", detail, "badHours24h", badHours, "maxFano", SubsystemHealthModels.round2(maxFano)),
+                    metrics,
                     sparkline,
                     tailList(faultTimes, 8)
             ));
@@ -1412,11 +1450,13 @@ public final class SubsystemHealthEvaluator {
     }
 
     // =========================================================================
-    // 12. DIAG-POWER-LOSS-TAMPER (>=2 lanes within <=30s OR tamper >=1h -> comm loss 5-9h later)
+    // 12. DIAG-POWER-LOSS-TAMPER (>=2 lanes within <=30s OR tamper >=1h -> comm loss 5-9h later,
+    //     plus measured backup-battery runtime <120m during AC outage)
     // =========================================================================
     private static void evaluatePowerLossTamper(
             Map<String, List<LaneHourRollup>> safeLanes,
             List<TamperEvent> tamperEvents,
+            List<DisconnectEvent> disconnectEvents,
             long window7dStart,
             long nowSec,
             Set<String> powerLossLanesOut,
@@ -1455,8 +1495,31 @@ public final class SubsystemHealthEvaluator {
         }
 
         // (b) Sustained tamper (>=1h) followed 5-9h later by RPM comm loss (LD-260 ~8h backup battery depletion)
+        //     AND measured short backup survival (<120 min) from tamper/AC-loss onset to RPM comm loss
         List<String> batteryDepletionLanes = new ArrayList<>();
         String batteryDepletionSampleTime = null;
+        Map<String, Double> shortSurvivalMinByLaneLabel = new LinkedHashMap<>();
+        double minObservedSurvivalMin = Double.POSITIVE_INFINITY;
+
+        // Check exact TamperEvent cluster -> DisconnectEvent elapsed survival during AC outage (>=2 lanes)
+        if (maxSimulLanes >= 2 && disconnectEvents != null) {
+            for (DisconnectEvent disc : disconnectEvents) {
+                if (disc == null || !bestClusterLaneUids.contains(disc.laneUid())) {
+                    continue;
+                }
+                long deltaMs = disc.epochMillis() - bestClusterMs;
+                if (deltaMs > 0L && deltaMs < 120L * 60_000L) {
+                    double elapsedMin = deltaMs / 60_000.0;
+                    String lbl = safeLabel(disc.laneLabel(), disc.laneUid());
+                    shortSurvivalMinByLaneLabel.merge(lbl, elapsedMin, Math::min);
+                    if (elapsedMin < minObservedSurvivalMin) {
+                        minObservedSurvivalMin = elapsedMin;
+                    }
+                    powerLossLanesOut.add(disc.laneUid());
+                }
+            }
+        }
+
         for (Map.Entry<String, List<LaneHourRollup>> entry : safeLanes.entrySet()) {
             String laneUid = entry.getKey();
             List<LaneHourRollup> series = entry.getValue();
@@ -1467,6 +1530,16 @@ public final class SubsystemHealthEvaluator {
                 LaneHourRollup r = series.get(i);
                 if (r.bucketHourEpochSec < window7dStart) {
                     continue;
+                }
+                if (r.tamperToOfflineMinutes != null && r.tamperToOfflineMinutes > 0.0
+                        && r.tamperToOfflineMinutes < 120.0
+                        && (maxSimulLanes >= 2 || r.tamperActiveSeconds >= 600)) {
+                    String lbl = safeLabel(r.laneLabel, laneUid);
+                    shortSurvivalMinByLaneLabel.merge(lbl, r.tamperToOfflineMinutes, Math::min);
+                    if (r.tamperToOfflineMinutes < minObservedSurvivalMin) {
+                        minObservedSurvivalMin = r.tamperToOfflineMinutes;
+                    }
+                    powerLossLanesOut.add(laneUid);
                 }
                 if (r.tamperActiveSeconds >= 3600) {
                     long onsetSec = r.bucketHourEpochSec;
@@ -1485,34 +1558,55 @@ public final class SubsystemHealthEvaluator {
                             break;
                         }
                     }
-                    if (powerLossLanesOut.contains(laneUid)) {
+                    if (batteryDepletionLanes.contains(safeLabel(r.laneLabel, laneUid))) {
                         break;
                     }
                 }
             }
         }
 
-        if (maxSimulLanes >= 2 || !batteryDepletionLanes.isEmpty()) {
+        boolean shortBatteryRuntime = !shortSurvivalMinByLaneLabel.isEmpty();
+        if (maxSimulLanes >= 2 || !batteryDepletionLanes.isEmpty() || shortBatteryRuntime) {
             powerLossLanesOut.addAll(bestClusterLaneUids);
             String family = dominantPortalFamily(safeLanes);
-            String observed;
+            StringBuilder observed = new StringBuilder();
             List<String> times = new ArrayList<>();
             if (maxSimulLanes >= 2 && !batteryDepletionLanes.isEmpty()) {
-                observed = String.format(Locale.US,
+                observed.append(String.format(Locale.US,
                         "Simultaneous tamper onset across %d lanes (%s) within <=30s AND sustained tamper followed 5-9h later by RPM comm loss on %s (consistent with AC power loss and ~8h backup battery depletion).",
-                        maxSimulLanes, String.join(", ", bestClusterLaneLabels), String.join(", ", batteryDepletionLanes));
+                        maxSimulLanes, String.join(", ", bestClusterLaneLabels), String.join(", ", batteryDepletionLanes)));
                 times.add(Instant.ofEpochMilli(bestClusterMs).toString());
                 if (batteryDepletionSampleTime != null) times.add(batteryDepletionSampleTime);
             } else if (maxSimulLanes >= 2) {
-                observed = String.format(Locale.US,
+                observed.append(String.format(Locale.US,
                         "Simultaneous cabinet/power tamper onset across %d lanes (%s) within <=30s — probable site AC power interruption.",
-                        maxSimulLanes, String.join(", ", bestClusterLaneLabels));
+                        maxSimulLanes, String.join(", ", bestClusterLaneLabels)));
                 times.add(Instant.ofEpochMilli(bestClusterMs).toString());
-            } else {
-                observed = String.format(Locale.US,
+            } else if (!batteryDepletionLanes.isEmpty()) {
+                observed.append(String.format(Locale.US,
                         "Sustained tamper (>=1h) followed 5-9h later by RPM communications loss on %s — consistent with AC power loss and portal backup battery depletion.",
-                        String.join(", ", batteryDepletionLanes));
+                        String.join(", ", batteryDepletionLanes)));
                 if (batteryDepletionSampleTime != null) times.add(batteryDepletionSampleTime);
+            } else {
+                observed.append("Sustained tamper followed rapidly by RPM communications loss — consistent with AC power interruption and depleted backup battery.");
+            }
+
+            if (shortBatteryRuntime) {
+                List<String> survivalDescriptions = new ArrayList<>();
+                for (Map.Entry<String, Double> e : shortSurvivalMinByLaneLabel.entrySet()) {
+                    survivalDescriptions.add(String.format(Locale.US, "%s (~%.0f min)", e.getKey(), e.getValue()));
+                }
+                observed.append(String.format(Locale.US,
+                        " Measured backup survival before RPM communications loss was %.0f min (<120 min vs. nominal ~6-8h runtime) on %s — possible aging backup battery capacity requiring verification.",
+                        minObservedSurvivalMin, String.join(", ", survivalDescriptions)));
+            }
+
+            Map<String, Object> metrics = new LinkedHashMap<>();
+            metrics.put("simultaneousTamperLanes", maxSimulLanes);
+            metrics.put("batteryDepletionLanes", batteryDepletionLanes);
+            metrics.put("shortBatteryRuntime", shortBatteryRuntime);
+            if (shortBatteryRuntime && Double.isFinite(minObservedSurvivalMin)) {
+                metrics.put("tamperToOfflineMinutes", SubsystemHealthModels.round1(minObservedSurvivalMin));
             }
 
             putTriggered(out, new TriggeredDtc(
@@ -1523,11 +1617,11 @@ public final class SubsystemHealthEvaluator {
                     null,
                     family,
                     null,
-                    Math.max(maxSimulLanes, batteryDepletionLanes.size()),
+                    Math.max(Math.max(maxSimulLanes, batteryDepletionLanes.size()), shortSurvivalMinByLaneLabel.size()),
                     7,
-                    Math.max(maxSimulLanes, batteryDepletionLanes.size()),
-                    observed,
-                    Map.of("simultaneousTamperLanes", maxSimulLanes, "batteryDepletionLanes", batteryDepletionLanes),
+                    Math.max(Math.max(maxSimulLanes, batteryDepletionLanes.size()), shortSurvivalMinByLaneLabel.size()),
+                    observed.toString(),
+                    metrics,
                     null,
                     times
             ));
@@ -1535,8 +1629,34 @@ public final class SubsystemHealthEvaluator {
     }
 
     // =========================================================================
-    // 13. DIAG-OCC-SPEED-ANOMALY
+    // 13. DIAG-OCC-SPEED-ANOMALY (+ Dead Occupancy Sensor & Stuck Every-Occ Alarm)
     // =========================================================================
+    private static Map<String, Double> computeLaneDailyOccupancy48h(
+            Map<String, List<LaneHourRollup>> safeLanes,
+            long window48hStart
+    ) {
+        Map<String, Double> dailyRates = new HashMap<>();
+        for (Map.Entry<String, List<LaneHourRollup>> entry : safeLanes.entrySet()) {
+            List<LaneHourRollup> series = entry.getValue();
+            if (series == null || series.isEmpty()) {
+                continue;
+            }
+            int occ48h = 0;
+            int hours48h = 0;
+            for (LaneHourRollup r : series) {
+                if (r.bucketHourEpochSec >= window48hStart) {
+                    occ48h += Math.max(0, r.occupancyCount);
+                    hours48h++;
+                }
+            }
+            if (hours48h > 0) {
+                double days = Math.max(1.0, Math.min(2.0, hours48h / 24.0));
+                dailyRates.put(entry.getKey(), occ48h / days);
+            }
+        }
+        return dailyRates;
+    }
+
     private static void evaluateOccSpeedAnomaly(
             String laneUid,
             String laneLabel,
@@ -1544,8 +1664,10 @@ public final class SubsystemHealthEvaluator {
             String family,
             String driverModel,
             List<LaneHourRollup> series,
+            Map<String, Double> laneDailyOcc48h,
             SubsystemDiagnosticsConfig cfg,
             long window24hStart,
+            long window48hStart,
             long window7dStart,
             Map<String, TriggeredDtc> out
     ) {
@@ -1553,6 +1675,13 @@ public final class SubsystemHealthEvaluator {
         int priorGhostDays = 0;
         int priorGhostTotal = 0;
         int occ7d = 0;
+        int occ48h = 0;
+        int occ24h = 0;
+        int alarmedOcc24h = 0;
+        int onlineHours48h = 0;
+        int offlineSec48h = 0;
+        long minOnlineHour48h = Long.MAX_VALUE;
+        long maxOnlineHour48h = Long.MIN_VALUE;
         int gammaAlarms7d = 0;
         int speedMissing7d = 0;
         int speedSamples7d = 0;
@@ -1571,8 +1700,22 @@ public final class SubsystemHealthEvaluator {
                 int bin = (int) Math.round(r.speedModeKph);
                 speedModeHistogram.merge(bin, r.speedSampleCount, Integer::sum);
             }
+            if (r.bucketHourEpochSec >= window48hStart) {
+                occ48h += Math.max(0, r.occupancyCount);
+                offlineSec48h += Math.max(0, r.rpmOfflineSeconds);
+                if (r.gammaSampleCount > 0L || r.neutronSampleCount > 0L) {
+                    onlineHours48h++;
+                    if (r.bucketHourEpochSec < minOnlineHour48h) minOnlineHour48h = r.bucketHourEpochSec;
+                    if (r.bucketHourEpochSec > maxOnlineHour48h) maxOnlineHour48h = r.bucketHourEpochSec;
+                }
+            }
             if (r.bucketHourEpochSec >= window24hStart) {
                 ghost24h += Math.max(0, r.ghostOccupancyLt1s);
+                occ24h += Math.max(0, r.occupancyCount);
+                int hourAlarmed = Math.max(
+                        Math.max(r.gammaAlarmCount, r.neutronAlarmCount),
+                        r.gammaAlarmCount + r.neutronAlarmCount - Math.max(0, r.gammaAndNeutronAlarmCount));
+                alarmedOcc24h += Math.min(Math.max(0, r.occupancyCount), Math.max(0, hourAlarmed));
             } else {
                 priorGhostTotal += Math.max(0, r.ghostOccupancyLt1s);
                 priorDates.add(Instant.ofEpochSecond(r.bucketHourEpochSec).atZone(ZoneOffset.UTC).toLocalDate());
@@ -1600,9 +1743,44 @@ public final class SubsystemHealthEvaluator {
         double gammaAlarmRatePct = occ7d > 0 ? (100.0 * gammaAlarms7d) / (double) occ7d : 0.0;
         boolean highGammaAlarmRate = occ7d >= 50 && gammaAlarmRatePct > cfg.effectiveGammaAlarmRateThresholdPct();
 
-        if (ghostAnomaly || missingSpeed || highModalSpeed || highGammaAlarmRate) {
+        // Dead Occupancy Sensor ("Will Not Occupy"): online (<5% offline) with 0 occupancies over >=48h
+        // while sibling active lanes average >=10 occupancies/day
+        double siblingActiveSum = 0.0;
+        int siblingActiveCount = 0;
+        if (laneDailyOcc48h != null) {
+            for (Map.Entry<String, Double> e : laneDailyOcc48h.entrySet()) {
+                if (!laneUid.equals(e.getKey()) && e.getValue() != null && e.getValue() > 0.0) {
+                    siblingActiveSum += e.getValue();
+                    siblingActiveCount++;
+                }
+            }
+        }
+        double siblingActiveAvgDaily = siblingActiveCount > 0 ? (siblingActiveSum / siblingActiveCount) : 0.0;
+        double offlinePct48h = onlineHours48h > 0 ? (100.0 * offlineSec48h) / (onlineHours48h * 3600.0) : 100.0;
+        boolean covers48hSpan = onlineHours48h >= 40 && maxOnlineHour48h > minOnlineHour48h
+                && (maxOnlineHour48h - minOnlineHour48h) >= (44L * 3600L);
+        boolean deadOccupancySensor = covers48hSpan && offlinePct48h < 5.0 && occ48h == 0
+                && siblingActiveCount >= 1 && siblingActiveAvgDaily >= 10.0;
+
+        // Stuck Every-Occupancy Alarming: >=5 occupancies in 24h where >=85% alarmed -> escalate to MAINTENANCE
+        double alarmRatio24h = occ24h > 0 ? (double) alarmedOcc24h / (double) occ24h : 0.0;
+        boolean stuckEveryOccAlarming = occ24h >= 5 && alarmRatio24h >= 0.85;
+
+        if (ghostAnomaly || missingSpeed || highModalSpeed || highGammaAlarmRate || deadOccupancySensor || stuckEveryOccAlarming) {
             List<String> parts = new ArrayList<>();
             double metric = 0.0;
+            if (deadOccupancySensor) {
+                parts.add(String.format(Locale.US,
+                        "Lane is online with normal background (%.1f%% offline) but recorded 0 occupancies over 48+ hours while peer active lane(s) averaged %.1f occupancies/day — occupancy sensor may be obstructed, misaligned, or unresponsive",
+                        offlinePct48h, siblingActiveAvgDaily));
+                metric = Math.max(metric, siblingActiveAvgDaily);
+            }
+            if (stuckEveryOccAlarming) {
+                parts.add(String.format(Locale.US,
+                        "Alarming on nearly every occupancy (%d of %d, %.0f%% in 24h) — verify no radioactive source is parked nearby and review recent baseline/threshold stability before servicing",
+                        alarmedOcc24h, occ24h, alarmRatio24h * 100.0));
+                metric = Math.max(metric, alarmRatio24h * 100.0);
+            }
             if (ghostAnomaly) {
                 parts.add(String.format(Locale.US, "%d ghost (<1s) occupancies in 24h (baseline %.1f/d)", ghost24h, baselineDailyGhost));
                 metric = Math.max(metric, ghost24h);
@@ -1616,7 +1794,7 @@ public final class SubsystemHealthEvaluator {
                         overallModalSpeed, cfg.effectiveModalSpeedThresholdKph()));
                 metric = Math.max(metric, overallModalSpeed);
             }
-            if (highGammaAlarmRate) {
+            if (highGammaAlarmRate && !stuckEveryOccAlarming) {
                 parts.add(String.format(Locale.US, "gamma alarm rate %.1f%% exceeds %.1f%% across %d occupancies",
                         gammaAlarmRatePct, cfg.effectiveGammaAlarmRateThresholdPct(), occ7d));
                 metric = Math.max(metric, gammaAlarmRatePct);
@@ -1627,12 +1805,16 @@ public final class SubsystemHealthEvaluator {
             metrics.put("missingSpeed", missingSpeed);
             metrics.put("highModalSpeed", highModalSpeed);
             metrics.put("highGammaAlarmRate", highGammaAlarmRate);
+            metrics.put("deadOccupancySensor", deadOccupancySensor);
+            metrics.put("stuckEveryOccAlarming", stuckEveryOccAlarming);
             metrics.put("gammaAlarmRatePct", SubsystemHealthModels.round2(gammaAlarmRatePct));
+            metrics.put("alarmRate24hPct", SubsystemHealthModels.round1(alarmRatio24h * 100.0));
             if (overallModalSpeed != null) metrics.put("modalSpeedKph", overallModalSpeed);
 
+            Severity sev = stuckEveryOccAlarming ? Severity.MAINTENANCE : Severity.ADVISORY;
             putTriggered(out, new TriggeredDtc(
                     DtcCode.DIAG_OCC_SPEED_ANOMALY,
-                    Severity.ADVISORY,
+                    sev,
                     laneUid,
                     laneLabel,
                     opView,
@@ -1745,6 +1927,118 @@ public final class SubsystemHealthEvaluator {
                     metrics,
                     null,
                     List.of()
+            ));
+        }
+    }
+
+    // =========================================================================
+    // 19. DIAG-CONFIG-OR-REBOOT (Unexpected power cycle, setup parameter drift,
+    //     SG2 detector mask reduction, or controller midnight clock skew >15m)
+    // =========================================================================
+    private static void evaluateConfigOrReboot(
+            String laneUid,
+            String laneLabel,
+            String opView,
+            String family,
+            String driverModel,
+            List<LaneHourRollup> series,
+            long window7dStart,
+            Map<String, TriggeredDtc> out
+    ) {
+        int reboots7d = 0;
+        int configChanges7d = 0;
+        int maskDrops7d = 0;
+        double maxClockSkewMin = 0.0;
+        String latestMask = null;
+        Set<String> summaries = new LinkedHashSet<>();
+        List<String> eventTimes = new ArrayList<>();
+
+        for (LaneHourRollup r : series) {
+            if (r.bucketHourEpochSec < window7dStart) {
+                continue;
+            }
+            boolean hourEvent = false;
+            if (r.unexpectedPowerCycleCount > 0) {
+                reboots7d += r.unexpectedPowerCycleCount;
+                hourEvent = true;
+            }
+            if (r.setupConfigChangeCount > 0) {
+                configChanges7d += r.setupConfigChangeCount;
+                hourEvent = true;
+            }
+            if (r.detectorDisabledMaskChanged > 0) {
+                maskDrops7d += r.detectorDisabledMaskChanged;
+                hourEvent = true;
+            }
+            if (r.latestDetectorMask != null && !r.latestDetectorMask.isBlank()) {
+                latestMask = r.latestDetectorMask.trim();
+            }
+            if (r.setupChangeSummary != null && !r.setupChangeSummary.isBlank() && summaries.size() < 3) {
+                summaries.add(r.setupChangeSummary.trim());
+            }
+            if (r.controllerClockSkewMinutes != null && r.controllerClockSkewMinutes > 15.0) {
+                if (r.controllerClockSkewMinutes > maxClockSkewMin) {
+                    maxClockSkewMin = r.controllerClockSkewMinutes;
+                }
+                hourEvent = true;
+            }
+            if (hourEvent) {
+                eventTimes.add(SubsystemHealthModels.hourIso(r.bucketHourEpochSec));
+            }
+        }
+
+        boolean hasReboots = reboots7d >= 1;
+        boolean hasConfigChange = configChanges7d >= 1;
+        boolean hasMaskDrop = maskDrops7d >= 1;
+        boolean hasClockSkew = maxClockSkewMin > 15.0;
+
+        if (hasReboots || hasConfigChange || hasMaskDrop || hasClockSkew) {
+            List<String> parts = new ArrayList<>();
+            if (hasMaskDrop) {
+                String maskText = latestMask != null ? " (latest SG2 mask: " + latestMask + ")" : "";
+                parts.add(String.format(Locale.US, "%d detector channel mask reduction(s) in controller setup%s", maskDrops7d, maskText));
+            }
+            if (hasConfigChange) {
+                String detail = summaries.isEmpty() ? "" : " (" + String.join("; ", summaries) + ")";
+                parts.add(String.format(Locale.US, "%d controller setup parameter change(s) observed in 7d%s", configChanges7d, detail));
+            }
+            if (hasReboots) {
+                parts.add(String.format(Locale.US, "%d unexpected mid-day controller power cycle(s) or occupancy counter reset(s) in 7d", reboots7d));
+            }
+            if (hasClockSkew) {
+                parts.add(String.format(Locale.US, "controller midnight rollover skewed by %.0f min from UTC midnight (>15 min)", maxClockSkewMin));
+            }
+
+            Severity sev = (hasMaskDrop || reboots7d >= 3) ? Severity.MAINTENANCE : Severity.ADVISORY;
+            String observed = "Controller configuration/reboot telemetry event: " + String.join("; ", parts) + ".";
+            Map<String, Object> metrics = new LinkedHashMap<>();
+            metrics.put("unexpectedPowerCycles", hasReboots);
+            metrics.put("setupConfigChanged", hasConfigChange);
+            metrics.put("detectorMaskDisabled", hasMaskDrop);
+            metrics.put("clockSkew", hasClockSkew);
+            if (latestMask != null) metrics.put("latestDetectorMask", latestMask);
+            if (!summaries.isEmpty()) metrics.put("setupChangeSummary", String.join("; ", summaries));
+            if (hasClockSkew) metrics.put("clockSkewMin", SubsystemHealthModels.round1(maxClockSkewMin));
+            metrics.put("detail", observed);
+
+            int occCount = reboots7d + configChanges7d + maskDrops7d + (hasClockSkew ? 1 : 0);
+            double rateMetric = Math.max(Math.max(reboots7d, configChanges7d + maskDrops7d * 2.0), maxClockSkewMin / 15.0);
+
+            putTriggered(out, new TriggeredDtc(
+                    DtcCode.DIAG_CONFIG_OR_REBOOT,
+                    sev,
+                    laneUid,
+                    laneLabel,
+                    opView,
+                    family,
+                    driverModel,
+                    Math.max(1, occCount),
+                    7,
+                    SubsystemHealthModels.round2(rateMetric),
+                    observed,
+                    metrics,
+                    null,
+                    tailList(eventTimes, 8)
             ));
         }
     }

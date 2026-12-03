@@ -17,6 +17,7 @@ package com.botts.impl.service.oscar.diagnostics.health.advisor;
 
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DtcCode;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -75,59 +76,96 @@ public final class AspectDiagnosticAdvisor implements EquipmentDiagnosticAdvisor
                     ADVISOR_ID,
                     "Intermittent telemetry drops can delay or interrupt portal alarm delivery to OSCAR.",
                     List.of(
-                            "Possible RS-485 bus termination, Modbus-TCP gateway, or COM-port adapter fault",
-                            "Possible cable shielding degradation or shared switch/power interruption"
+                            "Possible shared Ethernet switch, power feed, or network gateway interruption",
+                            "Possible RS-485 bus, Modbus-TCP gateway, COM-port adapter, or cable shielding fault"
                     ),
                     List.of(
-                            "Inspect RS-485 bus wiring, COM-port/Modbus-TCP converter status, cable shielding, and polling latency.",
-                            "Verify shared network switch and power feeds before servicing individual Yantar pillars."
+                            "Verify shared network switch status, power feeds, and external communications cables BEFORE servicing individual Yantar pillars.",
+                            "If drops persist on a single lane or bus segment, coordinate with qualified maintenance to inspect the Modbus-TCP/RS-485 gateway, bus termination, and polling error counters."
                     ),
-                    "Check Modbus-TCP / RS-485 link error counters alongside lane disconnect timestamps.",
-                    List.of("RS-485", "MODBUS-TCP", "COM-ADAPTER")
+                    "Review Modbus-TCP / RS-485 link error counters alongside lane disconnect timestamps to isolate shared network faults from bus termination or adapter issues.",
+                    List.of("SHARED-NETWORK-FABRIC", "PORTAL-COMMS", "QUALIFIED-TECH-REVIEW")
             ));
             case DIAG_GAMMA_DIURNAL, DIAG_GAMMA_DRIFT, DIAG_GAMMA_ALIGNMENT, DIAG_GAMMA_HV_SHORT,
                  DIAG_GAMMA_HIGH_REPEAT, DIAG_NEUTRON_CORONA, DIAG_NEUTRON_DRIFT -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
-                    "Detector background drift, high variance, or elevated alarm rate may impact Yantar detection sensitivity and nuisance alarm volume.",
+                    "Detector background drift, elevated variance, or repeated faults may affect Yantar detection sensitivity and nuisance alarm volume; continue secondary inspection SOPs for active alarms or faults.",
                     List.of(
-                            "Possible PVC-01M control panel threshold (VAR/BCGR) or discriminator drift",
-                            "Possible BDS-G / BDN detector amplitude spectrum shift or detection efficiency change",
-                            "Possible protective grounding loop or cabinet moisture interference"
+                            "Possible nearby external radiation source, cargo shielding change, or cabinet moisture/temperature effect",
+                            "Possible detector gain/efficiency drift, protective grounding issue, or control-panel discriminator parameter shift"
                     ),
                     List.of(
-                            "Verify PVC-01M control panel parameters (including VAR/BCGR discriminators).",
-                            "Check BDS-G (gamma) and BDN (neutron) amplitude spectra, detection efficiency, and protective grounding loop continuity."
+                            "First check for environmental or operational causes around the portal (adjacent X-ray/NII activity, newly parked cargo, extreme heat, or exterior moisture/seal damage).",
+                            "Coordinate with qualified maintenance or reachback personnel before modifying control-panel settings or opening detector enclosures."
                     ),
-                    "Record pre- and post-verification PVC-01M parameter snapshots during maintenance.",
-                    List.of("PVC-01M", "VAR-BCGR", "BDS-G", "BDN", "GROUNDING-LOOP")
+                    "Qualified technicians can review PVC-01M parameters (including VAR/BCGR discriminators), BDS-G/BDN detector response and amplitude spectra, and protective grounding loop continuity, recording pre- and post-check snapshots.",
+                    List.of("DETECTOR-STABILITY", "EXTERNAL-ENV-CHECK", "QUALIFIED-TECH-REVIEW")
             ));
-            case DIAG_OCC_SPEED_ANOMALY -> Optional.of(new AdvisorGuidance(
+            case DIAG_OCC_SPEED_ANOMALY -> {
+                boolean deadOcc = ctx.flag("deadOccupancySensor");
+                boolean stuckAlarm = ctx.flag("stuckEveryOccAlarming");
+                List<String> causes = new ArrayList<>();
+                List<String> checks = new ArrayList<>();
+                if (deadOcc) {
+                    causes.add("Possible obstructed, misaligned, or unresponsive occupancy sensor while the portal remains online, or an intentionally closed lane");
+                    checks.add("Confirm whether the lane is open to traffic; if active, visually inspect occupancy sensor lenses/beam paths for obstruction and coordinate with qualified maintenance.");
+                }
+                if (stuckAlarm) {
+                    causes.add("Possible nearby radioactive source or NORM load, depressed background baseline, or overly sensitive threshold");
+                    checks.add("Check the lane area for parked radioactive material or adjacent X-ray/NII activity, continue secondary inspection SOPs, and review baseline/threshold stability with qualified staff before servicing.");
+                }
+                if (causes.isEmpty()) {
+                    causes.add("Possible optical fouling, physical obstruction, or bracket misalignment on the occupancy sensors");
+                    causes.add("Possible vehicle speeds exceeding operational limits or elevated legitimate NORM/medical traffic");
+                }
+                if (checks.isEmpty()) {
+                    checks.add("Visually inspect occupancy sensor lenses and beam paths for dirt, moisture, or obvious mounting movement.");
+                    checks.add("Review lane speed controls and recent alarm adjudications; coordinate with qualified maintenance or radiation safety staff before adjusting occupancy alignment or control-panel thresholds.");
+                }
+                yield Optional.of(new AdvisorGuidance(
+                        ADVISOR_ID,
+                        stuckAlarm
+                                ? "Alarming on nearly every occupancy creates heavy secondary inspection burden and may indicate a nearby source or baseline/threshold issue."
+                                : deadOcc
+                                ? "If traffic is passing through an online lane without registering occupancies, screening scans and alarm capture may be missed."
+                                : "Occupancy sensor obstruction/misalignment or excessive transit speed can cause missed speed readings, ghost occupancies, or elevated alarm rates.",
+                        causes,
+                        checks,
+                        "Review occupancy dwell distribution alongside Yantar status registers; qualified technicians can evaluate Yantar-1A/1Zh/2P2 occupancy alignment and PVC-01M VAR/BCGR sensitivity if elevated alarm rates persist.",
+                        List.of("TRAFFIC-AND-OCCUPANCY", "QUALIFIED-TECH-REVIEW")
+                ));
+            }
+            case DIAG_CONFIG_OR_REBOOT -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
-                    "Occupancy sensor misalignment or excessive transit speed can cause missed speed readings, ghost occupancies, or high alarm rates.",
+                    "Unexpected controller restarts, configuration changes, or clock skew can interrupt screening telemetry or alter detection parameters.",
                     List.of(
-                            "Possible Yantar-1A / 1Zh / 2P2 occupancy sensor misalignment or optical fouling",
-                            "Possible vehicle speeds exceeding operational limits or PVC-01M VAR/BCGR threshold sensitivity"
+                            "Possible authorized control-panel adjustment or unlogged setup change",
+                            "Possible momentary lane power interruption or controller clock drift"
                     ),
                     List.of(
-                            "Inspect Yantar-1A / 1Zh / 2P2 occupancy sensor alignment, lenses, and mounting stability.",
-                            "Review lane speed control measures and verify PVC-01M VAR/BCGR settings if gamma alarm rate exceeds 3%."
+                            "Confirm with site maintenance logs whether authorized servicing or a power event occurred.",
+                            "Coordinate with qualified maintenance or radiation safety staff to verify active detector status and approved baseline settings before making further edits."
                     ),
-                    "Verify occupancy dwell distribution alongside Yantar status registers.",
-                    List.of("YANTAR-1A", "YANTAR-1ZH", "YANTAR-2P2", "PVC-01M")
+                    ctx.stringMetric("detail", "Compare observed controller setup snapshots and restart timestamps against maintenance logs."),
+                    List.of("CONFIG-AND-BASELINE", "POWER-AND-REBOOT", "QUALIFIED-TECH-REVIEW")
             ));
             case DIAG_POWER_LOSS_TAMPER -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
-                    "AC power loss shifts Yantar portals to internal backup battery; degraded packs can drop portals offline before power returns.",
+                    ctx.flag("shortBatteryRuntime")
+                            ? "AC power loss with rapid portal dropout (<2 hours) indicates limited internal backup battery margin."
+                            : "AC power loss shifts Yantar portals to internal backup battery; aging battery packs can drop portals offline before mains power returns.",
                     List.of(
-                            "Possible site AC power interruption affecting portal power circuits",
-                            "Possible Yantar internal backup battery capacity degraded below 75%"
+                            "Possible site AC power interruption or tripped lane power circuit",
+                            "Possible reduced internal backup battery hold-up capacity"
                     ),
                     List.of(
-                            "Verify site AC power distribution and UPS status.",
-                            "Test Yantar internal backup battery capacity and replace packs measuring below 75% rated capacity."
+                            "Immediately verify site AC power distribution, lane breakers, and UPS status.",
+                            "After AC power returns, coordinate with qualified maintenance to evaluate internal backup battery capacity and charger status."
                     ),
-                    "Confirm charger voltage and battery hold-up duration after AC restoration.",
-                    List.of("YANTAR-BATTERY", "CAPACITY-75PCT", "AC-POWER-LOSS")
+                    "Qualified technicians can verify charger voltage and battery hold-up capacity (typically flagging packs below 75% rated capacity) after AC restoration.",
+                    ctx.flag("shortBatteryRuntime")
+                            ? List.of("POWER-AND-BATTERY", "AC-POWER-LOSS", "BACKUP-BATTERY-HEALTH", "QUALIFIED-TECH-REVIEW")
+                            : List.of("POWER-AND-BATTERY", "AC-POWER-LOSS", "QUALIFIED-TECH-REVIEW")
             ));
             default -> Optional.empty();
         };
