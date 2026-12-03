@@ -22,6 +22,7 @@ import com.botts.impl.service.oscar.vehicle.VehicleSearchHandler;
 import com.botts.impl.service.oscar.dailyfile.DailyFileSliceHandler;
 import com.botts.impl.service.oscar.diagnostics.SupportBundleHandler;
 import com.botts.impl.service.oscar.diagnostics.SystemDiagnosticsServlet;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager;
 import com.botts.impl.service.oscar.eml.EmlPluginHandler;
 import com.botts.impl.service.oscar.extensions.RuntimeExtensionsManager;
 import com.botts.impl.service.oscar.extensions.RuntimeExtensionsServlet;
@@ -99,6 +100,7 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
     SystemUpdateServlet systemUpdateServlet;
     LaneWebRelayServlet laneWebRelayServlet;
     SystemDiagnosticsServlet systemDiagnosticsServlet;
+    SubsystemHealthManager subsystemHealthManager;
     HttpServer extensionsHttpServer;
     VideoRetention videoRetention;
     DatabasePurger databasePurger;
@@ -205,6 +207,15 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
             logger.info("No storage pressure retention config set.");
         }
 
+        try {
+            java.nio.file.Path stateDir = java.nio.file.Path.of(System.getProperty("oscar.state.dir", "."))
+                    .toAbsolutePath().normalize();
+            subsystemHealthManager = new SubsystemHealthManager(getParentHub(), config, stateDir, getLogger());
+        } catch (java.io.IOException e) {
+            getLogger().warn("Could not initialize predictive subsystem health manager: {}", e.getMessage());
+            subsystemHealthManager = null;
+        }
+
         system.updateSensorDescription();
     }
 
@@ -304,7 +315,7 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
         }
         try {
             bucketService.ensureBucketRegistered(Constants.REPORT_BUCKET);
-            supportBundleHandler = new SupportBundleHandler(getParentHub(), config, getLogger());
+            supportBundleHandler = new SupportBundleHandler(getParentHub(), config, subsystemHealthManager, getLogger());
             bucketService.registerObjectHandler(supportBundleHandler);
         } catch (org.sensorhub.api.datastore.DataStoreException e) {
             throw new SensorHubException("Unable to initialize support bundle handler", e);
@@ -330,6 +341,9 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
 
         if (trainingSandboxManager != null)
             trainingSandboxManager.start();
+
+        if (subsystemHealthManager != null)
+            subsystemHealthManager.start();
 
         deployRuntimeExtensionsServlet();
         startStaticGuideMimeRegistration();
@@ -364,6 +378,8 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
                 this::requestVideoRetentionStop);
         failure = runStopStep(failure, "storage-pressure retention stop request",
                 this::requestStoragePressureRetentionStop);
+        failure = runStopStep(failure, "subsystem health manager stop request",
+                this::requestSubsystemHealthStop);
 
         failure = runStopStep(failure, "report worker",
                 () -> awaitReportControlStop(deadline));
@@ -377,6 +393,8 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
                 () -> awaitVideoRetentionStop(deadline));
         failure = runStopStep(failure, "storage-pressure retention",
                 () -> awaitStoragePressureRetentionStop(deadline));
+        failure = runStopStep(failure, "subsystem health manager",
+                () -> awaitSubsystemHealthStop(deadline));
         failure = runStopStep(failure, "Web ID object handler", this::unregisterWebIdHandler);
         failure = runStopStep(failure, "retained-media object handler", this::unregisterMediaHandler);
         failure = runStopStep(failure, "daily-file slice object handler", this::unregisterDailyFileSliceHandler);
@@ -671,6 +689,11 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
             storagePressureRetention.requestStop();
     }
 
+    void requestSubsystemHealthStop() {
+        if (subsystemHealthManager != null)
+            subsystemHealthManager.requestStop();
+    }
+
     void awaitReportControlStop(long deadline) {
         if (reportControl != null)
             reportControl.awaitStop(remainingStopNanos(deadline), TimeUnit.NANOSECONDS);
@@ -703,6 +726,11 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
     void awaitStoragePressureRetentionStop(long deadline) {
         if (storagePressureRetention != null)
             storagePressureRetention.awaitStop(remainingStopNanos(deadline), TimeUnit.NANOSECONDS);
+    }
+
+    void awaitSubsystemHealthStop(long deadline) {
+        if (subsystemHealthManager != null)
+            subsystemHealthManager.awaitStop(remainingStopNanos(deadline), TimeUnit.NANOSECONDS);
     }
 
     private static long remainingStopNanos(long deadline) {
@@ -947,6 +975,10 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
         return trainingSandboxManager;
     }
 
+    public SubsystemHealthManager getSubsystemHealthManager() {
+        return subsystemHealthManager;
+    }
+
     private void deployRuntimeExtensionsServlet() {
         if (runtimeExtensionsManager == null || getParentHub() == null || getParentHub().getModuleRegistry() == null) {
             return;
@@ -975,7 +1007,7 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
                 systemUpdateServlet = new SystemUpdateServlet(getParentHub(), getLogger());
                 server.deployServlet(systemUpdateServlet, SystemUpdateServlet.ENDPOINT_WILDCARD);
                 server.addServletSecurity(SystemUpdateServlet.ENDPOINT_WILDCARD, true);
-                systemDiagnosticsServlet = new SystemDiagnosticsServlet(getParentHub(), getLogger());
+                systemDiagnosticsServlet = new SystemDiagnosticsServlet(getParentHub(), subsystemHealthManager, getLogger());
                 server.deployServlet(systemDiagnosticsServlet, SystemDiagnosticsServlet.ENDPOINT_WILDCARD);
                 server.addServletSecurity(SystemDiagnosticsServlet.ENDPOINT_WILDCARD, true);
                 extensionsHttpServer = server;

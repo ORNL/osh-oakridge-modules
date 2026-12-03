@@ -1,0 +1,595 @@
+/*******************************************************************************
+
+ The contents of this file are subject to the Mozilla Public License, v. 2.0.
+ If a copy of the MPL was not distributed with this file, You can obtain one
+ at http://mozilla.org/MPL/2.0/.
+
+ Software distributed under the License is distributed on an "AS IS" basis,
+ WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ for the specific language governing rights and limitations under the License.
+
+ The Initial Developer is Botts Innovative Research Inc. Portions created by the Initial
+ Developer are Copyright (C) 2026 the Initial Developer. All Rights Reserved.
+
+ ******************************************************************************/
+
+package com.botts.impl.service.oscar.diagnostics.health;
+
+import com.botts.impl.service.oscar.diagnostics.GatewayTlsCertInspector.GatewayTlsStatus;
+import com.botts.impl.service.oscar.diagnostics.UpsStatusInspector;
+import com.botts.impl.service.oscar.diagnostics.UpsStatusInspector.UpsStatus;
+import com.botts.impl.service.oscar.diagnostics.health.HostHealthStatusInspector.HostHealthStatus;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthEvaluator.EvaluationResult;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckMetadata;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DisconnectEvent;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DtcCode;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.IndicatorState;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Severity;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.TamperEvent;
+import com.botts.impl.service.oscar.diagnostics.health.advisor.AdvisorGuidance;
+import com.botts.impl.service.oscar.diagnostics.health.advisor.DiagnosticContext;
+import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisor;
+import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisorRegistry;
+import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentProfile;
+import org.junit.Test;
+
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Exhaustive physics, statistical, smart re-arming, and modular advisor test suite covering
+ * all 18 OSCAR v4.1.0 Predictive Subsystem Health DTC codes.
+ */
+public class SubsystemHealthDetectorsAndRearmTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-03T02:00:00Z");
+    private static final SubsystemDiagnosticsConfig CFG = new SubsystemDiagnosticsConfig();
+    private static final EquipmentDiagnosticAdvisorRegistry REGISTRY = new EquipmentDiagnosticAdvisorRegistry();
+
+    @Test
+    public void rainfallWashoutEmitsWeatherContextAndSuppressesFalseHardwareDriftAndGhRepeat() {
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+        List<LaneHourRollup> s = new ArrayList<>();
+        long endHour = NOW.getEpochSecond();
+        // 72 hours nominal (120 cps, 4x30), then rainfall washout burst + 3h Pb-214 decay tail with flat neutron (1.5 nps)
+        for (int h = 72; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("urn:osh:system:lane:lane-01", "Lane01", "RAPISCAN_RPM", ts, 120.0, 1.5);
+            if (h == 4) {
+                r.gammaBgMean = 160.0;
+                r.gammaChannelMeans = new double[]{40.0, 40.5, 39.5, 40.0};
+                r.gammaHighCount = 3;
+                r.gammaHighQuickRecoveryCount = 3;
+            } else if (h == 3) {
+                r.gammaBgMean = 148.0;
+                r.gammaChannelMeans = new double[]{37.0, 37.2, 36.8, 37.0};
+                r.gammaHighCount = 2;
+                r.gammaHighQuickRecoveryCount = 2;
+            } else if (h == 2) {
+                r.gammaBgMean = 134.0;
+                r.gammaChannelMeans = new double[]{33.5, 33.6, 33.4, 33.5};
+            } else if (h == 1) {
+                r.gammaBgMean = 125.0;
+                r.gammaChannelMeans = new double[]{31.2, 31.3, 31.2, 31.3};
+            }
+            s.add(r);
+        }
+        lanes.put("urn:osh:system:lane:lane-01", s);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertNotNull("Active weather notice should be populated for recent rainfall", res.activeWeatherNotice());
+        assertNotNull(findDtc(res, DtcCode.DIAG_WEATHER_RAINFALL));
+        assertNull("Rainfall washout must suppress false DIAG-GAMMA-HIGH-REPEAT", findDtc(res, DtcCode.DIAG_GAMMA_HIGH_REPEAT));
+        assertNull("Rainfall washout must suppress false DIAG-GAMMA-DRIFT", findDtc(res, DtcCode.DIAG_GAMMA_DRIFT));
+    }
+
+    @Test
+    public void gammaDiurnal4To6PmOscillationAndPeerVsSmallSiteFallback() {
+        // 4-lane site -> SITE_MEDIAN mode; Lane04 oscillates strongly 15:00-17:00 on g2 & g4
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+        long endHour = NOW.getEpochSecond();
+        for (int laneIdx = 1; laneIdx <= 4; laneIdx++) {
+            String uid = "urn:osh:system:lane:lane-0" + laneIdx;
+            String label = "Lane0" + laneIdx;
+            List<LaneHourRollup> list = new ArrayList<>();
+            for (int h = 144; h >= 0; h--) {
+                long ts = endHour - (h * 3600L);
+                int hourOfDay = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+                LaneHourRollup r = nominalLaneHour(uid, label, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                if (laneIdx == 4 && hourOfDay >= 15 && hourOfDay <= 17) {
+                    r.gammaBgMean = 158.0; // +32% afternoon peak
+                    r.gammaChannelMeans = new double[]{31.0, 48.0, 31.0, 44.0}; // g2 & g4 asymmetric swing
+                }
+                list.add(r);
+            }
+            lanes.put(uid, list);
+        }
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertEquals(PeerBaselineNormalizer.PEER_MODE_SITE_MEDIAN, res.peerBaseline().peerMode());
+        DiagnosticIndicator diurnal = findDtc(res, DtcCode.DIAG_GAMMA_DIURNAL, "urn:osh:system:lane:lane-04");
+        assertNotNull(diurnal);
+        assertEquals(Severity.MAINTENANCE.name(), diurnal.severity);
+        assertEquals("rapiscan-rpm", diurnal.advisorId);
+        assertTrue(diurnal.reachbackNotes.contains("g2"));
+        assertTrue(diurnal.referenceTags.contains("DET-RPM-RAP-CM01"));
+
+        // Small-site (<4 lanes) automatically falls back to SELF_BASELINE
+        Map<String, List<LaneHourRollup>> smallSite = Map.of("urn:osh:system:lane:lane-04", lanes.get("urn:osh:system:lane:lane-04"));
+        EvaluationResult smallRes = evaluate(smallSite, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertEquals(PeerBaselineNormalizer.PEER_MODE_SELF_BASELINE, smallRes.peerBaseline().peerMode());
+        assertNotNull(findDtc(smallRes, DtcCode.DIAG_GAMMA_DIURNAL));
+    }
+
+    @Test
+    public void gammaDriftPostTamperAlignmentHvShortSuppressionAndGhRepeat() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // Lane A: +30% step drift preceded by tamper within 3h
+        List<LaneHourRollup> driftSeries = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            double bg = h <= 26 ? 156.0 : 120.0;
+            LaneHourRollup r = nominalLaneHour("lane-drift", "LaneDrift", "RAPISCAN_RPM", ts, bg, 1.4);
+            if (h == 28) {
+                r.tamperTransitionCount = 1;
+                r.tamperActiveSeconds = 120;
+            }
+            driftSeries.add(r);
+        }
+        lanes.put("lane-drift", driftSeries);
+
+        // Lane B: single detector g3 alignment divergence (+35% for 16h)
+        List<LaneHourRollup> alignSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-align", "LaneAlign", "RAPISCAN_RPM", ts, 130.0, 1.4);
+            if (h <= 16) {
+                r.gammaChannelMeans = new double[]{30.0, 30.0, 42.0, 30.0};
+            }
+            alignSeries.add(r);
+        }
+        lanes.put("lane-align", alignSeries);
+
+        // Lane C: HV shorting (bidirectional spikes + Fano 7.5 across 8h)
+        List<LaneHourRollup> hvSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-hv", "LaneHv", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h <= 8) {
+                r.gammaFanoRatio = 7.5;
+                r.gammaChannelBidirectionalSpikes = new int[]{3, 0, 0, 0};
+            }
+            hvSeries.add(r);
+        }
+        lanes.put("lane-hv", hvSeries);
+
+        // Lane D: background suppression + sub-threshold alarms + repeat GH faults
+        List<LaneHourRollup> suppSeries = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-supp", "LaneSupp", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h == 10 || h == 20 || h == 30 || h == 40) {
+                r.bgSuppressionDipCount = 1;
+                r.gammaBgMin = 98.0;
+                r.subThresholdGammaAlarmCount = 2;
+            }
+            if (h == 12 || h == 13 || h == 36 || h == 37 || h == 60) {
+                r.gammaHighCount = 1;
+                r.gammaHighQuickRecoveryCount = 1;
+            }
+            suppSeries.add(r);
+        }
+        lanes.put("lane-supp", suppSeries);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+
+        DiagnosticIndicator drift = findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-drift");
+        assertNotNull(drift);
+        assertEquals(Severity.MAINTENANCE.name(), drift.severity);
+        assertTrue(drift.observedText.toLowerCase().contains("tamper"));
+        assertTrue(drift.referenceTags.contains("POST-TAMPER-DRIFT"));
+
+        DiagnosticIndicator align = findDtc(res, DtcCode.DIAG_GAMMA_ALIGNMENT, "lane-align");
+        assertNotNull(align);
+        assertTrue(align.observedText.contains("g3"));
+
+        DiagnosticIndicator hv = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-hv");
+        assertNotNull(hv);
+        assertEquals(Severity.CRITICAL.name(), hv.severity);
+        assertTrue(hv.referenceTags.contains("VD-580"));
+
+        assertNotNull(findDtc(res, DtcCode.DIAG_GAMMA_SUPPRESSION, "lane-supp"));
+        DiagnosticIndicator gh = findDtc(res, DtcCode.DIAG_GAMMA_HIGH_REPEAT, "lane-supp");
+        assertNotNull(gh);
+        assertTrue(gh.observedText.contains("clustered during"));
+    }
+
+    @Test
+    public void neutronCorona6AmNeutronDriftRfCrosstalkTamperFlapPowerLossOccSpeedAndCamera() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // Lane N1: 6 AM neutron corona anti-phase oscillation + RF master-pillar gamma->neutron crosstalk
+        List<LaneHourRollup> nCoronaSeries = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            double nBg = (hr >= 5 && hr <= 7) ? 4.5 : 1.4;
+            LaneHourRollup r = nominalLaneHour("lane-ncorona", "LaneNCorona", "RAPISCAN_RPM", ts, 120.0, nBg);
+            if (h == 10 || h == 22 || h == 34) {
+                r.masterOnlyGammaInducedNeutronAlarms = 1;
+            }
+            nCoronaSeries.add(r);
+        }
+        lanes.put("lane-ncorona", nCoronaSeries);
+
+        // Lane N2: Neutron drift (+50% across 30h) + single-lane tamper flap (7 transitions, 8s dwell)
+        List<LaneHourRollup> nDriftSeries = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            double nBg = h <= 28 ? 3.0 : 1.5;
+            LaneHourRollup r = nominalLaneHour("lane-ndrift", "LaneNDrift", "ASPECT_RPM", ts, 120.0, nBg);
+            if (h == 4) {
+                r.tamperTransitionCount = 7;
+                r.tamperActiveSeconds = 56;
+                r.tamperMedianDwellSec = 8.0;
+            }
+            nDriftSeries.add(r);
+        }
+        lanes.put("lane-ndrift", nDriftSeries);
+
+        // Lane O1: Occ/Speed anomaly (modal speed 22 kph, missing speed 45%, gamma alarm rate 5%, ghost occs 25)
+        // + Camera/OCR/WebRelay degradation
+        List<LaneHourRollup> occCamSeries = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-occ", "LaneOcc", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h >= 30) {
+                r.ocrAttemptCount = 10;
+                r.ocrConfidenceP50 = 0.92;
+            } else if (h <= 10) {
+                r.occupancyCount = 10;
+                r.gammaAlarmCount = 1; // 10% > 3%
+                r.speedMissingOrZero = 5; // 50% >= 40%
+                r.speedSampleCount = 5;
+                r.speedModeKph = 22.0; // > 16 kph
+                if (h == 2) r.ghostOccupancyLt1s = 25;
+                r.cameraDisconnectCount = 2;
+                r.cameraOfflineSeconds = 200;
+                r.ocrAttemptCount = 5;
+                r.ocrConfidenceP50 = 0.60; // 35% drop from 0.92
+                r.webrelayErrorCount = 1;
+            }
+            if (h == 5 || h == 29) {
+                r.nightLowLumaPct = 88.0; // 2 distinct nights
+            }
+            occCamSeries.add(r);
+        }
+        lanes.put("lane-occ", occCamSeries);
+
+        // Lane P1: Sustained tamper (>=1h) followed 7h later by RPM comm loss (LD-260 battery depletion)
+        List<LaneHourRollup> powerSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = nominalLaneHour("lane-pwr", "LanePwr", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h == 10) {
+                r.tamperTransitionCount = 1;
+                r.tamperActiveSeconds = 3600;
+            }
+            if (h == 3) {
+                r.rpmDisconnectCount = 1;
+                r.rpmOfflineSeconds = 1200;
+            }
+            powerSeries.add(r);
+        }
+        lanes.put("lane-pwr", powerSeries);
+
+        // Simultaneous tamper on 2 lanes within 12s
+        long tBaseMs = NOW.minusSeconds(1800).toEpochMilli();
+        List<TamperEvent> tampers = List.of(
+                new TamperEvent(tBaseMs, "lane-pwr", "LanePwr", 3600),
+                new TamperEvent(tBaseMs + 12_000L, "lane-occ", "LaneOcc", 3600)
+        );
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), tampers, Map.of(), null, null, null);
+
+        DiagnosticIndicator corona = findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-ncorona");
+        assertNotNull(corona);
+        assertTrue(corona.referenceTags.contains("PMFX"));
+
+        DiagnosticIndicator rf = findDtc(res, DtcCode.DIAG_RF_GAMMA_NEUTRON, "lane-ncorona");
+        assertNotNull(rf);
+        assertTrue(rf.referenceTags.contains("FAIR-RITE-FERRITE"));
+
+        DiagnosticIndicator ndrift = findDtc(res, DtcCode.DIAG_NEUTRON_DRIFT, "lane-ndrift");
+        assertNotNull(ndrift);
+        assertEquals("aspect-yantar", ndrift.advisorId);
+
+        assertNotNull(findDtc(res, DtcCode.DIAG_TAMPER_FLAP, "lane-ndrift"));
+
+        DiagnosticIndicator pwr = findDtc(res, DtcCode.DIAG_POWER_LOSS_TAMPER, "site:power");
+        assertNotNull(pwr);
+        assertEquals(Severity.CRITICAL.name(), pwr.severity);
+
+        DiagnosticIndicator occ = findDtc(res, DtcCode.DIAG_OCC_SPEED_ANOMALY, "lane-occ");
+        assertNotNull(occ);
+        assertTrue(occ.observedText.contains("22 kph"));
+        assertTrue(occ.observedText.contains("gamma alarm rate"));
+
+        DiagnosticIndicator cam = findDtc(res, DtcCode.DIAG_CAM_OPTICS_OCR, "lane-occ");
+        assertNotNull(cam);
+        assertEquals("camera-ocr", cam.advisorId);
+        assertTrue(cam.referenceTags.contains("IR-ILLUMINATOR"));
+        assertTrue(cam.referenceTags.contains("VEHICLE-OCR"));
+    }
+
+    @Test
+    public void mobileNetworkHostStorageThermalAndUpsDetectors() {
+        long endHour = NOW.getEpochSecond();
+
+        // Mobile unit with battery decay (<360m), stabilization p95 >300s, K-40 drift 2.6%, RTC skew 45s
+        List<MobileHourRollup> mobSeries = new ArrayList<>();
+        for (int d = 20; d >= 0; d--) {
+            MobileHourRollup m = new MobileHourRollup();
+            m.bucketHourEpochSec = endHour - (d * 86_400L);
+            m.deviceUid = "urn:osh:mobile:rs350-01";
+            m.label = "RS350-Unit01";
+            m.deviceModel = "RS-350";
+            m.firmwareVersion = "2.4.1";
+            m.equipmentFamily = "MOBILE_RS350";
+            m.estimatedFullRuntimeMin = d > 10 ? 540.0 : 340.0;
+            m.coldStartStabP50Sec = 95.0;
+            m.coldStartStabP95Sec = d == 0 ? 340.0 : 120.0;
+            m.stabilizationLockLossCount = d <= 2 ? 2 : 0;
+            m.k40PeakDriftPct = d == 0 ? 2.6 : 0.3;
+            m.energyResolutionFwhmPct = d > 10 ? 6.8 : 8.5;
+            m.rtcClockSkewMaxSec = d == 0 ? 45.0 : 1.0;
+            mobSeries.add(m);
+        }
+
+        // Correlated 4-lane disconnect within 1.5s
+        long burstMs = NOW.minusSeconds(3600).toEpochMilli();
+        List<DisconnectEvent> drops = List.of(
+                new DisconnectEvent(burstMs, "lane-1", "Lane01", 25),
+                new DisconnectEvent(burstMs + 400, "lane-2", "Lane02", 25),
+                new DisconnectEvent(burstMs + 900, "lane-3", "Lane03", 25),
+                new DisconnectEvent(burstMs + 1400, "lane-4", "Lane04", 25)
+        );
+
+        // Host rollups: NVMe wear 86%, 4 thermal throttle hours, disk rising 72 -> 80% over 4 days (~2.5d to 85%),
+        // NIC downgraded 1000 -> 100 Mbps, NTP 720ms, UPS 6 brownouts & runtime decay 60m -> 35m
+        List<HostHourRollup> hostSeries = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            HostHourRollup hr = new HostHourRollup();
+            hr.bucketHourEpochSec = endHour - (h * 3600L);
+            hr.osFamily = "Ubuntu 24.04 LTS";
+            hr.nvmeWearPctUsed = 86.0;
+            hr.nvmeAvailableSparePct = 12.0;
+            hr.nvmeMediaErrors = 2L;
+            hr.diskUsedPct = 72.0 + ((96 - h) / 96.0) * 8.0; // +2%/day -> reaches 85% in ~2.5 days
+            hr.cpuThermalThrottleDelta = (h <= 5) ? 1 : 0;
+            hr.nicLinkSpeedMbps = h > 10 ? 1000 : 100;
+            hr.ntpMaxOffsetMs = h == 0 ? 720.0 : 2.0;
+            hr.hoursSinceVerifiedBackup = 60.0;
+            hr.backupEnabled = true;
+            hr.upsStatus = "ONLINE";
+            hr.upsBrownoutCount = (h % 16 == 0) ? 1 : 0; // 7 brownouts
+            hr.upsFullChargeRuntimeMin = h > 48 ? 60.0 : 35.0; // 41% decay
+            hostSeries.add(hr);
+        }
+
+        HostHealthStatus hostSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04 LTS", "Samsung PM9A3", 86.0, 12.0, 2L, 0L, 48.0, 1.2,
+                10.0, 60.0, true, 80.0, 400_000_000_000L, 500_000_000_000L,
+                84.0, 10L, 100, 0L, 0L, 4L, 720.0, false, null
+        );
+        UpsStatus upsSnap = new UpsStatus(
+                true, true, false, 90L, 5L, UpsStatusInspector.STATUS_ONLINE,
+                "nut", "ups0", "Eaton 5P", "OL", false, false, true, false, false,
+                100.0, 2100L, 35.0, 118.0, null, NOW.toString(), NOW.toString(), null
+        );
+        GatewayTlsStatus tlsSnap = new GatewayTlsStatus(
+                true, "WARNING", 14L,
+                NOW.minusSeconds(86400).toString(), NOW.plusSeconds(14 * 86400L).toString(),
+                "CN=oscar", "CN=oscar", false
+        );
+
+        EvaluationResult res = evaluate(
+                Map.of(),
+                Map.of("urn:osh:mobile:rs350-01", mobSeries),
+                hostSeries,
+                drops,
+                List.of(),
+                Map.of(),
+                hostSnap,
+                upsSnap,
+                tlsSnap
+        );
+
+        DiagnosticIndicator mob = findDtc(res, DtcCode.DIAG_MOBILE_STAB_BATT);
+        assertNotNull(mob);
+        assertEquals("mobile-spectroscopic", mob.advisorId);
+        assertEquals(Severity.MAINTENANCE.name(), mob.severity);
+
+        DiagnosticIndicator net = findDtc(res, DtcCode.DIAG_NET_CORRELATED_DROP);
+        assertNotNull(net);
+        assertEquals(1, res.correlatedOutageGroups().size());
+        assertEquals(4, res.correlatedOutageGroups().get(0).affectedLaneUids().size());
+        assertEquals("host-ups", net.advisorId);
+
+        DiagnosticIndicator host = findDtc(res, DtcCode.DIAG_HOST_STORAGE_THERMAL);
+        assertNotNull(host);
+        assertEquals(Severity.CRITICAL.name(), host.severity);
+        assertTrue(host.referenceTags.contains("NVME-SMART"));
+        assertTrue(host.referenceTags.contains("TLS-EXPIRY"));
+
+        DiagnosticIndicator ups = findDtc(res, DtcCode.DIAG_UPS_POWER_QUALITY);
+        assertNotNull(ups);
+        assertEquals(Severity.CRITICAL.name(), ups.severity);
+        assertTrue(ups.referenceTags.contains("UPS-REPLACE-BATTERY"));
+    }
+
+    @Test
+    public void smartRearmingStateMachineRearmsOnExpiryRateEscalationAndSeverityEscalation() {
+        long endHour = NOW.getEpochSecond();
+        List<LaneHourRollup> ghSeries = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-rearm", "LaneRearm", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h < 6) {
+                r.gammaHighCount = 1;
+                r.gammaHighQuickRecoveryCount = 1;
+            }
+            ghSeries.add(r);
+        }
+        Map<String, List<LaneHourRollup>> lanes = Map.of("lane-rearm", ghSeries);
+
+        // Initial trigger
+        EvaluationResult first = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        DiagnosticIndicator ind = findDtc(first, DtcCode.DIAG_GAMMA_HIGH_REPEAT);
+        assertNotNull(ind);
+        assertEquals(IndicatorState.ACTIVE.name(), ind.state);
+
+        // 1. Snooze for 24h at baseline rate -> remains SNOOZED before expiry
+        ind.state = IndicatorState.SNOOZED.name();
+        ind.ack = new AckMetadata("SNOOZE_24H", "op1", NOW.toString(), NOW.plusSeconds(86_400L).toString(), "watching", ind.currentRateMetric, 0);
+        EvaluationResult whileSnoozed = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(ind.key(), ind), null, null, null);
+        assertEquals(IndicatorState.SNOOZED.name(), findDtc(whileSnoozed, DtcCode.DIAG_GAMMA_HIGH_REPEAT).state);
+
+        // 2. Snooze expires -> auto-rearms to ACTIVE and increments rearmCount
+        ind.ack.until = NOW.minusSeconds(60L).toString();
+        EvaluationResult afterExpiry = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(ind.key(), ind), null, null, null);
+        DiagnosticIndicator rearmedExpiry = findDtc(afterExpiry, DtcCode.DIAG_GAMMA_HIGH_REPEAT);
+        assertEquals(IndicatorState.ACTIVE.name(), rearmedExpiry.state);
+        assertEquals(1, rearmedExpiry.ack.rearmCount);
+
+        // 3. DISMISSED_AT_BASELINE -> stays dismissed at same rate, auto-rearms at >=2.0x rate escalation
+        rearmedExpiry.state = IndicatorState.DISMISSED_AT_BASELINE.name();
+        rearmedExpiry.ack.baselineRate = rearmedExpiry.currentRateMetric;
+        EvaluationResult stillDismissed = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(rearmedExpiry.key(), rearmedExpiry), null, null, null);
+        assertEquals(IndicatorState.DISMISSED_AT_BASELINE.name(), findDtc(stillDismissed, DtcCode.DIAG_GAMMA_HIGH_REPEAT).state);
+
+        // Double the fault rate (>=2.0x)
+        for (int i = ghSeries.size() - 6; i < ghSeries.size(); i++) {
+            ghSeries.get(i).gammaHighQuickRecoveryCount = 3;
+            ghSeries.get(i).gammaHighCount = 3;
+        }
+        EvaluationResult rateEscalated = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(rearmedExpiry.key(), rearmedExpiry), null, null, null);
+        DiagnosticIndicator rearmedRate = findDtc(rateEscalated, DtcCode.DIAG_GAMMA_HIGH_REPEAT);
+        assertEquals(IndicatorState.ACTIVE.name(), rearmedRate.state);
+        assertEquals(2, rearmedRate.ack.rearmCount);
+    }
+
+    @Test
+    public void modularAdvisorRegistrySupportsCustomPluginPriorityAndGenericFallback() {
+        EquipmentDiagnosticAdvisor customVendor = new EquipmentDiagnosticAdvisor() {
+            @Override public String advisorId() { return "custom-third-party"; }
+            @Override public String displayName() { return "Custom Third-Party Vendor"; }
+            @Override public List<String> supportedFamilies() { return List.of("ACME_RPM"); }
+            @Override public int priority() { return 5; }
+            @Override public boolean supports(EquipmentProfile p) { return p != null && "ACME_RPM".equals(p.equipmentFamily()); }
+            @Override public Optional<AdvisorGuidance> advise(DiagnosticContext ctx) {
+                return Optional.of(new AdvisorGuidance(advisorId(), "Acme impact", List.of("Acme cause"), List.of("Run Acme self-test"), null, List.of("ACME-01")));
+            }
+        };
+        List<EquipmentDiagnosticAdvisor> all = new ArrayList<>(EquipmentDiagnosticAdvisorRegistry.defaultAdvisors(null));
+        all.add(customVendor);
+        EquipmentDiagnosticAdvisorRegistry reg = new EquipmentDiagnosticAdvisorRegistry(all);
+
+        // Custom plugin wins for ACME_RPM
+        AdvisorGuidance acme = reg.advise(new DiagnosticContext(
+                DtcCode.DIAG_GAMMA_DIURNAL.code(),
+                DtcCode.DIAG_GAMMA_DIURNAL.domain(),
+                Severity.MAINTENANCE,
+                DtcCode.DIAG_GAMMA_DIURNAL.subsystemType(),
+                new EquipmentProfile("ACME_RPM", "AcmeSensor", "Acme-9000", "GAMMA", "lane-acme", "LaneAcme"),
+                "Observed swing",
+                Map.of()
+        ));
+        assertEquals("custom-third-party", acme.advisorId());
+        assertTrue(acme.referenceTags().contains("ACME-01"));
+
+        // Completely unknown vendor falls back cleanly to generic-fallback (Integer.MAX_VALUE)
+        AdvisorGuidance unknown = reg.advise(new DiagnosticContext(
+                DtcCode.DIAG_GAMMA_DIURNAL.code(),
+                DtcCode.DIAG_GAMMA_DIURNAL.domain(),
+                Severity.MAINTENANCE,
+                DtcCode.DIAG_GAMMA_DIURNAL.subsystemType(),
+                new EquipmentProfile("UNKNOWN_VENDOR_XYZ", "UnknownDriver", "Model-Z", "GAMMA", "lane-z", "LaneZ"),
+                "Observed swing",
+                Map.of()
+        ));
+        assertEquals("generic-fallback", unknown.advisorId());
+        assertFalse(unknown.recommendedChecks().isEmpty());
+    }
+
+    private static EvaluationResult evaluate(
+            Map<String, List<LaneHourRollup>> lanes,
+            Map<String, List<MobileHourRollup>> mobiles,
+            List<HostHourRollup> hosts,
+            List<DisconnectEvent> drops,
+            List<TamperEvent> tampers,
+            Map<String, DiagnosticIndicator> prev,
+            HostHealthStatus hostSnap,
+            UpsStatus upsSnap,
+            GatewayTlsStatus tlsSnap
+    ) {
+        return SubsystemHealthEvaluator.evaluate(
+                lanes, mobiles, hosts, drops, tampers, prev, hostSnap, upsSnap, tlsSnap, REGISTRY, CFG, NOW);
+    }
+
+    private static LaneHourRollup nominalLaneHour(
+            String uid, String label, String family, long hourEpochSec, double gammaMean, double neutronMean
+    ) {
+        LaneHourRollup r = new LaneHourRollup();
+        r.bucketHourEpochSec = hourEpochSec;
+        r.bucketHourUtc = SubsystemHealthModels.hourIso(hourEpochSec);
+        r.laneUid = uid;
+        r.laneLabel = label;
+        r.equipmentFamily = family;
+        r.gammaSampleCount = 3600;
+        r.gammaBgMean = gammaMean;
+        r.gammaBgP50 = gammaMean;
+        r.gammaBgP95 = gammaMean * 1.04;
+        r.gammaBgMin = gammaMean * 0.96;
+        r.gammaBgMax = gammaMean * 1.05;
+        r.gammaFanoRatio = 1.05;
+        r.gammaChannelMeans = new double[]{gammaMean / 4.0, gammaMean / 4.0, gammaMean / 4.0, gammaMean / 4.0};
+        r.neutronSampleCount = 3600;
+        r.neutronBgMean = neutronMean;
+        r.neutronBgP50 = neutronMean;
+        r.neutronFanoRatio = 1.02;
+        r.neutronChannelMeans = new double[]{neutronMean / 4.0, neutronMean / 4.0, neutronMean / 4.0, neutronMean / 4.0};
+        return r;
+    }
+
+    private static DiagnosticIndicator findDtc(EvaluationResult res, DtcCode code) {
+        return findDtc(res, code, null);
+    }
+
+    private static DiagnosticIndicator findDtc(EvaluationResult res, DtcCode code, String targetUid) {
+        for (DiagnosticIndicator ind : res.indicators()) {
+            if (code.code().equals(ind.dtcCode) && (targetUid == null || targetUid.equals(ind.targetUid))) {
+                return ind;
+            }
+        }
+        return null;
+    }
+}
