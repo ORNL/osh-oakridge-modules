@@ -1,6 +1,6 @@
 # OSCAR Predictive Subsystem Health Developer Guide ("Long-Term Status of Health")
 
-This guide is the canonical developer reference for extending, tuning, and integrating detectors with OSCAR's **Predictive Subsystem Health ("Long-Term Status of Health")** architecture introduced in v4.1.0.
+This guide is the canonical developer reference for extending, tuning, and integrating detectors with OSCAR's **Predictive Subsystem Health ("Long-Term Status of Health")** architecture.
 
 ## Architecture Overview
 
