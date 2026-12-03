@@ -298,6 +298,11 @@ public class SubsystemAssessmentRuleSpiTest {
         Map<String, Object> supportSummary = registry.buildSupportBundleSummary(badJsonCfg);
         assertEquals(Boolean.FALSE, supportSummary.get("parameterOverridesValid"));
         assertEquals(19, supportSummary.get("totalRegistered"));
+
+        List<Map<String, Object>> defaultDescriptors = registry.listRuleDescriptors(new SubsystemDiagnosticsConfig());
+        assertEquals(19, defaultDescriptors.size());
+        assertEquals(Boolean.TRUE, defaultDescriptors.get(0).get("builtIn"));
+        assertFalse("JSON contract uses camelCase 'builtIn', never lowercase 'builtin'", defaultDescriptors.get(0).containsKey("builtin"));
     }
 
     @Test

@@ -372,7 +372,7 @@ public final class SubsystemAssessmentRegistry {
             m.put("domain", rule.targetDtc().domain().name());
             m.put("subsystemType", rule.targetDtc().subsystemType().name());
             m.put("priority", rule.priority());
-            m.put("builtin", builtin);
+            m.put("builtIn", builtin);
             m.put("enabled", enabled);
             m.put("supportedFamilies", rule.supportedFamilies() != null ? rule.supportedFamilies() : List.of("*"));
             m.put("parameters", paramMaps);
