@@ -21,6 +21,8 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.AcknowledgeResult;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AnnotationScopeType;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillAction;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillStatus;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceCategory;
 import com.botts.impl.service.oscar.security.OscarServletSecurity;
@@ -64,6 +66,8 @@ import java.util.Objects;
  *   <li>{@code POST /service-annotations}: log maintenance/calibration annotation ({@code operator}/{@code admin}).</li>
  *   <li>{@code POST /fleet-export/preview}, {@code POST /fleet-export/download}: allowlist-only voluntary
  *       privacy-preserving fleet reliability export with automated PII/IP redaction gate ({@code admin}).</li>
+ *   <li>{@code POST /backfill}: controls the bounded newest-first historical rollup backfill worker
+ *       ({@code start}, {@code pause}, {@code resume}, {@code rebuild}; {@code admin}).</li>
  * </ul>
  */
 public final class SystemDiagnosticsServlet extends HttpServlet {
@@ -71,7 +75,7 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
     public static final String ENDPOINT_WILDCARD = "/oscar/diagnostics/*";
     public static final String PUBLIC_SERVLET_PREFIX = "/sensorhub/oscar/diagnostics";
 
-    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
     private static final DateTimeFormatter FILE_TS_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
 
@@ -369,6 +373,18 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
                 resp.setHeader("X-Content-Type-Options", "nosniff");
                 resp.setContentLength(bytes.length);
                 resp.getOutputStream().write(bytes);
+                return;
+            }
+
+            if ("/backfill".equals(sub)) {
+                if (!OscarServletSecurity.isAdmin(hub, req, user)) {
+                    sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Administrator role required");
+                    return;
+                }
+                JsonObject body = OscarServletSecurity.readBoundedJsonObject(req);
+                BackfillAction action = BackfillAction.parse(getStringOrNull(body, "action"));
+                BackfillStatus updated = healthManager.controlBackfill(action);
+                sendJson(resp, HttpServletResponse.SC_OK, updated.toMap());
                 return;
             }
 

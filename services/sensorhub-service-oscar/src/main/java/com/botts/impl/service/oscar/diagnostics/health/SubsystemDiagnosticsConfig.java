@@ -83,6 +83,30 @@ public class SubsystemDiagnosticsConfig {
     )
     public double gammaAlarmRateThresholdPct = 3.0;
 
+    @DisplayInfo(
+            label = "Enable Historical Rollup Backfill",
+            desc = "Automatically backfill historical hourly health rollups newest-first from sealed Parquet archives in a bounded single-threaded background worker"
+    )
+    public boolean backfillEnabled = true;
+
+    @DisplayInfo(
+            label = "Historical Backfill Max Months",
+            desc = "Maximum number of calendar months (newest-first) scanned during automatic or operator-triggered historical rollup backfill (default 120 = 10 years)"
+    )
+    public int backfillMaxMonths = 120;
+
+    @DisplayInfo(
+            label = "Backfill Initial Delay (seconds)",
+            desc = "Startup delay in seconds before beginning background historical rollup backfill so interactive startup warmup completes first"
+    )
+    public int backfillInitialDelaySeconds = 45;
+
+    @DisplayInfo(
+            label = "Backfill Inter-Batch Pause (ms)",
+            desc = "Pause in milliseconds between bounded Parquet file batches so background historical backfill never competes with live telemetry or operator queries"
+    )
+    public int backfillInterBatchPauseMs = 250;
+
     public int effectiveHotRingDays() {
         return Math.max(7, Math.min(365, hotRingDays));
     }
@@ -121,5 +145,29 @@ public class SubsystemDiagnosticsConfig {
         return (Double.isFinite(gammaAlarmRateThresholdPct) && gammaAlarmRateThresholdPct > 0.1)
                 ? gammaAlarmRateThresholdPct
                 : 3.0;
+    }
+
+    public int effectiveBackfillMaxMonths() {
+        return Math.max(1, Math.min(240, backfillMaxMonths));
+    }
+
+    public int effectiveBackfillInitialDelaySeconds() {
+        int resolved = backfillInitialDelaySeconds;
+        String override = System.getProperty("oscar.subsystem.backfill.delay.sec");
+        if (override == null || override.isBlank()) {
+            override = System.getenv("OSCAR_SUBSYSTEM_BACKFILL_DELAY_SEC");
+        }
+        if (override != null && !override.isBlank()) {
+            try {
+                resolved = Integer.parseInt(override.trim());
+            } catch (NumberFormatException ignored) {
+                // Keep configured value when environment override is malformed.
+            }
+        }
+        return Math.max(0, Math.min(3600, resolved));
+    }
+
+    public int effectiveBackfillInterBatchPauseMs() {
+        return Math.max(0, Math.min(10_000, backfillInterBatchPauseMs));
     }
 }

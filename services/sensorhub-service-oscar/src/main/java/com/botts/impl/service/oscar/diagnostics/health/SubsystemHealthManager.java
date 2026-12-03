@@ -31,6 +31,8 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthEvaluator.
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckMetadata;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AnnotationScopeType;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillAction;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillStatus;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.CorrelatedOutageGroup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DisconnectEvent;
@@ -454,6 +456,7 @@ public final class SubsystemHealthManager {
     private final Map<String, Flow.Subscription> subscriptions = new ConcurrentHashMap<>();
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
+    private final SubsystemHealthBackfillWorker backfillWorker;
     private volatile ScheduledExecutorService scheduler;
     private volatile EvaluationResult latestEvaluation;
     private volatile HostHealthStatus latestHostStatus;
@@ -499,6 +502,34 @@ public final class SubsystemHealthManager {
             Clock clock,
             Logger logger
     ) throws IOException {
+        this(
+                hub,
+                oscarConfig,
+                diagConfig,
+                stateDir,
+                hostInspector,
+                upsInspector,
+                tlsInspector,
+                advisorRegistry,
+                clock,
+                logger,
+                null
+        );
+    }
+
+    public SubsystemHealthManager(
+            ISensorHub hub,
+            OSCARServiceConfig oscarConfig,
+            SubsystemDiagnosticsConfig diagConfig,
+            Path stateDir,
+            HostHealthStatusInspector hostInspector,
+            UpsStatusInspector upsInspector,
+            GatewayTlsCertInspector tlsInspector,
+            EquipmentDiagnosticAdvisorRegistry advisorRegistry,
+            Clock clock,
+            Logger logger,
+            SubsystemHealthBackfillWorker.ArchiveSource archiveSourceOverride
+    ) throws IOException {
         this.hub = hub;
         this.oscarConfig = oscarConfig;
         this.diagConfig = diagConfig != null ? diagConfig : new SubsystemDiagnosticsConfig();
@@ -511,10 +542,27 @@ public final class SubsystemHealthManager {
         this.store = new SubsystemHealthStore(stateDir, this.diagConfig.effectiveHotRingDays(), clock, this.logger);
         this.latestHostStatus = HostHealthStatus.unconfigured(clock.instant(), HostHealthStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
         this.latestUpsStatus = UpsStatus.unconfigured(clock.instant(), UpsStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
+        SubsystemHealthBackfillWorker.ArchiveSource effectiveSource = archiveSourceOverride != null
+                ? archiveSourceOverride
+                : SubsystemHealthBackfillWorker.createDefaultArchiveSource(hub, oscarConfig, clock, this.logger);
+        this.backfillWorker = new SubsystemHealthBackfillWorker(
+                this, this.store, this.diagConfig, effectiveSource, clock, this.logger);
     }
 
     public SubsystemHealthStore getStore() {
         return store;
+    }
+
+    public SubsystemHealthBackfillWorker getBackfillWorker() {
+        return backfillWorker;
+    }
+
+    public BackfillStatus getBackfillStatus() {
+        return backfillWorker.getStatusSnapshot();
+    }
+
+    public BackfillStatus controlBackfill(BackfillAction action) {
+        return backfillWorker.control(action);
     }
 
     public EquipmentDiagnosticAdvisorRegistry getAdvisorRegistry() {
@@ -545,10 +593,12 @@ public final class SubsystemHealthManager {
         long periodMin = Math.min(diagConfig.effectiveFlushIntervalMinutes(), diagConfig.effectiveEvaluationIntervalMinutes());
         exec.scheduleWithFixedDelay(this::safePeriodicTick, 1L, Math.max(1L, periodMin), TimeUnit.MINUTES);
         safePeriodicTick();
+        backfillWorker.startAutoIfEnabled();
     }
 
     public void requestStop() {
         stopRequested.set(true);
+        backfillWorker.requestStop();
         for (Flow.Subscription sub : subscriptions.values()) {
             try {
                 sub.cancel();
@@ -563,11 +613,14 @@ public final class SubsystemHealthManager {
     }
 
     public void awaitStop(long timeout, TimeUnit unit) {
+        long totalMs = Math.max(100L, unit.toMillis(Math.max(1L, timeout)));
+        long halfMs = Math.max(50L, totalMs / 2L);
+        backfillWorker.awaitStop(halfMs, TimeUnit.MILLISECONDS);
         ScheduledExecutorService exec = scheduler;
         scheduler = null;
         if (exec != null) {
             try {
-                if (!exec.awaitTermination(Math.max(1L, timeout), unit)) {
+                if (!exec.awaitTermination(halfMs, TimeUnit.MILLISECONDS)) {
                     exec.shutdownNow();
                 }
             } catch (InterruptedException e) {
@@ -594,6 +647,14 @@ public final class SubsystemHealthManager {
         } catch (Throwable t) {
             logger.warn("Periodic subsystem health evaluation tick failed: {}", t.getMessage());
         }
+    }
+
+    /**
+     * Triggers an immediate re-evaluation of Layer 1 + Layer 2 diagnostics from current rollups
+     * and seeded events (called periodically during and at the end of historical backfill).
+     */
+    public EvaluationResult evaluateNow() throws IOException {
+        return evaluateAndFlushNow();
     }
 
     /**
@@ -1964,6 +2025,81 @@ public final class SubsystemHealthManager {
         }
     }
 
+    /**
+     * Merges recent disconnect and tamper events recovered from historical Parquet backfill
+     * into the bounded in-memory queues (deduplicated by timestamp + lane UID) so correlated
+     * multi-lane dropouts and simultaneous power-loss tampers evaluate accurately right after backfill.
+     */
+    public void seedBackfilledEvents(
+            Collection<DisconnectEvent> disconnects,
+            Collection<TamperEvent> tampers
+    ) {
+        if (disconnects != null && !disconnects.isEmpty()) {
+            synchronized (recentDisconnects) {
+                Map<String, DisconnectEvent> merged = new LinkedHashMap<>();
+                for (DisconnectEvent ev : recentDisconnects) {
+                    if (ev != null) {
+                        merged.put(ev.epochMillis() + "|" + ev.laneUid(), ev);
+                    }
+                }
+                for (DisconnectEvent ev : disconnects) {
+                    if (ev != null) {
+                        merged.putIfAbsent(ev.epochMillis() + "|" + ev.laneUid(), ev);
+                    }
+                }
+                List<DisconnectEvent> sorted = new ArrayList<>(merged.values());
+                sorted.sort(java.util.Comparator.comparingLong(DisconnectEvent::epochMillis));
+                recentDisconnects.clear();
+                int start = Math.max(0, sorted.size() - MAX_RECENT_DISCONNECT_EVENTS);
+                for (int i = start; i < sorted.size(); i++) {
+                    recentDisconnects.addLast(sorted.get(i));
+                }
+            }
+        }
+        if (tampers != null && !tampers.isEmpty()) {
+            synchronized (recentTampers) {
+                Map<String, TamperEvent> merged = new LinkedHashMap<>();
+                for (TamperEvent ev : recentTampers) {
+                    if (ev != null) {
+                        merged.put(ev.epochMillis() + "|" + ev.laneUid(), ev);
+                    }
+                }
+                for (TamperEvent ev : tampers) {
+                    if (ev != null) {
+                        merged.putIfAbsent(ev.epochMillis() + "|" + ev.laneUid(), ev);
+                    }
+                }
+                List<TamperEvent> sorted = new ArrayList<>(merged.values());
+                sorted.sort(java.util.Comparator.comparingLong(TamperEvent::epochMillis));
+                recentTampers.clear();
+                int start = Math.max(0, sorted.size() - MAX_RECENT_TAMPER_EVENTS);
+                for (int i = start; i < sorted.size(); i++) {
+                    recentTampers.addLast(sorted.get(i));
+                }
+            }
+        }
+    }
+
+    Set<String> snapshotActiveLiveLaneHourKeys() {
+        Set<String> keys = new LinkedHashSet<>();
+        for (LiveLaneHourAccumulator acc : liveLaneHours.values()) {
+            synchronized (acc) {
+                keys.add(acc.laneUid + "|" + acc.bucketHourEpochSec);
+            }
+        }
+        return keys;
+    }
+
+    Set<String> snapshotActiveLiveMobileHourKeys() {
+        Set<String> keys = new LinkedHashSet<>();
+        for (LiveMobileHourAccumulator acc : liveMobileHours.values()) {
+            synchronized (acc) {
+                keys.add(acc.deviceUid + "|" + acc.bucketHourEpochSec);
+            }
+        }
+        return keys;
+    }
+
     // =========================================================================
     // REST API Payload Builders (Section 4 of v410-health-contract.md)
     // =========================================================================
@@ -2091,6 +2227,7 @@ public final class SubsystemHealthManager {
         payload.put("indicators", filteredIndicators);
         payload.put("serviceAnnotations", annotationMaps);
         payload.put("advisors", advisorRegistry.toDescriptorList());
+        payload.put("backfill", getBackfillStatus().toMap());
         return payload;
     }
 
@@ -2609,6 +2746,7 @@ public final class SubsystemHealthManager {
         m.put("activeIndicators", active);
         m.put("correlatedOutageGroupCount", eval.correlatedOutageGroups().size());
         m.put("mobileUnitCount", eval.mobileUnits().size());
+        m.put("backfill", getBackfillStatus().toMap());
         return m;
     }
 

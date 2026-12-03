@@ -15,6 +15,7 @@
 
 package com.botts.impl.service.oscar.diagnostics.health;
 
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillStatus;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
@@ -91,6 +92,7 @@ public final class SubsystemHealthStore {
     public static final String HOST_DIR_NAME = "host";
     public static final String INDICATORS_FILE_NAME = "indicators.v1.json";
     public static final String ANNOTATIONS_FILE_NAME = "annotations.v1.json";
+    public static final String BACKFILL_STATE_FILE_NAME = "backfill-state.v1.json";
     public static final String SHARD_EXT = ".ndjson.gz";
     public static final int MAX_ANNOTATIONS = 5_000;
     public static final int MAX_INDICATORS = 2_000;
@@ -117,16 +119,25 @@ public final class SubsystemHealthStore {
         List<ServiceAnnotation> annotations = new ArrayList<>();
     }
 
+    public static final class PersistedBackfillState {
+        public int schemaVersion = STATE_SCHEMA_VERSION;
+        public String updatedAt;
+        public BackfillStatus status = new BackfillStatus();
+        public Set<String> completedMonths = new java.util.LinkedHashSet<>();
+    }
+
     private final Path rootDir;
     private final Path lanesRollupDir;
     private final Path mobileRollupDir;
     private final Path hostRollupDir;
     private final Path indicatorsFile;
     private final Path annotationsFile;
+    private final Path backfillStateFile;
     private final int hotRingDays;
     private final Clock clock;
     private final Logger logger;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private final Object shardIoLock = new Object();
 
     // Hot RAM ring keyed by (laneUid -> sorted hourEpochSec -> rollup)
     private final Map<String, TreeMap<Long, LaneHourRollup>> hotLaneRollups = new LinkedHashMap<>();
@@ -157,6 +168,7 @@ public final class SubsystemHealthStore {
         this.hostRollupDir = rollups.resolve(HOST_DIR_NAME);
         this.indicatorsFile = rootDir.resolve(INDICATORS_FILE_NAME);
         this.annotationsFile = rootDir.resolve(ANNOTATIONS_FILE_NAME);
+        this.backfillStateFile = rootDir.resolve(BACKFILL_STATE_FILE_NAME);
 
         if (Files.isDirectory(rootDir, LinkOption.NOFOLLOW_LINKS)) {
             cleanupAbandonedPartials();
@@ -186,6 +198,10 @@ public final class SubsystemHealthStore {
 
     public Path annotationsFile() {
         return annotationsFile;
+    }
+
+    public Path backfillStateFile() {
+        return backfillStateFile;
     }
 
     public int hotRingDays() {
@@ -415,52 +431,548 @@ public final class SubsystemHealthStore {
             lock.writeLock().unlock();
         }
 
-        ensureDirectories();
+        synchronized (shardIoLock) {
+            ensureDirectories();
 
-        for (String month : laneMonthsToFlush) {
-            Map<String, LaneHourRollup> merged = new LinkedHashMap<>();
-            for (LaneHourRollup existing : readShard(lanesRollupDir, month, LaneHourRollup.class)) {
-                if (existing != null && existing.laneUid != null) {
-                    merged.put(existing.laneUid + "|" + existing.bucketHourEpochSec, existing);
+            for (String month : laneMonthsToFlush) {
+                Map<String, LaneHourRollup> merged = new LinkedHashMap<>();
+                for (LaneHourRollup existing : readShard(lanesRollupDir, month, LaneHourRollup.class)) {
+                    if (existing != null && existing.laneUid != null) {
+                        merged.put(existing.laneUid + "|" + existing.bucketHourEpochSec, existing);
+                    }
                 }
+                for (LaneHourRollup live : laneSnapshotsByMonth.getOrDefault(month, List.of())) {
+                    merged.put(live.laneUid + "|" + live.bucketHourEpochSec, live);
+                }
+                List<LaneHourRollup> sorted = new ArrayList<>(merged.values());
+                sorted.sort(Comparator.comparingLong((LaneHourRollup r) -> r.bucketHourEpochSec)
+                        .thenComparing(r -> r.laneUid != null ? r.laneUid : ""));
+                writeShardAtomically(lanesRollupDir, month, sorted);
             }
-            for (LaneHourRollup live : laneSnapshotsByMonth.getOrDefault(month, List.of())) {
-                merged.put(live.laneUid + "|" + live.bucketHourEpochSec, live);
+
+            for (String month : mobileMonthsToFlush) {
+                Map<String, MobileHourRollup> merged = new LinkedHashMap<>();
+                for (MobileHourRollup existing : readShard(mobileRollupDir, month, MobileHourRollup.class)) {
+                    if (existing != null && existing.deviceUid != null) {
+                        merged.put(existing.deviceUid + "|" + existing.bucketHourEpochSec, existing);
+                    }
+                }
+                for (MobileHourRollup live : mobileSnapshotsByMonth.getOrDefault(month, List.of())) {
+                    merged.put(live.deviceUid + "|" + live.bucketHourEpochSec, live);
+                }
+                List<MobileHourRollup> sorted = new ArrayList<>(merged.values());
+                sorted.sort(Comparator.comparingLong((MobileHourRollup r) -> r.bucketHourEpochSec)
+                        .thenComparing(r -> r.deviceUid != null ? r.deviceUid : ""));
+                writeShardAtomically(mobileRollupDir, month, sorted);
             }
-            List<LaneHourRollup> sorted = new ArrayList<>(merged.values());
-            sorted.sort(Comparator.comparingLong((LaneHourRollup r) -> r.bucketHourEpochSec)
-                    .thenComparing(r -> r.laneUid != null ? r.laneUid : ""));
-            writeShardAtomically(lanesRollupDir, month, sorted);
+
+            for (String month : hostMonthsToFlush) {
+                TreeMap<Long, HostHourRollup> merged = new TreeMap<>();
+                for (HostHourRollup existing : readShard(hostRollupDir, month, HostHourRollup.class)) {
+                    if (existing != null) {
+                        merged.put(existing.bucketHourEpochSec, existing);
+                    }
+                }
+                for (HostHourRollup live : hostSnapshotsByMonth.getOrDefault(month, List.of())) {
+                    merged.put(live.bucketHourEpochSec, live);
+                }
+                writeShardAtomically(hostRollupDir, month, merged.values());
+            }
+        }
+    }
+
+    /**
+     * Merges historically backfilled rollups for a single UTC calendar month ({@code YYYY-MM})
+     * into its compressed monthly {@code .ndjson.gz} shards and (when within the trailing hot ring)
+     * into bounded hot RAM, while strictly preserving any existing richer live-accumulated buckets.
+     *
+     * @return number of lane + mobile hourly rollup records merged for this month
+     */
+    public int mergeBackfilledMonthRollups(
+            String monthKey,
+            Collection<LaneHourRollup> backfilledLanes,
+            Collection<MobileHourRollup> backfilledMobiles,
+            boolean rebuildMode,
+            Set<String> activeLiveLaneHours,
+            Set<String> activeLiveMobileHours
+    ) throws IOException {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            throw new IllegalArgumentException("Invalid monthly shard key: " + monthKey);
+        }
+        boolean hasLanes = backfilledLanes != null && !backfilledLanes.isEmpty();
+        boolean hasMobiles = backfilledMobiles != null && !backfilledMobiles.isEmpty();
+        if (!hasLanes && !hasMobiles) {
+            return 0;
         }
 
-        for (String month : mobileMonthsToFlush) {
-            Map<String, MobileHourRollup> merged = new LinkedHashMap<>();
-            for (MobileHourRollup existing : readShard(mobileRollupDir, month, MobileHourRollup.class)) {
-                if (existing != null && existing.deviceUid != null) {
-                    merged.put(existing.deviceUid + "|" + existing.bucketHourEpochSec, existing);
-                }
-            }
-            for (MobileHourRollup live : mobileSnapshotsByMonth.getOrDefault(month, List.of())) {
-                merged.put(live.deviceUid + "|" + live.bucketHourEpochSec, live);
-            }
-            List<MobileHourRollup> sorted = new ArrayList<>(merged.values());
-            sorted.sort(Comparator.comparingLong((MobileHourRollup r) -> r.bucketHourEpochSec)
-                    .thenComparing(r -> r.deviceUid != null ? r.deviceUid : ""));
-            writeShardAtomically(mobileRollupDir, month, sorted);
-        }
+        int writtenCount = 0;
+        synchronized (shardIoLock) {
+            ensureDirectories();
 
-        for (String month : hostMonthsToFlush) {
-            TreeMap<Long, HostHourRollup> merged = new TreeMap<>();
-            for (HostHourRollup existing : readShard(hostRollupDir, month, HostHourRollup.class)) {
-                if (existing != null) {
-                    merged.put(existing.bucketHourEpochSec, existing);
+            // Snapshot any in-memory hot rollups for this month so live hours take precedence even before flush.
+            Map<String, LaneHourRollup> hotLanesForMonth = new LinkedHashMap<>();
+            Map<String, MobileHourRollup> hotMobilesForMonth = new LinkedHashMap<>();
+            lock.readLock().lock();
+            try {
+                if (hasLanes) {
+                    for (TreeMap<Long, LaneHourRollup> series : hotLaneRollups.values()) {
+                        for (LaneHourRollup r : series.values()) {
+                            if (r != null && r.laneUid != null && monthKey.equals(monthKey(r.bucketHourEpochSec))) {
+                                hotLanesForMonth.put(r.laneUid + "|" + r.bucketHourEpochSec, r);
+                            }
+                        }
+                    }
+                }
+                if (hasMobiles) {
+                    for (TreeMap<Long, MobileHourRollup> series : hotMobileRollups.values()) {
+                        for (MobileHourRollup r : series.values()) {
+                            if (r != null && r.deviceUid != null && monthKey.equals(monthKey(r.bucketHourEpochSec))) {
+                                hotMobilesForMonth.put(r.deviceUid + "|" + r.bucketHourEpochSec, r);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                lock.readLock().unlock();
+            }
+
+            List<LaneHourRollup> mergedLaneUpdatesForHot = new ArrayList<>();
+            if (hasLanes) {
+                Map<String, LaneHourRollup> merged = new LinkedHashMap<>();
+                for (LaneHourRollup existing : readShard(lanesRollupDir, monthKey, LaneHourRollup.class)) {
+                    if (existing != null && existing.laneUid != null) {
+                        merged.put(existing.laneUid + "|" + existing.bucketHourEpochSec, existing);
+                    }
+                }
+                merged.putAll(hotLanesForMonth);
+                for (LaneHourRollup cand : backfilledLanes) {
+                    if (cand == null || cand.laneUid == null || cand.laneUid.isBlank()) {
+                        continue;
+                    }
+                    if (!monthKey.equals(monthKey(cand.bucketHourEpochSec))) {
+                        continue;
+                    }
+                    if (cand.bucketHourUtc == null || cand.bucketHourUtc.isBlank()) {
+                        cand.bucketHourUtc = SubsystemHealthModels.hourIso(cand.bucketHourEpochSec);
+                    }
+                    String key = cand.laneUid + "|" + cand.bucketHourEpochSec;
+                    LaneHourRollup existing = merged.get(key);
+                    boolean liveProtected = activeLiveLaneHours != null && activeLiveLaneHours.contains(key);
+                    LaneHourRollup resolved = mergeLaneRollupPreservingLive(existing, cand, rebuildMode && !liveProtected);
+                    merged.put(key, resolved);
+                    mergedLaneUpdatesForHot.add(resolved);
+                    writtenCount++;
+                }
+                List<LaneHourRollup> sorted = new ArrayList<>(merged.values());
+                sorted.sort(Comparator.comparingLong((LaneHourRollup r) -> r.bucketHourEpochSec)
+                        .thenComparing(r -> r.laneUid != null ? r.laneUid : ""));
+                writeShardAtomically(lanesRollupDir, monthKey, sorted);
+            }
+
+            List<MobileHourRollup> mergedMobileUpdatesForHot = new ArrayList<>();
+            if (hasMobiles) {
+                Map<String, MobileHourRollup> merged = new LinkedHashMap<>();
+                for (MobileHourRollup existing : readShard(mobileRollupDir, monthKey, MobileHourRollup.class)) {
+                    if (existing != null && existing.deviceUid != null) {
+                        merged.put(existing.deviceUid + "|" + existing.bucketHourEpochSec, existing);
+                    }
+                }
+                merged.putAll(hotMobilesForMonth);
+                for (MobileHourRollup cand : backfilledMobiles) {
+                    if (cand == null || cand.deviceUid == null || cand.deviceUid.isBlank()) {
+                        continue;
+                    }
+                    if (!monthKey.equals(monthKey(cand.bucketHourEpochSec))) {
+                        continue;
+                    }
+                    if (cand.bucketHourUtc == null || cand.bucketHourUtc.isBlank()) {
+                        cand.bucketHourUtc = SubsystemHealthModels.hourIso(cand.bucketHourEpochSec);
+                    }
+                    String key = cand.deviceUid + "|" + cand.bucketHourEpochSec;
+                    MobileHourRollup existing = merged.get(key);
+                    boolean liveProtected = activeLiveMobileHours != null && activeLiveMobileHours.contains(key);
+                    MobileHourRollup resolved = mergeMobileRollupPreservingLive(existing, cand, rebuildMode && !liveProtected);
+                    merged.put(key, resolved);
+                    mergedMobileUpdatesForHot.add(resolved);
+                    writtenCount++;
+                }
+                List<MobileHourRollup> sorted = new ArrayList<>(merged.values());
+                sorted.sort(Comparator.comparingLong((MobileHourRollup r) -> r.bucketHourEpochSec)
+                        .thenComparing(r -> r.deviceUid != null ? r.deviceUid : ""));
+                writeShardAtomically(mobileRollupDir, monthKey, sorted);
+            }
+
+            // Refresh bounded hot RAM ring for hours within hotRingDays without clobbering concurrent live updates.
+            long hotCutoff = hotRingCutoffEpochSec(clock.instant());
+            lock.writeLock().lock();
+            try {
+                for (LaneHourRollup r : mergedLaneUpdatesForHot) {
+                    if (r.bucketHourEpochSec >= hotCutoff) {
+                        TreeMap<Long, LaneHourRollup> series = hotLaneRollups.computeIfAbsent(r.laneUid, k -> new TreeMap<>());
+                        LaneHourRollup cur = series.get(r.bucketHourEpochSec);
+                        String key = r.laneUid + "|" + r.bucketHourEpochSec;
+                        boolean liveProtected = activeLiveLaneHours != null && activeLiveLaneHours.contains(key);
+                        series.put(r.bucketHourEpochSec, mergeLaneRollupPreservingLive(cur, r, rebuildMode && !liveProtected));
+                    }
+                }
+                for (MobileHourRollup r : mergedMobileUpdatesForHot) {
+                    if (r.bucketHourEpochSec >= hotCutoff) {
+                        TreeMap<Long, MobileHourRollup> series = hotMobileRollups.computeIfAbsent(r.deviceUid, k -> new TreeMap<>());
+                        MobileHourRollup cur = series.get(r.bucketHourEpochSec);
+                        String key = r.deviceUid + "|" + r.bucketHourEpochSec;
+                        boolean liveProtected = activeLiveMobileHours != null && activeLiveMobileHours.contains(key);
+                        series.put(r.bucketHourEpochSec, mergeMobileRollupPreservingLive(cur, r, rebuildMode && !liveProtected));
+                    }
+                }
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+        return writtenCount;
+    }
+
+    /**
+     * Loads the atomic backfill checkpoint file ({@code backfill-state.v1.json}), or returns {@code null}
+     * if no checkpoint exists yet.
+     */
+    public PersistedBackfillState loadBackfillState() {
+        String raw = readBoundedRegularFileUtf8(backfillStateFile, MAX_STATE_FILE_BYTES);
+        if (raw == null) {
+            return null;
+        }
+        try {
+            PersistedBackfillState parsed = GSON.fromJson(raw, PersistedBackfillState.class);
+            if (parsed != null) {
+                if (parsed.status == null) {
+                    parsed.status = new BackfillStatus();
+                }
+                if (parsed.completedMonths == null) {
+                    parsed.completedMonths = new java.util.LinkedHashSet<>();
+                }
+                return parsed;
+            }
+        } catch (Exception e) {
+            logger.warn("Ignoring unreadable subsystem health backfill state file {}: {}", backfillStateFile, e.getMessage());
+        }
+        return null;
+    }
+
+    /**
+     * Atomically persists the backfill worker progress and completed calendar months set to
+     * {@code backfill-state.v1.json} with {@code 0600} permissions and {@code ATOMIC_MOVE}.
+     */
+    public void saveBackfillState(BackfillStatus status, Collection<String> completedMonths) throws IOException {
+        PersistedBackfillState payload = new PersistedBackfillState();
+        payload.schemaVersion = STATE_SCHEMA_VERSION;
+        payload.updatedAt = clock.instant().toString();
+        payload.status = status != null ? status.copy() : new BackfillStatus();
+        payload.completedMonths = new java.util.LinkedHashSet<>();
+        if (completedMonths != null) {
+            for (String m : completedMonths) {
+                if (m != null && SHARD_KEY_PATTERN.matcher(m).matches()) {
+                    payload.completedMonths.add(m);
                 }
             }
-            for (HostHourRollup live : hostSnapshotsByMonth.getOrDefault(month, List.of())) {
-                merged.put(live.bucketHourEpochSec, live);
-            }
-            writeShardAtomically(hostRollupDir, month, merged.values());
         }
+        synchronized (shardIoLock) {
+            writeJsonAtomically(backfillStateFile, payload);
+        }
+    }
+
+    static LaneHourRollup mergeLaneRollupPreservingLive(
+            LaneHourRollup existing,
+            LaneHourRollup backfilled,
+            boolean allowRebuildReplace
+    ) {
+        if (existing == null) {
+            return backfilled;
+        }
+        if (backfilled == null) {
+            return existing;
+        }
+        // Even during rebuild, never clobber an existing bucket that has strictly richer sample depth.
+        boolean preferExisting = !allowRebuildReplace
+                || laneRichnessScore(existing) > laneRichnessScore(backfilled);
+        LaneHourRollup primary = preferExisting ? existing : backfilled;
+        LaneHourRollup secondary = preferExisting ? backfilled : existing;
+
+        LaneHourRollup out = copyLaneRollup(primary);
+        if (isBlank(out.bucketHourUtc)) out.bucketHourUtc = secondary.bucketHourUtc;
+        if (isBlank(out.laneLabel) || out.laneLabel.equals(out.laneUid)) {
+            if (!isBlank(secondary.laneLabel)) out.laneLabel = secondary.laneLabel;
+        }
+        if (isBlank(out.equipmentFamily) || "GENERIC_RPM".equals(out.equipmentFamily)) {
+            if (!isBlank(secondary.equipmentFamily)) out.equipmentFamily = secondary.equipmentFamily;
+        }
+        if (isBlank(out.driverModel) && !isBlank(secondary.driverModel)) out.driverModel = secondary.driverModel;
+        if (isBlank(out.operationalView) && !isBlank(secondary.operationalView)) out.operationalView = secondary.operationalView;
+
+        if (out.gammaSampleCount <= 0L && secondary.gammaSampleCount > 0L) {
+            out.gammaSampleCount = secondary.gammaSampleCount;
+            out.gammaBgMean = secondary.gammaBgMean;
+            out.gammaBgP50 = secondary.gammaBgP50;
+            out.gammaBgP95 = secondary.gammaBgP95;
+            out.gammaBgMin = secondary.gammaBgMin;
+            out.gammaBgMax = secondary.gammaBgMax;
+            out.gammaBgVariance = secondary.gammaBgVariance;
+            out.gammaFanoRatio = secondary.gammaFanoRatio;
+        }
+        if (out.gammaChannelMeans == null && secondary.gammaChannelMeans != null) {
+            out.gammaChannelMeans = secondary.gammaChannelMeans.clone();
+            out.gammaChannelMin = secondary.gammaChannelMin != null ? secondary.gammaChannelMin.clone() : null;
+            out.gammaChannelMax = secondary.gammaChannelMax != null ? secondary.gammaChannelMax.clone() : null;
+            out.gammaChannelFano = secondary.gammaChannelFano != null ? secondary.gammaChannelFano.clone() : null;
+            out.gammaChannelBidirectionalSpikes = secondary.gammaChannelBidirectionalSpikes != null
+                    ? secondary.gammaChannelBidirectionalSpikes.clone() : null;
+        }
+        if (out.neutronSampleCount <= 0L && secondary.neutronSampleCount > 0L) {
+            out.neutronSampleCount = secondary.neutronSampleCount;
+            out.neutronBgMean = secondary.neutronBgMean;
+            out.neutronBgP50 = secondary.neutronBgP50;
+            out.neutronBgP95 = secondary.neutronBgP95;
+            out.neutronBgMax = secondary.neutronBgMax;
+            out.neutronBgVariance = secondary.neutronBgVariance;
+            out.neutronFanoRatio = secondary.neutronFanoRatio;
+        }
+        if (out.neutronChannelMeans == null && secondary.neutronChannelMeans != null) {
+            out.neutronChannelMeans = secondary.neutronChannelMeans.clone();
+            out.neutronChannelMax = secondary.neutronChannelMax != null ? secondary.neutronChannelMax.clone() : null;
+            out.neutronChannelSpikes = secondary.neutronChannelSpikes != null ? secondary.neutronChannelSpikes.clone() : null;
+        }
+        if (out.gammaHighCount == 0) out.gammaHighCount = secondary.gammaHighCount;
+        if (out.gammaLowCount == 0) out.gammaLowCount = secondary.gammaLowCount;
+        if (out.neutronHighCount == 0) out.neutronHighCount = secondary.neutronHighCount;
+        if (out.gammaHighQuickRecoveryCount == 0) out.gammaHighQuickRecoveryCount = secondary.gammaHighQuickRecoveryCount;
+        if (out.subThresholdGammaAlarmCount == 0) out.subThresholdGammaAlarmCount = secondary.subThresholdGammaAlarmCount;
+        if (out.bgSuppressionDipCount == 0) out.bgSuppressionDipCount = secondary.bgSuppressionDipCount;
+        if (out.masterOnlyGammaInducedNeutronAlarms == 0) {
+            out.masterOnlyGammaInducedNeutronAlarms = secondary.masterOnlyGammaInducedNeutronAlarms;
+        }
+        if (out.occupancyCount == 0 && secondary.occupancyCount > 0) {
+            out.occupancyCount = secondary.occupancyCount;
+            out.gammaAlarmCount = secondary.gammaAlarmCount;
+            out.neutronAlarmCount = secondary.neutronAlarmCount;
+            out.gammaAndNeutronAlarmCount = secondary.gammaAndNeutronAlarmCount;
+            out.ghostOccupancyLt1s = secondary.ghostOccupancyLt1s;
+        }
+        if (out.speedSampleCount == 0 && out.speedMissingOrZero == 0 && out.speedArtifactGt100Count == 0) {
+            out.speedSampleCount = secondary.speedSampleCount;
+            out.speedMissingOrZero = secondary.speedMissingOrZero;
+            out.speedArtifactGt100Count = secondary.speedArtifactGt100Count;
+            out.speedModeKph = secondary.speedModeKph;
+        } else if (out.speedModeKph == null && secondary.speedModeKph != null) {
+            out.speedModeKph = secondary.speedModeKph;
+        }
+        if (out.tamperTransitionCount == 0 && out.tamperActiveSeconds == 0) {
+            out.tamperTransitionCount = secondary.tamperTransitionCount;
+            out.tamperActiveSeconds = secondary.tamperActiveSeconds;
+            out.tamperMedianDwellSec = secondary.tamperMedianDwellSec;
+            out.tamperToOfflineMinutes = secondary.tamperToOfflineMinutes;
+        } else if (out.tamperToOfflineMinutes == null && secondary.tamperToOfflineMinutes != null) {
+            out.tamperToOfflineMinutes = secondary.tamperToOfflineMinutes;
+        }
+        if (out.unexpectedPowerCycleCount == 0) out.unexpectedPowerCycleCount = secondary.unexpectedPowerCycleCount;
+        if (out.setupConfigChangeCount == 0) out.setupConfigChangeCount = secondary.setupConfigChangeCount;
+        if (out.detectorDisabledMaskChanged == 0) out.detectorDisabledMaskChanged = secondary.detectorDisabledMaskChanged;
+        if (isBlank(out.latestDetectorMask)) out.latestDetectorMask = secondary.latestDetectorMask;
+        if (isBlank(out.setupChangeSummary)) out.setupChangeSummary = secondary.setupChangeSummary;
+        if (out.controllerClockSkewMinutes == null) out.controllerClockSkewMinutes = secondary.controllerClockSkewMinutes;
+
+        if (out.rpmDisconnectCount == 0 && out.rpmOfflineSeconds == 0) {
+            out.rpmDisconnectCount = secondary.rpmDisconnectCount;
+            out.rpmOfflineSeconds = secondary.rpmOfflineSeconds;
+        }
+        if (out.cameraDisconnectCount == 0 && out.cameraOfflineSeconds == 0) {
+            out.cameraDisconnectCount = secondary.cameraDisconnectCount;
+            out.cameraOfflineSeconds = secondary.cameraOfflineSeconds;
+        }
+        if (out.nightLowLumaPct == null) out.nightLowLumaPct = secondary.nightLowLumaPct;
+        if (out.ocrAttemptCount == 0 && secondary.ocrAttemptCount > 0) {
+            out.ocrAttemptCount = secondary.ocrAttemptCount;
+            out.ocrSuccessCount = secondary.ocrSuccessCount;
+            out.ocrConfidenceP50 = secondary.ocrConfidenceP50;
+        }
+        if (out.webrelayErrorCount == 0) out.webrelayErrorCount = secondary.webrelayErrorCount;
+        if ((out.faultTicks == null || out.faultTicks.isEmpty())
+                && secondary.faultTicks != null && !secondary.faultTicks.isEmpty()) {
+            out.faultTicks = new ArrayList<>(secondary.faultTicks);
+        }
+        return out;
+    }
+
+    static MobileHourRollup mergeMobileRollupPreservingLive(
+            MobileHourRollup existing,
+            MobileHourRollup backfilled,
+            boolean allowRebuildReplace
+    ) {
+        if (existing == null) {
+            return backfilled;
+        }
+        if (backfilled == null) {
+            return existing;
+        }
+        boolean preferExisting = !allowRebuildReplace
+                || mobileRichnessScore(existing) > mobileRichnessScore(backfilled);
+        MobileHourRollup primary = preferExisting ? existing : backfilled;
+        MobileHourRollup secondary = preferExisting ? backfilled : existing;
+
+        MobileHourRollup out = copyMobileRollup(primary);
+        if (isBlank(out.bucketHourUtc)) out.bucketHourUtc = secondary.bucketHourUtc;
+        if (isBlank(out.label) || out.label.equals(out.deviceUid)) {
+            if (!isBlank(secondary.label)) out.label = secondary.label;
+        }
+        if (isBlank(out.deviceModel)) out.deviceModel = secondary.deviceModel;
+        if (isBlank(out.firmwareVersion) || "unknown".equalsIgnoreCase(out.firmwareVersion)) {
+            if (!isBlank(secondary.firmwareVersion)) out.firmwareVersion = secondary.firmwareVersion;
+        }
+        if (isBlank(out.equipmentFamily)) out.equipmentFamily = secondary.equipmentFamily;
+        if (out.batteryChargeMinPct == null) out.batteryChargeMinPct = secondary.batteryChargeMinPct;
+        if (out.batteryChargeMaxPct == null) out.batteryChargeMaxPct = secondary.batteryChargeMaxPct;
+        if (out.estimatedFullRuntimeMin == null) out.estimatedFullRuntimeMin = secondary.estimatedFullRuntimeMin;
+        if (out.coldStartStabP50Sec == null) out.coldStartStabP50Sec = secondary.coldStartStabP50Sec;
+        if (out.coldStartStabP95Sec == null) out.coldStartStabP95Sec = secondary.coldStartStabP95Sec;
+        if (out.stabilizationLockLossCount == 0) out.stabilizationLockLossCount = secondary.stabilizationLockLossCount;
+        if (out.k40PeakDriftPct == null) out.k40PeakDriftPct = secondary.k40PeakDriftPct;
+        if (out.energyResolutionFwhmPct == null) out.energyResolutionFwhmPct = secondary.energyResolutionFwhmPct;
+        if (out.rtcClockSkewMaxSec == null) out.rtcClockSkewMaxSec = secondary.rtcClockSkewMaxSec;
+        if (out.gpsFixSamples == 0 && secondary.gpsFixSamples > 0) {
+            out.gpsFixSamples = secondary.gpsFixSamples;
+            out.gpsFixLostSamples = secondary.gpsFixLostSamples;
+        }
+        if (out.disconnectCount == 0 && out.offlineSeconds == 0) {
+            out.disconnectCount = secondary.disconnectCount;
+            out.offlineSeconds = secondary.offlineSeconds;
+        }
+        return out;
+    }
+
+    private static long laneRichnessScore(LaneHourRollup r) {
+        if (r == null) return 0L;
+        return Math.max(0L, r.gammaSampleCount)
+                + Math.max(0L, r.neutronSampleCount)
+                + (Math.max(0L, r.occupancyCount) * 10L)
+                + (Math.max(0L, r.tamperTransitionCount) * 10L)
+                + (Math.max(0L, r.ocrAttemptCount) * 5L)
+                + (Math.max(0L, r.rpmDisconnectCount) * 5L)
+                + (Math.max(0L, r.cameraDisconnectCount) * 5L)
+                + (Math.max(0L, r.setupConfigChangeCount) * 5L)
+                + (Math.max(0L, r.unexpectedPowerCycleCount) * 5L)
+                + (r.nightLowLumaPct != null ? 10L : 0L)
+                + (Math.max(0L, r.webrelayErrorCount) * 5L);
+    }
+
+    private static long mobileRichnessScore(MobileHourRollup r) {
+        if (r == null) return 0L;
+        long score = Math.max(0L, r.gpsFixSamples) + (Math.max(0L, r.disconnectCount) * 5L)
+                + (Math.max(0L, r.stabilizationLockLossCount) * 5L);
+        if (r.batteryChargeMinPct != null) score += 10L;
+        if (r.estimatedFullRuntimeMin != null) score += 10L;
+        if (r.coldStartStabP50Sec != null) score += 10L;
+        if (r.k40PeakDriftPct != null) score += 10L;
+        if (r.energyResolutionFwhmPct != null) score += 10L;
+        if (r.rtcClockSkewMaxSec != null) score += 10L;
+        return score;
+    }
+
+    private static LaneHourRollup copyLaneRollup(LaneHourRollup s) {
+        LaneHourRollup c = new LaneHourRollup();
+        c.bucketHourEpochSec = s.bucketHourEpochSec;
+        c.bucketHourUtc = s.bucketHourUtc;
+        c.laneUid = s.laneUid;
+        c.laneLabel = s.laneLabel;
+        c.equipmentFamily = s.equipmentFamily;
+        c.driverModel = s.driverModel;
+        c.operationalView = s.operationalView;
+        c.gammaSampleCount = s.gammaSampleCount;
+        c.gammaBgMean = s.gammaBgMean;
+        c.gammaBgP50 = s.gammaBgP50;
+        c.gammaBgP95 = s.gammaBgP95;
+        c.gammaBgMin = s.gammaBgMin;
+        c.gammaBgMax = s.gammaBgMax;
+        c.gammaBgVariance = s.gammaBgVariance;
+        c.gammaFanoRatio = s.gammaFanoRatio;
+        c.gammaChannelMeans = s.gammaChannelMeans != null ? s.gammaChannelMeans.clone() : null;
+        c.gammaChannelMin = s.gammaChannelMin != null ? s.gammaChannelMin.clone() : null;
+        c.gammaChannelMax = s.gammaChannelMax != null ? s.gammaChannelMax.clone() : null;
+        c.gammaChannelFano = s.gammaChannelFano != null ? s.gammaChannelFano.clone() : null;
+        c.gammaChannelBidirectionalSpikes = s.gammaChannelBidirectionalSpikes != null
+                ? s.gammaChannelBidirectionalSpikes.clone() : null;
+        c.neutronSampleCount = s.neutronSampleCount;
+        c.neutronBgMean = s.neutronBgMean;
+        c.neutronBgP50 = s.neutronBgP50;
+        c.neutronBgP95 = s.neutronBgP95;
+        c.neutronBgMax = s.neutronBgMax;
+        c.neutronBgVariance = s.neutronBgVariance;
+        c.neutronFanoRatio = s.neutronFanoRatio;
+        c.neutronChannelMeans = s.neutronChannelMeans != null ? s.neutronChannelMeans.clone() : null;
+        c.neutronChannelMax = s.neutronChannelMax != null ? s.neutronChannelMax.clone() : null;
+        c.neutronChannelSpikes = s.neutronChannelSpikes != null ? s.neutronChannelSpikes.clone() : null;
+        c.gammaHighCount = s.gammaHighCount;
+        c.gammaLowCount = s.gammaLowCount;
+        c.neutronHighCount = s.neutronHighCount;
+        c.gammaHighQuickRecoveryCount = s.gammaHighQuickRecoveryCount;
+        c.subThresholdGammaAlarmCount = s.subThresholdGammaAlarmCount;
+        c.bgSuppressionDipCount = s.bgSuppressionDipCount;
+        c.masterOnlyGammaInducedNeutronAlarms = s.masterOnlyGammaInducedNeutronAlarms;
+        c.occupancyCount = s.occupancyCount;
+        c.gammaAlarmCount = s.gammaAlarmCount;
+        c.neutronAlarmCount = s.neutronAlarmCount;
+        c.gammaAndNeutronAlarmCount = s.gammaAndNeutronAlarmCount;
+        c.ghostOccupancyLt1s = s.ghostOccupancyLt1s;
+        c.speedSampleCount = s.speedSampleCount;
+        c.speedMissingOrZero = s.speedMissingOrZero;
+        c.speedArtifactGt100Count = s.speedArtifactGt100Count;
+        c.speedModeKph = s.speedModeKph;
+        c.tamperTransitionCount = s.tamperTransitionCount;
+        c.tamperActiveSeconds = s.tamperActiveSeconds;
+        c.tamperMedianDwellSec = s.tamperMedianDwellSec;
+        c.tamperToOfflineMinutes = s.tamperToOfflineMinutes;
+        c.unexpectedPowerCycleCount = s.unexpectedPowerCycleCount;
+        c.setupConfigChangeCount = s.setupConfigChangeCount;
+        c.detectorDisabledMaskChanged = s.detectorDisabledMaskChanged;
+        c.latestDetectorMask = s.latestDetectorMask;
+        c.setupChangeSummary = s.setupChangeSummary;
+        c.controllerClockSkewMinutes = s.controllerClockSkewMinutes;
+        c.rpmDisconnectCount = s.rpmDisconnectCount;
+        c.rpmOfflineSeconds = s.rpmOfflineSeconds;
+        c.cameraDisconnectCount = s.cameraDisconnectCount;
+        c.cameraOfflineSeconds = s.cameraOfflineSeconds;
+        c.nightLowLumaPct = s.nightLowLumaPct;
+        c.ocrAttemptCount = s.ocrAttemptCount;
+        c.ocrSuccessCount = s.ocrSuccessCount;
+        c.ocrConfidenceP50 = s.ocrConfidenceP50;
+        c.webrelayErrorCount = s.webrelayErrorCount;
+        c.faultTicks = s.faultTicks != null ? new ArrayList<>(s.faultTicks) : null;
+        return c;
+    }
+
+    private static MobileHourRollup copyMobileRollup(MobileHourRollup s) {
+        MobileHourRollup c = new MobileHourRollup();
+        c.bucketHourEpochSec = s.bucketHourEpochSec;
+        c.bucketHourUtc = s.bucketHourUtc;
+        c.deviceUid = s.deviceUid;
+        c.label = s.label;
+        c.deviceModel = s.deviceModel;
+        c.firmwareVersion = s.firmwareVersion;
+        c.equipmentFamily = s.equipmentFamily;
+        c.batteryChargeMinPct = s.batteryChargeMinPct;
+        c.batteryChargeMaxPct = s.batteryChargeMaxPct;
+        c.estimatedFullRuntimeMin = s.estimatedFullRuntimeMin;
+        c.coldStartStabP50Sec = s.coldStartStabP50Sec;
+        c.coldStartStabP95Sec = s.coldStartStabP95Sec;
+        c.stabilizationLockLossCount = s.stabilizationLockLossCount;
+        c.k40PeakDriftPct = s.k40PeakDriftPct;
+        c.energyResolutionFwhmPct = s.energyResolutionFwhmPct;
+        c.rtcClockSkewMaxSec = s.rtcClockSkewMaxSec;
+        c.gpsFixSamples = s.gpsFixSamples;
+        c.gpsFixLostSamples = s.gpsFixLostSamples;
+        c.disconnectCount = s.disconnectCount;
+        c.offlineSeconds = s.offlineSeconds;
+        return c;
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isBlank();
     }
 
     /**

@@ -762,6 +762,113 @@ public final class SubsystemHealthModels {
         }
     }
 
+    public enum BackfillState {
+        IDLE,
+        RUNNING,
+        PAUSED,
+        COMPLETED,
+        FAILED,
+        DISABLED
+    }
+
+    public enum BackfillAction {
+        START,
+        PAUSE,
+        RESUME,
+        REBUILD;
+
+        public static BackfillAction parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                throw new IllegalArgumentException("Backfill action is required (start, pause, resume, rebuild)");
+            }
+            String norm = raw.trim().toUpperCase(Locale.ROOT);
+            for (BackfillAction a : values()) {
+                if (a.name().equals(norm)) {
+                    return a;
+                }
+            }
+            throw new IllegalArgumentException("Invalid backfill action '" + raw + "' (expected start, pause, resume, or rebuild)");
+        }
+    }
+
+    /**
+     * Progress and checkpoint summary for the bounded, newest-first historical rollup backfill worker,
+     * surfaced on {@code GET /sensorhub/oscar/diagnostics/subsystems} and returned by
+     * {@code POST /sensorhub/oscar/diagnostics/backfill}.
+     */
+    public static final class BackfillStatus {
+        public String state = BackfillState.IDLE.name();
+        public boolean enabled = true;
+        public boolean newestFirst = true;
+        public String currentMonth;
+        public String oldestArchiveMonth;
+        public String newestArchiveMonth;
+        public int monthsCompleted;
+        public int monthsTotal;
+        public double percentComplete;
+        public long observationsScanned;
+        public long rollupsWritten;
+        public String startedAt;
+        public String updatedAt;
+        public String completedAt;
+        public String lastError;
+
+        public BackfillStatus() {
+        }
+
+        public static double computePercentComplete(String state, int monthsCompleted, int monthsTotal) {
+            if (monthsTotal > 0) {
+                int clampedDone = Math.max(0, Math.min(monthsCompleted, monthsTotal));
+                return round1((100.0 * clampedDone) / (double) monthsTotal);
+            }
+            return BackfillState.COMPLETED.name().equals(state) ? 100.0 : 0.0;
+        }
+
+        public void refreshPercentComplete() {
+            this.percentComplete = computePercentComplete(this.state, this.monthsCompleted, this.monthsTotal);
+        }
+
+        public BackfillStatus copy() {
+            BackfillStatus c = new BackfillStatus();
+            c.state = this.state;
+            c.enabled = this.enabled;
+            c.newestFirst = this.newestFirst;
+            c.currentMonth = this.currentMonth;
+            c.oldestArchiveMonth = this.oldestArchiveMonth;
+            c.newestArchiveMonth = this.newestArchiveMonth;
+            c.monthsCompleted = this.monthsCompleted;
+            c.monthsTotal = this.monthsTotal;
+            c.percentComplete = computePercentComplete(this.state, this.monthsCompleted, this.monthsTotal);
+            c.observationsScanned = this.observationsScanned;
+            c.rollupsWritten = this.rollupsWritten;
+            c.startedAt = this.startedAt;
+            c.updatedAt = this.updatedAt;
+            c.completedAt = this.completedAt;
+            c.lastError = this.lastError;
+            return c;
+        }
+
+        public Map<String, Object> toMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("state", state != null ? state : BackfillState.IDLE.name());
+            m.put("enabled", enabled);
+            m.put("newestFirst", newestFirst);
+            m.put("currentMonth", currentMonth);
+            m.put("oldestArchiveMonth", oldestArchiveMonth);
+            m.put("newestArchiveMonth", newestArchiveMonth);
+            m.put("monthsCompleted", Math.max(0, monthsCompleted));
+            m.put("monthsTotal", Math.max(0, monthsTotal));
+            m.put("percentComplete", computePercentComplete(state, monthsCompleted, monthsTotal));
+            m.put("observationsScanned", Math.max(0L, observationsScanned));
+            m.put("rollupsWritten", Math.max(0L, rollupsWritten));
+            m.put("startedAt", startedAt);
+            m.put("updatedAt", updatedAt);
+            m.put("completedAt", completedAt);
+            m.put("lastError", lastError);
+            return m;
+        }
+    }
+
     public static double round1(double v) {
         return Double.isFinite(v) ? Math.round(v * 10.0) / 10.0 : 0.0;
     }
