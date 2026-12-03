@@ -313,6 +313,10 @@ public class SubsystemHealthDetectorsAndRearmTest {
         DiagnosticIndicator corona = findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-ncorona");
         assertNotNull(corona);
         assertTrue(corona.referenceTags.contains("PMFX"));
+        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-RM01"));
+        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-CM04"));
+        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-CM29"));
+        assertTrue(corona.referenceTags.contains("DET-RPM-RAP-CM32"));
 
         DiagnosticIndicator rf = findDtc(res, DtcCode.DIAG_RF_GAMMA_NEUTRON, "lane-ncorona");
         assertNotNull(rf);
@@ -332,6 +336,26 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertNotNull(occ);
         assertTrue(occ.observedText.contains("22 kph"));
         assertTrue(occ.observedText.contains("gamma alarm rate"));
+        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM14"));
+        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM11"));
+        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM17"));
+        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM15"));
+        assertTrue(occ.referenceTags.contains("DET-RPM-RAP-CM16"));
+
+        // Verify Rapiscan Rev 4.0 pointers for tamper chatter (CM31) and comm/network drops (CM12/CM09/CM38)
+        EquipmentProfile rapProfile = new EquipmentProfile("RAPISCAN_RPM", "RapiscanSensor", "VM-250", "NETWORK", "lane-1", "Lane01");
+        AdvisorGuidance rapTamper = REGISTRY.advise(new DiagnosticContext(
+                DtcCode.DIAG_TAMPER_FLAP.code(), DtcCode.DIAG_TAMPER_FLAP.domain(), Severity.ADVISORY,
+                DtcCode.DIAG_TAMPER_FLAP.subsystemType(), rapProfile, "Tamper chatter", Map.of()));
+        assertTrue(rapTamper.referenceTags().contains("DET-RPM-RAP-CM31"));
+
+        AdvisorGuidance rapNet = REGISTRY.advise(new DiagnosticContext(
+                DtcCode.DIAG_NET_CORRELATED_DROP.code(), DtcCode.DIAG_NET_CORRELATED_DROP.domain(), Severity.MAINTENANCE,
+                DtcCode.DIAG_NET_CORRELATED_DROP.subsystemType(), rapProfile, "Portal comms drops", Map.of()));
+        assertEquals("rapiscan-rpm", rapNet.advisorId());
+        assertTrue(rapNet.referenceTags().contains("DET-RPM-RAP-CM12"));
+        assertTrue(rapNet.referenceTags().contains("DET-RPM-RAP-CM09"));
+        assertTrue(rapNet.referenceTags().contains("DET-RPM-RAP-CM38"));
 
         DiagnosticIndicator cam = findDtc(res, DtcCode.DIAG_CAM_OPTICS_OCR, "lane-occ");
         assertNotNull(cam);

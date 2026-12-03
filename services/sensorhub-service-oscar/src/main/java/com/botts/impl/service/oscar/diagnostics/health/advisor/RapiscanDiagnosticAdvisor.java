@@ -153,28 +153,28 @@ public final class RapiscanDiagnosticAdvisor implements EquipmentDiagnosticAdvis
                     List.of(
                             "Possible failing VD-580 high-voltage divider or HHV-448/458 HV supply",
                             "Possible loose, corroded, or moisture-compromised cabling/connectors on the SCA-774 board",
-                            "Possible condensation inside the RPM housing due to exhausted cabinet desiccant"
+                            "Possible condensation inside the RPM housing due to exhausted cabinet desiccant or worn door gaskets"
                     ),
                     List.of(
                             "Inspect the VD-580 voltage divider, HHV-448/458 HV module, and SCA-774 signal/HV cabling and connectors for intermittent shorts.",
-                            "Inspect the cabinet interior for condensation and replace saturated desiccant packs (DET-RPM-RAP-RM01)."
+                            "Inspect the cabinet interior for condensation, replace saturated desiccant packs (DET-RPM-RAP-RM01), and verify door gasket seals (DET-RPM-RAP-CM32)."
                     ),
                     ctx.stringMetric("channelDetail", "Bidirectional channel spikes or abnormal Fano ratio observed on gamma channel(s)."),
-                    List.of("VD-580", "HHV-448", "HHV-458", "SCA-774", "DET-RPM-RAP-RM01")
+                    List.of("VD-580", "HHV-448", "HHV-458", "SCA-774", "DET-RPM-RAP-RM01", "DET-RPM-RAP-CM32")
             ));
             case DIAG_GAMMA_SUPPRESSION -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
                     "Depressed background updates lower the effective gamma alarm threshold, which can generate unnecessary nuisance alarms as vehicles exit.",
                     List.of(
                             "Possible vehicle queuing or nearby traffic crowding the portal while unoccupied ('Hold-In' boundary)",
-                            "Possible ultrasonic or radar occupancy sensor mounted too high to detect flatbeds or low-profile vehicles"
+                            "Possible occupancy sensor (Banner IR, ultrasonic/radar, or pedestrian IXIO-DT1 / BEA Wizard G3) mounted too high or misaligned for low-profile traffic"
                     ),
                     List.of(
-                            "Inspect ultrasonic/radar occupancy sensor mounting height and alignment for flatbed or low-profile traffic.",
-                            "Review traffic flow controls (drop arms, stop lines, speed bumps, or turnstiles) to prevent vehicles from lingering inside the detector field of view."
+                            "Inspect occupancy sensor mounting height, alignment, and field of view (Banner IR: DET-RPM-RAP-CM14; pedestrian IXIO-DT1 / BEA Wizard G3: DET-RPM-RAP-CM15 / DET-RPM-RAP-CM16).",
+                            "Review traffic flow controls (drop arms, stop lines, speed bumps, or turnstiles) to prevent vehicles or pedestrians from lingering inside the detector field of view."
                     ),
                     "Correlated background suppression dips paired with sub-threshold gamma alarms indicate background updating during partial shielding.",
-                    List.of("BACKGROUND-SUPPRESSION", "HOLD-IN", "TRAFFIC-CONTROL")
+                    List.of("BACKGROUND-SUPPRESSION", "HOLD-IN", "DET-RPM-RAP-CM14", "DET-RPM-RAP-CM15", "DET-RPM-RAP-CM16")
             ));
             case DIAG_GAMMA_HIGH_REPEAT -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
@@ -182,30 +182,30 @@ public final class RapiscanDiagnosticAdvisor implements EquipmentDiagnosticAdvis
                     List.of(
                             "Possible adjacent X-ray / Non-Intrusive Inspection (NII) cargo scanner scatter",
                             "Possible strong nearby medical or industrial radioactive source passing near the lane",
-                            "Possible intermittent SC-770 or SCA-774 electronics noise if uncorrelated with external sources"
+                            "Possible intermittent SC-770, SC-771, ThetaController, or SCA-774 electronics noise if uncorrelated with external sources"
                     ),
                     List.of(
                             "Verify whether adjacent X-ray/NII cargo scanners or medical/industrial shipments operate during the clustered shift hours.",
-                            "If no external source is present, inspect SC-770 / SCA-774 electronics and verify Gamma High fault threshold margin."
+                            "If no external source is present, inspect SC-770 / SC-771 (DET-RPM-RAP-CM09), ThetaController (DET-RPM-RAP-CM38), and SCA-774 electronics and verify Gamma High fault threshold margin."
                     ),
                     ctx.stringMetric("shiftDetail", "Review shift-hour clustering to separate external NII scatter from electronics faults."),
-                    List.of("GAMMA-HIGH", "SC-770", "SCA-774", "EXTERNAL-SOURCE")
+                    List.of("GAMMA-HIGH", "SC-770", "SC-771", "SCA-774", "DET-RPM-RAP-CM09", "DET-RPM-RAP-CM38")
             ));
             case DIAG_NEUTRON_CORONA -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
                     "High-voltage corona discharges can elevate neutron background and trigger false neutron alarms that require secondary inspection.",
                     List.of(
                             "Possible moisture or early-morning condensation inside the RPM cabinet causing HV corona discharge",
-                            "Possible unsealed bottom cable conduit entry allowing humid air infiltration as the cabinet cools",
-                            "Possible degradation of PMFX / corona-inhibiting HV coating or exhausted desiccant"
+                            "Possible unsealed bottom cable conduit entry or worn door gasket allowing humid air infiltration as the cabinet cools",
+                            "Possible neutron HV surface contamination, PMFX degradation, or exhausted cabinet desiccant"
                     ),
                     List.of(
-                            "Inspect and replace cabinet desiccant packs (DET-RPM-RAP-RM01) and check for moisture or condensation.",
-                            "Verify bottom cable conduit entries and door gaskets are sealed against overnight humidity intrusion.",
-                            "Inspect neutron HV connections, PMFX hardware, and corona-inhibiting coating during maintenance."
+                            "Inspect and replace cabinet desiccant packs (DET-RPM-RAP-RM01) and check for interior condensation.",
+                            "Verify bottom cable conduit entries and replace degraded cabinet door gaskets (DET-RPM-RAP-CM32) to seal out overnight humidity.",
+                            "Perform neutron detector contaminant removal (DET-RPM-RAP-CM29) and inspect neutron HV connections and PMFX hardware (DET-RPM-RAP-CM04)."
                     ),
                     ctx.stringMetric("channelDetail", "Check early-morning (~04:00-08:00) anti-phase peaks or single-channel neutron spikes."),
-                    List.of("DET-RPM-RAP-RM01", "PMFX", "HV-CORONA")
+                    List.of("DET-RPM-RAP-RM01", "DET-RPM-RAP-CM04", "DET-RPM-RAP-CM29", "DET-RPM-RAP-CM32", "PMFX", "HV-CORONA")
             ));
             case DIAG_NEUTRON_DRIFT -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
@@ -257,11 +257,11 @@ public final class RapiscanDiagnosticAdvisor implements EquipmentDiagnosticAdvis
                             "Possible wind vibration on an unlatched door or intermittent tamper loop wiring"
                     ),
                     List.of(
-                            "Inspect cabinet door latches, tamper microswitch plunger alignment, and wiring continuity.",
+                            "Inspect cabinet door latches, tamper microswitch alignment, and wiring continuity (DET-RPM-RAP-CM31: Tamper Switch Alignment, Replacement, and Repair).",
                             "Verify single-lane chatter is distinct from site-wide AC power-loss tamper events."
                     ),
                     "High-frequency short-dwell (<30s) tamper transitions isolated to a single portal lane.",
-                    List.of("TAMPER-SWITCH", "CABINET-DOOR")
+                    List.of("DET-RPM-RAP-CM31", "TAMPER-SWITCH", "CABINET-DOOR")
             ));
             case DIAG_POWER_LOSS_TAMPER -> Optional.of(new AdvisorGuidance(
                     ADVISOR_ID,
@@ -280,9 +280,13 @@ public final class RapiscanDiagnosticAdvisor implements EquipmentDiagnosticAdvis
             case DIAG_OCC_SPEED_ANOMALY -> {
                 List<String> causes = new ArrayList<>();
                 List<String> checks = new ArrayList<>();
+                List<String> tags = new ArrayList<>(List.of("IR-BREAK-BEAM", "MDQ-8KPH", "NSIGMA"));
                 if (ctx.flag("missingSpeed")) {
-                    causes.add("Possible misalignment or failure of one of the two IR break-beam occupancy/speed sensors, or sensor mounted too high for smaller vehicles");
-                    checks.add("Inspect both IR break-beam photo-eye sensors and reflectors for alignment, fouling, and mounting height (speed reports '<none>' when one beam fails).");
+                    causes.add("Possible misalignment or failure of one of the two Banner IR break-beam sensors, sticky Nano Controller relay, or RS232-to-RS485 converter fault (VM/TM lanes)");
+                    checks.add("Inspect both Banner IR photo-eye sensors and reflectors (DET-RPM-RAP-CM14), verify Nano Controller I1/I2 & OUT LEDs (DET-RPM-RAP-CM11), and check the RS232-to-RS485 converter (DET-RPM-RAP-CM17) for missing ('<none>') speed messages.");
+                    tags.add("DET-RPM-RAP-CM14");
+                    tags.add("DET-RPM-RAP-CM11");
+                    tags.add("DET-RPM-RAP-CM17");
                 }
                 if (ctx.flag("highModalSpeed")) {
                     causes.add("Vehicle transit speeds frequently exceed twice the 8 kph program target (>16 kph), reducing MDQ detection sensitivity");
@@ -293,14 +297,18 @@ public final class RapiscanDiagnosticAdvisor implements EquipmentDiagnosticAdvis
                     checks.add("Review gamma alarm rate (>3% operational threshold), background stability, and nSigma configuration with site radiation safety staff.");
                 }
                 if (ctx.flag("ghostOccupancy")) {
-                    causes.add("Possible flickering IR occupancy beam, foliage/debris, or glare causing <1s ghost occupancies");
-                    checks.add("Inspect occupancy IR beam optics, reflectors, and ambient glare/debris in the lane.");
+                    causes.add("Possible flickering Banner IR beam, sticky Nano Controller relay, or misaligned pedestrian IXIO-DT1 / BEA Wizard G3 field of view causing <1s ghost occupancies");
+                    checks.add("Inspect Banner IR optics/reflectors (DET-RPM-RAP-CM14) and Nano Controller (DET-RPM-RAP-CM11) on vehicle/train portals, or IXIO-DT1 / BEA Wizard G3 occupancy sensor alignment (DET-RPM-RAP-CM15 / DET-RPM-RAP-CM16) on pedestrian portals.");
+                    if (!tags.contains("DET-RPM-RAP-CM14")) tags.add("DET-RPM-RAP-CM14");
+                    if (!tags.contains("DET-RPM-RAP-CM11")) tags.add("DET-RPM-RAP-CM11");
+                    tags.add("DET-RPM-RAP-CM15");
+                    tags.add("DET-RPM-RAP-CM16");
                 }
                 if (causes.isEmpty()) {
-                    causes.add("Possible occupancy sensor misalignment or lane traffic speed variation");
+                    causes.add("Possible occupancy sensor (Banner IR or IXIO-DT1 / BEA Wizard G3) misalignment or lane traffic speed variation");
                 }
                 if (checks.isEmpty()) {
-                    checks.add("Verify occupancy IR sensors, vehicle speed compliance (target 8 kph), and gamma alarm threshold configuration.");
+                    checks.add("Verify Banner IR (DET-RPM-RAP-CM14) / Nano Controller (DET-RPM-RAP-CM11) or pedestrian IXIO-DT1 / BEA Wizard G3 (DET-RPM-RAP-CM15 / DET-RPM-RAP-CM16) occupancy sensors, vehicle speed compliance (target 8 kph), and gamma alarm threshold configuration.");
                 }
                 yield Optional.of(new AdvisorGuidance(
                         ADVISOR_ID,
@@ -308,9 +316,23 @@ public final class RapiscanDiagnosticAdvisor implements EquipmentDiagnosticAdvis
                         causes,
                         checks,
                         "Speed mode calculation excludes >100 kph photo-beam window artifacts.",
-                        List.of("IR-BREAK-BEAM", "MDQ-8KPH", "NSIGMA")
+                        tags
                 ));
             }
+            case DIAG_NET_CORRELATED_DROP -> Optional.of(new AdvisorGuidance(
+                    ADVISOR_ID,
+                    "Intermittent portal communications drops interrupt live screening telemetry and alarm delivery to OSCAR.",
+                    List.of(
+                            "Possible shared Ethernet switch, fiber uplink, or Ethernet-to-Fiber Media Converter fault",
+                            "Possible SC-771 controller board or ThetaController communications fault if isolated to one portal"
+                    ),
+                    List.of(
+                            "Inspect shared Ethernet switch ports, fiber uplinks, and the Ethernet-to-Fiber Media Converter (DET-RPM-RAP-CM12) before servicing individual portals.",
+                            "If isolated to a single lane, verify SC-771 controller board (DET-RPM-RAP-CM09) or ThetaController (DET-RPM-RAP-CM38) link status and power."
+                    ),
+                    "Check correlated multi-lane dropout timestamps first to separate shared fiber/switch faults from single-portal controller issues.",
+                    List.of("DET-RPM-RAP-CM12", "DET-RPM-RAP-CM09", "DET-RPM-RAP-CM38", "SC-771", "THETA-CONTROLLER")
+            ));
             default -> Optional.empty();
         };
     }
