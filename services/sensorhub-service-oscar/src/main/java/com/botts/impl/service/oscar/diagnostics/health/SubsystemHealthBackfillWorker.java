@@ -40,12 +40,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -78,11 +81,13 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Bounded, resumable, newest-first historical rollup backfill worker for OSCAR v4.1.0
@@ -260,6 +265,13 @@ public final class SubsystemHealthBackfillWorker {
     private final List<String> processedMonthOrder = Collections.synchronizedList(new ArrayList<>());
     private final AtomicLong gammaExcursionPassCount = new AtomicLong(0L);
     private final AtomicLong shortWindowSecondPassCount = new AtomicLong(0L);
+    private final AtomicLong stagedBatchCount = new AtomicLong(0L);
+    private volatile Boolean archiveMountIs9p;
+    private volatile boolean forceLocalBatchStagingForTesting = false;
+
+    private static final String LOCAL_STAGE_DIR_NAME = ".backfill-9p-stage";
+    private static final int STAGE_READ_BUFFER_BYTES = 16 * 1024;
+    private static final int MAX_STAGE_COPY_ATTEMPTS = 3;
 
     public SubsystemHealthBackfillWorker(
             SubsystemHealthManager manager,
@@ -275,6 +287,7 @@ public final class SubsystemHealthBackfillWorker {
         this.archiveSource = Objects.requireNonNull(archiveSource, "archiveSource");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.logger = logger != null ? logger : LoggerFactory.getLogger(SubsystemHealthBackfillWorker.class);
+        cleanupStaleStageDirQuietly();
         restoreCheckpointOnInit();
     }
 
@@ -305,9 +318,11 @@ public final class SubsystemHealthBackfillWorker {
                     status.currentMonth = null;
                 } else if (BackfillState.PAUSED.name().equals(status.state)) {
                     pauseRequested = true;
-                } else if (BackfillState.RUNNING.name().equals(status.state)) {
-                    // Interrupted mid-run on prior JVM shutdown; mark IDLE until startAutoIfEnabled schedules resume.
+                } else if (BackfillState.RUNNING.name().equals(status.state)
+                        || BackfillState.FAILED.name().equals(status.state)) {
+                    // Interrupted mid-run or transient failure prior to restart; resume from saved completedMonths.
                     status.state = BackfillState.IDLE.name();
+                    status.lastError = null;
                 }
                 status.refreshPercentComplete();
             } else {
@@ -499,6 +514,14 @@ public final class SubsystemHealthBackfillWorker {
 
     long getShortWindowSecondPassCount() {
         return shortWindowSecondPassCount.get();
+    }
+
+    long getStagedBatchCount() {
+        return stagedBatchCount.get();
+    }
+
+    void setForceLocalBatchStagingForTesting(boolean enabled) {
+        this.forceLocalBatchStagingForTesting = enabled;
     }
 
     Set<String> getCompletedMonthsSnapshot() {
@@ -913,23 +936,43 @@ public final class SubsystemHealthBackfillWorker {
 
             boolean batchDone = false;
             int busyAttempts = 0;
+            boolean useLocalStaging = shouldStageBatchLocally(batchFiles);
             while (!batchDone) {
                 if (shouldPauseOrStop()) {
                     return null;
                 }
-                try (DuckDbSessionHandle session = DuckDbSessionCoordinator.openReadOnly(archiveSource.tieredArchiveConfig())) {
-                    processParquetBatch(session, batchFiles, monthStart, monthEnd,
-                            runShortWindowSecondPasses, idBuckets, streams, acc);
-                    batchDone = true;
-                } catch (SQLTransientException busy) {
-                    busyAttempts++;
-                    if (busyAttempts >= MAX_BUSY_RETRIES_PER_BATCH) {
-                        throw busy;
+                Path batchStageDir = null;
+                List<Path> effectiveBatchFiles = batchFiles;
+                try {
+                    if (useLocalStaging) {
+                        batchStageDir = createBatchStageDir();
+                        effectiveBatchFiles = stageBatchFilesLocally(batchFiles, batchStageDir);
+                        stagedBatchCount.incrementAndGet();
                     }
-                    long backoffMs = Math.min(5_000L, Math.max(500L, pauseMs * 2L) * busyAttempts);
-                    if (!sleepInterruptibly(backoffMs)) {
-                        return null;
+                    try (DuckDbSessionHandle session = DuckDbSessionCoordinator.openReadOnly(archiveSource.tieredArchiveConfig())) {
+                        processParquetBatch(session, effectiveBatchFiles, monthStart, monthEnd,
+                                runShortWindowSecondPasses, idBuckets, streams, acc);
+                        batchDone = true;
+                    } catch (SQLTransientException busy) {
+                        busyAttempts++;
+                        if (busyAttempts >= MAX_BUSY_RETRIES_PER_BATCH) {
+                            throw busy;
+                        }
+                        long backoffMs = Math.min(5_000L, Math.max(500L, pauseMs * 2L) * busyAttempts);
+                        if (!sleepInterruptibly(backoffMs)) {
+                            return null;
+                        }
+                    } catch (SQLException err) {
+                        if (!useLocalStaging && isTransientReadMemoryError(err) && canStageToLocalDisk()) {
+                            logger.info("Subsystem health backfill detected WSL2/9p read memory error; switching to 16 KiB local batch staging");
+                            archiveMountIs9p = Boolean.TRUE;
+                            useLocalStaging = true;
+                            continue;
+                        }
+                        throw err;
                     }
+                } finally {
+                    deleteDirectoryQuietly(batchStageDir);
                 }
             }
 
@@ -1027,6 +1070,171 @@ public final class SubsystemHealthBackfillWorker {
             return Math.max(0L, Files.size(path));
         } catch (IOException ignored) {
             return 0L;
+        }
+    }
+
+    // =========================================================================
+    // WSL 2 / 9p ENOMEM-Safe Bounded Local Batch Staging (<= 16 MiB transient)
+    // =========================================================================
+    static boolean is9pFileSystemType(String fsType) {
+        if (fsType == null) {
+            return false;
+        }
+        String normalized = fsType.trim().toLowerCase(Locale.ROOT);
+        return "9p".equals(normalized) || "v9fs".equals(normalized) || "drvfs".equals(normalized);
+    }
+
+    static boolean isVolatileMemoryFileSystemType(String fsType) {
+        if (fsType == null) {
+            return false;
+        }
+        String normalized = fsType.trim().toLowerCase(Locale.ROOT);
+        return "tmpfs".equals(normalized) || "ramfs".equals(normalized);
+    }
+
+    static boolean isPathOn9pMount(Path path) {
+        if (path == null) {
+            return false;
+        }
+        try {
+            return is9pFileSystemType(Files.getFileStore(path).type());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean isTransientReadMemoryError(Throwable error) {
+        int depth = 0;
+        for (Throwable cur = error; cur != null && depth < 16; cur = cur.getCause(), depth++) {
+            String msg = cur.getMessage();
+            if (msg == null) {
+                continue;
+            }
+            String lower = msg.toLowerCase(Locale.ROOT);
+            if (lower.contains("cannot allocate memory")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Path localStageRoot() {
+        return store.rootDir().resolve(LOCAL_STAGE_DIR_NAME);
+    }
+
+    private boolean canStageToLocalDisk() {
+        Path root = store.rootDir();
+        if (root == null) {
+            return false;
+        }
+        if (forceLocalBatchStagingForTesting) {
+            return true;
+        }
+        try {
+            String fsType = Files.getFileStore(root).type();
+            return !is9pFileSystemType(fsType) && !isVolatileMemoryFileSystemType(fsType);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private boolean shouldStageBatchLocally(List<Path> batchFiles) {
+        if (batchFiles == null || batchFiles.isEmpty()) {
+            return false;
+        }
+        if (forceLocalBatchStagingForTesting) {
+            return true;
+        }
+        Boolean cached = archiveMountIs9p;
+        if (cached == null) {
+            boolean detected = false;
+            for (Path p : batchFiles) {
+                if (p != null && Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
+                    detected = isPathOn9pMount(p);
+                    break;
+                }
+            }
+            archiveMountIs9p = detected;
+            cached = detected;
+        }
+        return Boolean.TRUE.equals(cached) && canStageToLocalDisk();
+    }
+
+    private Path createBatchStageDir() throws IOException {
+        Path root = localStageRoot();
+        Files.createDirectories(root);
+        Path dir = root.resolve("batch-" + UUID.randomUUID());
+        Files.createDirectories(dir);
+        return dir;
+    }
+
+    private List<Path> stageBatchFilesLocally(List<Path> sourceFiles, Path stageDir) throws IOException {
+        List<Path> staged = new ArrayList<>(sourceFiles.size());
+        byte[] buffer = new byte[STAGE_READ_BUFFER_BYTES];
+        for (int i = 0; i < sourceFiles.size(); i++) {
+            if (shouldPauseOrStop()) {
+                throw new IOException("Backfill staging interrupted by pause/stop");
+            }
+            Path src = sourceFiles.get(i);
+            Path dst = stageDir.resolve(String.format(Locale.ROOT, "f%04d.parquet", i));
+            copyWithSmallBufferRetry(src, dst, buffer);
+            staged.add(dst);
+        }
+        return staged;
+    }
+
+    private void copyWithSmallBufferRetry(Path src, Path dst, byte[] buffer) throws IOException {
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= MAX_STAGE_COPY_ATTEMPTS; attempt++) {
+            try (InputStream in = Files.newInputStream(src, LinkOption.NOFOLLOW_LINKS);
+                 OutputStream out = Files.newOutputStream(
+                         dst,
+                         StandardOpenOption.CREATE,
+                         StandardOpenOption.TRUNCATE_EXISTING,
+                         StandardOpenOption.WRITE,
+                         LinkOption.NOFOLLOW_LINKS)) {
+                int read;
+                while ((read = in.read(buffer)) >= 0) {
+                    if (read > 0) {
+                        out.write(buffer, 0, read);
+                    }
+                }
+                return;
+            } catch (IOException err) {
+                lastError = err;
+                try {
+                    Files.deleteIfExists(dst);
+                } catch (IOException ignored) {
+                }
+                if (attempt >= MAX_STAGE_COPY_ATTEMPTS || !isTransientReadMemoryError(err)) {
+                    throw err;
+                }
+                if (!sleepInterruptibly(250L * attempt)) {
+                    throw err;
+                }
+            }
+        }
+        if (lastError != null) {
+            throw lastError;
+        }
+    }
+
+    private void cleanupStaleStageDirQuietly() {
+        deleteDirectoryQuietly(localStageRoot());
+    }
+
+    private static void deleteDirectoryQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException ignored) {
         }
     }
 

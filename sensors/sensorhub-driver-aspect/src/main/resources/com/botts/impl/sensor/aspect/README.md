@@ -35,4 +35,4 @@ This driver feeds OSCAR's Predictive Subsystem Health pipeline (`SubsystemHealth
 
 - **Consumed outputs:** `gammaCounts`, `neutronCounts`, `occupancy`, `speed` (`>100 kph` window artifacts excluded), `dailyFile`, and `connectionStatus`.
 - **Default Layer 2 advisor:** `aspect-rpm-advisor` (`ASPECT_RPM` family).
-- **Extending rules or hardware guidance:** See [SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md](../../docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md) for the complete SWE field/unit contract, built-in Layer 1 `SubsystemAssessmentRule` catalog, and `ServiceLoader` templates for custom rules and `EquipmentDiagnosticAdvisor` plugins.
+- **Extending rules or hardware guidance:** See [SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md) for the complete SWE field/unit contract, built-in Layer 1 `SubsystemAssessmentRule` catalog, and `ServiceLoader` templates for custom rules and `EquipmentDiagnosticAdvisor` plugins.

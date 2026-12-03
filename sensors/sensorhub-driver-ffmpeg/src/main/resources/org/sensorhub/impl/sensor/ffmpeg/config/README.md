@@ -28,4 +28,4 @@ When attached to a `LaneSystem`, `FFMPEGSensorBase` feeds OSCAR's Predictive Sub
 
 - **Consumed outputs:** `connectionStatus` (`isConnected` transitions and cumulative offline duration in 24h) alongside optional nighttime low-luminance ratios (`nightLowLumaPct`) and paired lane `vehicleOcr` confidence trends.
 - **Default Layer 2 advisor:** `camera-ocr-advisor` (`CAMERA_RTSP` family).
-- **Extending rules or hardware guidance:** See [SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md](../../docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md) for the complete SWE field contract, built-in Layer 1 `SubsystemAssessmentRule` catalog, and `ServiceLoader` templates for custom rules and `EquipmentDiagnosticAdvisor` plugins.
+- **Extending rules or hardware guidance:** See [SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md) for the complete SWE field contract, built-in Layer 1 `SubsystemAssessmentRule` catalog, and `ServiceLoader` templates for custom rules and `EquipmentDiagnosticAdvisor` plugins.

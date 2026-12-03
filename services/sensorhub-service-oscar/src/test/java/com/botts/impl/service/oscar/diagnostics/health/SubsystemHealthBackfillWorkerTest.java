@@ -1093,6 +1093,92 @@ public class SubsystemHealthBackfillWorkerTest {
     }
 
     @Test
+    public void localBatchStagingForWsl2NinePCleansTempFilesAndRecoversFromFailedState() throws Exception {
+        assertTrue(SubsystemHealthBackfillWorker.is9pFileSystemType("9p"));
+        assertTrue(SubsystemHealthBackfillWorker.is9pFileSystemType("drvfs"));
+        assertTrue(SubsystemHealthBackfillWorker.is9pFileSystemType("v9fs"));
+        assertFalse(SubsystemHealthBackfillWorker.is9pFileSystemType("ext4"));
+        assertFalse(SubsystemHealthBackfillWorker.is9pFileSystemType("zfs"));
+        assertTrue(SubsystemHealthBackfillWorker.isTransientReadMemoryError(
+                new java.sql.SQLException("IO Error: Could not read from file \"/var/lib/oscar/archive/test.parquet\": Cannot allocate memory")));
+        assertFalse(SubsystemHealthBackfillWorker.isTransientReadMemoryError(
+                new java.sql.SQLException("Syntax Error: unexpected token")));
+
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path pqRoot = tempFolder.newFolder("ninep-pq").toPath();
+        Path stateDir = tempFolder.newFolder("ninep-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-ninep");
+
+        String uid = "urn:osh:system:lane:ninep-01";
+        Map<Long, StreamDescriptor> streams = Map.of(
+                9001L, new StreamDescriptor(9001L, "gammaCounts", TargetType.LANE_RPM,
+                        uid, "NineP01", "RAPISCAN_RPM", "Rapiscan", "", "1.0")
+        );
+        Map<String, List<RawObsRow>> rowsByMonth = new LinkedHashMap<>();
+        Instant hr = Instant.parse("2026-12-02T10:00:00Z");
+        for (int s = 0; s < 20; s++) {
+            Instant t = hr.plusSeconds(s * 10L);
+            addRow(rowsByMonth, 9001L, t, gammaJson(t, "Background", 1200, 300, 300, 300, 300));
+        }
+        DirectoryParquetArchiveSource source = new DirectoryParquetArchiveSource(
+                streams, writeParquetFilesByMonth(pqRoot, rowsByMonth));
+
+        // Seed a persisted FAILED checkpoint + stale staged directory to prove automatic startup recovery & cleanup
+        SubsystemHealthStore seedStore = new SubsystemHealthStore(stateDir, 30, clock, LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class));
+        BackfillStatus failed = new BackfillStatus();
+        failed.state = BackfillState.FAILED.name();
+        failed.enabled = true;
+        failed.newestFirst = true;
+        failed.lastError = "IO Error: Cannot allocate memory";
+        seedStore.saveBackfillState(failed, Set.of());
+        Path staleDir = seedStore.rootDir().resolve(".backfill-9p-stage").resolve("stale-batch");
+        Files.createDirectories(staleDir);
+        Files.writeString(staleDir.resolve("leftover.parquet"), "stale", StandardCharsets.UTF_8);
+
+        SubsystemDiagnosticsConfig cfg = new SubsystemDiagnosticsConfig();
+        cfg.backfillInitialDelaySeconds = 0;
+        cfg.backfillInterBatchPauseMs = 0;
+
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfg, stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                source
+        );
+
+        // Startup must clear stale staged files and reset FAILED -> IDLE for automatic retry
+        assertFalse("Stale staged file must be cleaned up on init", Files.exists(staleDir));
+        assertEquals(BackfillState.IDLE.name(), mgr.getBackfillStatus().state);
+        assertNull(mgr.getBackfillStatus().lastError);
+
+        // Force 16 KiB local batch staging and verify identical rollups + zero leftover staged files
+        mgr.getBackfillWorker().setForceLocalBatchStagingForTesting(true);
+        BackfillStatus done = mgr.getBackfillWorker().runPassSynchronously(false);
+        assertEquals(BackfillState.COMPLETED.name(), done.state);
+        assertEquals(1L, mgr.getBackfillWorker().getStagedBatchCount());
+        assertEquals(1, done.monthsCompleted);
+
+        Path stageRoot = mgr.getStore().rootDir().resolve(".backfill-9p-stage");
+        if (Files.exists(stageRoot)) {
+            try (var children = Files.list(stageRoot)) {
+                assertEquals("Per-batch staged directories must be deleted in finally", 0L, children.count());
+            }
+        }
+
+        List<LaneHourRollup> rollups = mgr.getStore().queryLaneRollups(
+                hr.getEpochSecond() - 3600L, hr.getEpochSecond() + 3600L, uid).get(uid);
+        assertNotNull(rollups);
+        assertEquals(1, rollups.size());
+        assertEquals(20L, rollups.get(0).gammaSampleCount);
+        assertEquals(1200.0, rollups.get(0).gammaBgMean, 0.01);
+    }
+
+    @Test
     public void occupancyCounterResetsFilterScrambledOutOfOrderStreamsAndNormalLightTrafficDawnArrivals() throws Exception {
         Instant now = Instant.parse("2026-12-03T18:00:00Z");
         Clock clock = Clock.fixed(now, ZoneOffset.UTC);
