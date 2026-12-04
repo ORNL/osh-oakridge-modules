@@ -54,14 +54,29 @@ import java.util.Set;
  */
 public final class SubsystemAssessmentRegistry {
 
+    public static final Set<String> BUILTIN_RULE_IDS = buildBuiltinRuleIds();
+
     private final List<SubsystemAssessmentRule> rules;
     private final Map<String, SubsystemAssessmentRule> rulesById;
+    private final Set<String> extensionRuleIds;
+
+    private static Set<String> buildBuiltinRuleIds() {
+        Set<String> ids = new LinkedHashSet<>();
+        for (SubsystemAssessmentRule r : BuiltinSubsystemAssessmentRules.createAll()) {
+            ids.add(r.ruleId().trim());
+        }
+        return Collections.unmodifiableSet(ids);
+    }
 
     public SubsystemAssessmentRegistry() {
-        this(defaultRules(SubsystemAssessmentRegistry.class.getClassLoader()));
+        this(defaultRules(SubsystemAssessmentRegistry.class.getClassLoader()), Set.of());
     }
 
     public SubsystemAssessmentRegistry(List<SubsystemAssessmentRule> customRules) {
+        this(customRules, Set.of());
+    }
+
+    public SubsystemAssessmentRegistry(List<SubsystemAssessmentRule> customRules, Set<String> extensionRuleIds) {
         Map<String, SubsystemAssessmentRule> byId = new LinkedHashMap<>();
         if (customRules != null) {
             for (SubsystemAssessmentRule rule : customRules) {
@@ -80,6 +95,52 @@ public final class SubsystemAssessmentRegistry {
             indexed.put(r.ruleId().trim(), r);
         }
         this.rulesById = Collections.unmodifiableMap(indexed);
+        if (extensionRuleIds == null || extensionRuleIds.isEmpty()) {
+            this.extensionRuleIds = Set.of();
+        } else {
+            Set<String> ext = new LinkedHashSet<>();
+            for (String id : extensionRuleIds) {
+                if (id != null && !id.isBlank()) {
+                    ext.add(id.trim());
+                }
+            }
+            this.extensionRuleIds = Collections.unmodifiableSet(ext);
+        }
+    }
+
+    /**
+     * Builds a registry combining OSCAR's default rules (19 built-in + classpath SPI rules)
+     * with custom runtime-extension {@link SubsystemAssessmentRule} instances, marking those
+     * uploaded rules explicitly as {@code builtIn = false}, {@code source = "extension"}.
+     */
+    public static SubsystemAssessmentRegistry withExtensionRules(List<SubsystemAssessmentRule> extensionRules) {
+        List<SubsystemAssessmentRule> combined = new ArrayList<>(
+                defaultRules(SubsystemAssessmentRegistry.class.getClassLoader()));
+        Set<String> extIds = new LinkedHashSet<>();
+        if (extensionRules != null) {
+            for (SubsystemAssessmentRule r : extensionRules) {
+                if (isValidRule(r)) {
+                    combined.add(r);
+                    extIds.add(r.ruleId().trim());
+                }
+            }
+        }
+        return new SubsystemAssessmentRegistry(combined, extIds);
+    }
+
+    public SubsystemAssessmentRule findRuleById(String ruleId) {
+        if (ruleId == null || ruleId.isBlank()) {
+            return null;
+        }
+        return rulesById.get(ruleId.trim());
+    }
+
+    public boolean isBuiltinRule(SubsystemAssessmentRule rule) {
+        if (rule == null || rule.ruleId() == null) {
+            return false;
+        }
+        String id = rule.ruleId().trim();
+        return !extensionRuleIds.contains(id) && id.startsWith(BuiltinSubsystemAssessmentRules.BUILTIN_PREFIX);
     }
 
     /**
@@ -420,7 +481,7 @@ public final class SubsystemAssessmentRegistry {
         List<Map<String, Object>> out = new ArrayList<>(rules.size());
         for (SubsystemAssessmentRule rule : rules) {
             boolean enabled = !disabled.contains(rule.ruleId().trim().toLowerCase(Locale.ROOT));
-            boolean builtin = rule.ruleId().startsWith(BuiltinSubsystemAssessmentRules.BUILTIN_PREFIX);
+            boolean builtin = isBuiltinRule(rule);
 
             List<Map<String, Object>> paramMaps = new ArrayList<>();
             List<RuleParameterDescriptor> descriptors = rule.parameterDescriptors();
@@ -442,6 +503,7 @@ public final class SubsystemAssessmentRegistry {
             m.put("subsystemType", rule.targetDtc().subsystemType().name());
             m.put("priority", rule.priority());
             m.put("builtIn", builtin);
+            m.put("source", builtin ? "builtin" : "extension");
             m.put("enabled", enabled);
             m.put("supportedFamilies", rule.supportedFamilies() != null ? rule.supportedFamilies() : List.of("*"));
             m.put("parameters", paramMaps);
@@ -472,7 +534,7 @@ public final class SubsystemAssessmentRegistry {
             } else {
                 enabledCount++;
             }
-            if (!rule.ruleId().startsWith(BuiltinSubsystemAssessmentRules.BUILTIN_PREFIX)) {
+            if (!isBuiltinRule(rule)) {
                 externalCount++;
             }
             List<RuleParameterDescriptor> descriptors = rule.parameterDescriptors();

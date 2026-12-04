@@ -211,6 +211,10 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
             java.nio.file.Path stateDir = java.nio.file.Path.of(System.getProperty("oscar.state.dir", "."))
                     .toAbsolutePath().normalize();
             subsystemHealthManager = new SubsystemHealthManager(getParentHub(), config, stateDir, getLogger());
+            if (runtimeExtensionsManager != null) {
+                runtimeExtensionsManager.bindSubsystemHealthManager(subsystemHealthManager);
+                runtimeExtensionsManager.restoreDiagnosticsOnStartup();
+            }
         } catch (java.io.IOException e) {
             getLogger().warn("Could not initialize predictive subsystem health manager: {}", e.getMessage());
             subsystemHealthManager = null;

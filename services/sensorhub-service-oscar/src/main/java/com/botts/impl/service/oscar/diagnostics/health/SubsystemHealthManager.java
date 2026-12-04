@@ -55,6 +55,7 @@ import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnost
 import com.botts.impl.service.oscar.diagnostics.health.rule.SubsystemAssessmentRegistry;
 import com.botts.impl.system.lane.LaneSystem;
 import com.botts.impl.system.lane.mobile.MobileDetectorSystem;
+import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import net.opengis.swe.v20.DataBlock;
 import org.sensorhub.api.ISensorHub;
@@ -97,6 +98,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -451,6 +453,15 @@ public final class SubsystemHealthManager {
         }
     }
 
+    private static final Gson EXTENSION_GSON = new Gson();
+
+    private record ActiveDiagnosticsExtensionState(
+            SubsystemAssessmentRegistry ruleRegistry,
+            EquipmentDiagnosticAdvisorRegistry advisorRegistry,
+            Set<String> disabledRuleIds,
+            Map<String, Map<String, Double>> ruleParameterOverrides
+    ) {}
+
     private final ISensorHub hub;
     private final OSCARServiceConfig oscarConfig;
     private final SubsystemDiagnosticsConfig diagConfig;
@@ -458,8 +469,9 @@ public final class SubsystemHealthManager {
     private final HostHealthStatusInspector hostInspector;
     private final UpsStatusInspector upsInspector;
     private final GatewayTlsCertInspector tlsInspector;
-    private final EquipmentDiagnosticAdvisorRegistry advisorRegistry;
-    private final SubsystemAssessmentRegistry ruleRegistry;
+    private final EquipmentDiagnosticAdvisorRegistry defaultAdvisorRegistry;
+    private final SubsystemAssessmentRegistry defaultRuleRegistry;
+    private volatile ActiveDiagnosticsExtensionState activeExtensionState;
     private final Clock clock;
     private final Logger logger;
 
@@ -594,8 +606,14 @@ public final class SubsystemHealthManager {
         this.hostInspector = Objects.requireNonNull(hostInspector, "hostInspector");
         this.upsInspector = Objects.requireNonNull(upsInspector, "upsInspector");
         this.tlsInspector = Objects.requireNonNull(tlsInspector, "tlsInspector");
-        this.advisorRegistry = Objects.requireNonNull(advisorRegistry, "advisorRegistry");
-        this.ruleRegistry = Objects.requireNonNull(ruleRegistry, "ruleRegistry");
+        this.defaultAdvisorRegistry = Objects.requireNonNull(advisorRegistry, "advisorRegistry");
+        this.defaultRuleRegistry = Objects.requireNonNull(ruleRegistry, "ruleRegistry");
+        this.activeExtensionState = new ActiveDiagnosticsExtensionState(
+                this.defaultRuleRegistry,
+                this.defaultAdvisorRegistry,
+                Set.of(),
+                Map.of()
+        );
         this.store = new SubsystemHealthStore(stateDir, this.diagConfig.effectiveHotRingDays(), clock, this.logger);
         this.latestHostStatus = HostHealthStatus.unconfigured(clock.instant(), HostHealthStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
         this.latestUpsStatus = UpsStatus.unconfigured(clock.instant(), UpsStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
@@ -628,11 +646,168 @@ public final class SubsystemHealthManager {
     }
 
     public EquipmentDiagnosticAdvisorRegistry getAdvisorRegistry() {
-        return advisorRegistry;
+        return activeExtensionState.advisorRegistry();
     }
 
     public SubsystemAssessmentRegistry getRuleRegistry() {
-        return ruleRegistry;
+        return activeExtensionState.ruleRegistry();
+    }
+
+    public SubsystemDiagnosticsConfig getBaseDiagnosticsConfig() {
+        return diagConfig;
+    }
+
+    public SubsystemDiagnosticsConfig getEffectiveDiagnosticsConfig() {
+        return effectiveConfig(activeExtensionState);
+    }
+
+    /**
+     * Atomically activates a validated Runtime Extension Domain #8 ({@code diagnostics})
+     * rule/advisor registry and optional disabled-rule / parameter-override overlay, then
+     * schedules an immediate non-blocking evaluation refresh.
+     */
+    public void applyRuntimeExtension(
+            SubsystemAssessmentRegistry customRuleRegistry,
+            EquipmentDiagnosticAdvisorRegistry customAdvisorRegistry,
+            Set<String> disabledRuleIds,
+            Map<String, Map<String, Double>> ruleParameterOverrides
+    ) {
+        SubsystemAssessmentRegistry nextRules = customRuleRegistry != null
+                ? customRuleRegistry : defaultRuleRegistry;
+        EquipmentDiagnosticAdvisorRegistry nextAdvisors = customAdvisorRegistry != null
+                ? customAdvisorRegistry : defaultAdvisorRegistry;
+        Set<String> nextDisabled = normalizeExtensionDisabledRuleIds(disabledRuleIds);
+        Map<String, Map<String, Double>> nextOverrides = copyExtensionOverrides(ruleParameterOverrides);
+        synchronized (evalMutationLock) {
+            this.activeExtensionState = new ActiveDiagnosticsExtensionState(
+                    nextRules, nextAdvisors, nextDisabled, nextOverrides
+            );
+            this.latestEvaluation = null;
+        }
+        triggerAsyncEvaluationRefresh();
+    }
+
+    /**
+     * Atomically restores shipped built-in Layer 1 assessment rules, Layer 2 advisors, and
+     * base {@link SubsystemDiagnosticsConfig} settings, then triggers an immediate non-blocking
+     * evaluation refresh.
+     */
+    public void resetRuntimeExtension() {
+        synchronized (evalMutationLock) {
+            this.activeExtensionState = new ActiveDiagnosticsExtensionState(
+                    defaultRuleRegistry,
+                    defaultAdvisorRegistry,
+                    Set.of(),
+                    Map.of()
+            );
+            this.latestEvaluation = null;
+        }
+        triggerAsyncEvaluationRefresh();
+    }
+
+    private void triggerAsyncEvaluationRefresh() {
+        if (!started.get() || stopRequested.get()) {
+            return;
+        }
+        ScheduledExecutorService exec = this.scheduler;
+        if (exec != null && !exec.isShutdown()) {
+            try {
+                exec.execute(this::safePeriodicTick);
+            } catch (RejectedExecutionException ignored) {
+                // Service is shutting down concurrently.
+            }
+        }
+    }
+
+    private SubsystemDiagnosticsConfig effectiveConfig(ActiveDiagnosticsExtensionState ext) {
+        if (ext == null || (ext.disabledRuleIds().isEmpty() && ext.ruleParameterOverrides().isEmpty())) {
+            return diagConfig;
+        }
+        SubsystemDiagnosticsConfig merged = copyBaseDiagnosticsConfig(diagConfig);
+
+        // Merge disabled rule IDs (base config union runtime extension overlay)
+        Set<String> mergedDisabled = new LinkedHashSet<>(diagConfig.parseDisabledRuleIds());
+        mergedDisabled.addAll(ext.disabledRuleIds());
+        merged.disabledRuleIds = mergedDisabled.isEmpty() ? "" : String.join(",", mergedDisabled);
+
+        // Merge parameter overrides (base config + runtime extension overlay taking precedence)
+        Map<String, Map<String, Object>> mergedOverrides = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Object>> entry : diagConfig.parseRuleParameterOverrides().entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                mergedOverrides.put(entry.getKey(), new LinkedHashMap<>(entry.getValue()));
+            }
+        }
+        for (Map.Entry<String, Map<String, Double>> entry : ext.ruleParameterOverrides().entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                Map<String, Object> target = mergedOverrides.computeIfAbsent(entry.getKey(), k -> new LinkedHashMap<>());
+                for (Map.Entry<String, Double> p : entry.getValue().entrySet()) {
+                    if (p.getKey() != null && p.getValue() != null && Double.isFinite(p.getValue())) {
+                        target.put(p.getKey(), p.getValue());
+                    }
+                }
+            }
+        }
+        merged.ruleParameterOverridesJson = mergedOverrides.isEmpty() ? "" : EXTENSION_GSON.toJson(mergedOverrides);
+        return merged;
+    }
+
+    private static SubsystemDiagnosticsConfig copyBaseDiagnosticsConfig(SubsystemDiagnosticsConfig src) {
+        SubsystemDiagnosticsConfig copy = new SubsystemDiagnosticsConfig();
+        if (src == null) {
+            return copy;
+        }
+        copy.enabled = src.enabled;
+        copy.hotRingDays = src.hotRingDays;
+        copy.evaluationIntervalMinutes = src.evaluationIntervalMinutes;
+        copy.flushIntervalMinutes = src.flushIntervalMinutes;
+        copy.hostHealthStatusPath = src.hostHealthStatusPath;
+        copy.peerNormalizationMinLanes = src.peerNormalizationMinLanes;
+        copy.diurnalAmplitudeThresholdPct = src.diurnalAmplitudeThresholdPct;
+        copy.gammaAlignmentDivergencePct = src.gammaAlignmentDivergencePct;
+        copy.modalSpeedThresholdKph = src.modalSpeedThresholdKph;
+        copy.gammaAlarmRateThresholdPct = src.gammaAlarmRateThresholdPct;
+        copy.backfillEnabled = src.backfillEnabled;
+        copy.backfillMaxMonths = src.backfillMaxMonths;
+        copy.backfillInitialDelaySeconds = src.backfillInitialDelaySeconds;
+        copy.backfillInterBatchPauseMs = src.backfillInterBatchPauseMs;
+        copy.disabledRuleIds = src.disabledRuleIds;
+        copy.ruleParameterOverridesJson = src.ruleParameterOverridesJson;
+        return copy;
+    }
+
+    private static Set<String> normalizeExtensionDisabledRuleIds(Set<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (String id : raw) {
+            if (id != null && !id.isBlank()) {
+                out.add(id.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
+    }
+
+    private static Map<String, Map<String, Double>> copyExtensionOverrides(Map<String, Map<String, Double>> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<String, Double>> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Double>> entry : raw.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null) {
+                continue;
+            }
+            Map<String, Double> params = new LinkedHashMap<>();
+            for (Map.Entry<String, Double> p : entry.getValue().entrySet()) {
+                if (p.getKey() != null && !p.getKey().isBlank() && p.getValue() != null && Double.isFinite(p.getValue())) {
+                    params.put(p.getKey().trim(), p.getValue());
+                }
+            }
+            if (!params.isEmpty()) {
+                out.put(entry.getKey().trim(), Collections.unmodifiableMap(params));
+            }
+        }
+        return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
     }
 
     public boolean isEnabled() {
@@ -750,6 +925,7 @@ public final class SubsystemHealthManager {
                 tampers = new ArrayList<>(recentTampers);
             }
 
+            ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
             EvaluationResult eval = SubsystemHealthEvaluator.evaluate(
                     lanes,
                     mobiles,
@@ -760,9 +936,9 @@ public final class SubsystemHealthManager {
                     latestHostStatus,
                     latestUpsStatus,
                     latestTlsStatus,
-                    advisorRegistry,
-                    ruleRegistry,
-                    diagConfig,
+                    ext.advisorRegistry(),
+                    ext.ruleRegistry(),
+                    effectiveConfig(ext),
                     now
             );
             store.saveIndicators(eval.indicators());
@@ -2316,7 +2492,7 @@ public final class SubsystemHealthManager {
         payload.put("hostSnapshot", buildHostSnapshotMap(eval));
         payload.put("indicators", filteredIndicators);
         payload.put("serviceAnnotations", annotationMaps);
-        payload.put("advisors", advisorRegistry.toDescriptorList());
+        payload.put("advisors", activeExtensionState.advisorRegistry().toDescriptorList());
         payload.put("backfill", getBackfillStatus().toMap());
         return payload;
     }
@@ -2613,15 +2789,16 @@ public final class SubsystemHealthManager {
     public Map<String, Object> getAdvisorsPayload() {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("schemaVersion", 1);
-        m.put("advisors", advisorRegistry.toDescriptorList());
+        m.put("advisors", activeExtensionState.advisorRegistry().toDescriptorList());
         return m;
     }
 
     public Map<String, Object> getRulesPayload() {
+        ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("schemaVersion", 1);
         m.put("generatedAt", clock.instant().toString());
-        m.put("rules", ruleRegistry.listRuleDescriptors(diagConfig));
+        m.put("rules", ext.ruleRegistry().listRuleDescriptors(effectiveConfig(ext)));
         return m;
     }
 
@@ -3189,7 +3366,8 @@ public final class SubsystemHealthManager {
         m.put("activeIndicators", active);
         m.put("correlatedOutageGroupCount", eval.correlatedOutageGroups().size());
         m.put("mobileUnitCount", eval.mobileUnits().size());
-        m.put("rules", ruleRegistry.buildSupportBundleSummary(diagConfig));
+        ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
+        m.put("rules", ext.ruleRegistry().buildSupportBundleSummary(effectiveConfig(ext)));
         m.put("backfill", getBackfillStatus().toMap());
         return m;
     }
@@ -3253,6 +3431,7 @@ public final class SubsystemHealthManager {
                 long endSec = now.getEpochSecond();
                 long laneStartSec = endSec - (180L * 86_400L);
                 long startSec = endSec - (30L * 86_400L);
+                ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
                 return SubsystemHealthEvaluator.evaluate(
                         store.queryLaneRollups(laneStartSec, endSec, null),
                         store.queryMobileRollups(startSec, endSec, null),
@@ -3263,9 +3442,9 @@ public final class SubsystemHealthManager {
                         latestHostStatus,
                         latestUpsStatus,
                         latestTlsStatus,
-                        advisorRegistry,
-                        ruleRegistry,
-                        diagConfig,
+                        ext.advisorRegistry(),
+                        ext.ruleRegistry(),
+                        effectiveConfig(ext),
                         now
                 );
             }

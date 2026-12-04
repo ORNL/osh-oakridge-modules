@@ -441,10 +441,59 @@ In `OSCARServiceConfig -> subsystemDiagnosticsConfig`:
   ```
   Malformed JSON is ignored safely without disrupting evaluation. Numeric overrides outside `[minValue, maxValue]` are clamped automatically.
 
+### Runtime Extension Domain #8: Hot-Swappable Predictive Maintenance Packs & SPI Plugins (`/extensions`)
+
+In OSCAR 4.1.2+, administrators can deploy, export, and reset custom Layer 1 rule overrides, Layer 1 `SubsystemAssessmentRule` JAR plugins, and Layer 2 `EquipmentDiagnosticAdvisor` JAR plugins directly from **OSCAR Viewer -> Runtime Extensions -> Predictive Maintenance** (`/extensions`, puzzle-piece icon) with **zero downtime** and **1-click Reset to Shipped Default**.
+
+Uploaded packages persist outside the container image in `/var/lib/oscar/extensions/diagnostics/` (`extensions/diagnostics/` with an atomic `.active-file` marker and private `0700` staging copies so Windows file locks never block hot-swaps or resets) and survive every future `oscar upgrade` automatically.
+
+#### Supported Package Formats
+
+| Format | `packageKind` | Size Cap | Contents & Validation |
+| --- | --- | --- | --- |
+| **`.json`** | `json-pack` | `1 MiB` | Schema `"org.oscar.diagnostics-pack"`, `version: 1` declaring optional `packId`, `packVersion`, `displayName`, `description`, `disabledRuleIds` (non-empty string array), and `ruleParameterOverrides` (`ruleId -> { paramKey: number }`). Strictly validated before activation: wrong schema/version, unknown `ruleId`, unknown `paramKey`, non-numeric/non-finite value, fractional `INT` value, or any value outside the rule's declared `[minValue, maxValue]` bounds returns HTTP `400` without mutating active state. |
+| **`.jar`** | `spi-jar` | `32 MiB` | Isolated `URLClassLoader` discovering `META-INF/services/...SubsystemAssessmentRule` and/or `...EquipmentDiagnosticAdvisor` via `ServiceLoader`, plus an optional root `diagnostics-rules.json` (which can also tune parameters on custom rules bundled in the same JAR). Requires at least 1 custom rule, 1 custom advisor, or a valid bundled `diagnostics-rules.json`; otherwise closes the classloader cleanly and returns HTTP `400`. |
+| **`.zip`** | `hybrid-zip` | `32 MiB` | Hybrid bundle combining `diagnostics-rules.json` and/or SPI plugin `.jar` archive(s) with zip-slip (`..`, absolute, drive paths) and zip-bomb (`<= 2048` entries, `<= 64 MiB` unpacked) protection. |
+
+All `.jar` and `.zip` uploads containing JVM bytecode honor OSCAR's extension jar security controls (`OSCAR_DISABLE_UNSIGNED_JAR_EXTENSIONS=true` and `OSCAR_ALLOWED_EXTENSION_SHA256`), while data-only `.json` rule packs remain allowed even when unsigned JAR execution is disabled. Every swap, reset, or service shutdown closes any retired `URLClassLoader` cleanly and deletes its runtime staging copy.
+
+#### `org.oscar.diagnostics-pack` v1 Schema Example
+
+```json
+{
+  "schema": "org.oscar.diagnostics-pack",
+  "version": 1,
+  "packId": "site-predictive-diagnostics-v1",
+  "packVersion": "1.0.0",
+  "displayName": "Site Predictive Maintenance Rule Pack",
+  "description": "Upgrade-safe threshold overrides and disabled rules.",
+  "disabledRuleIds": [
+    "oscar.builtin.tamper.switch-chatter"
+  ],
+  "ruleParameterOverrides": {
+    "oscar.builtin.gamma.diurnal-oscillation": {
+      "diurnalAmplitudeThresholdPct": 15.0,
+      "minConsecutiveDays": 3
+    },
+    "oscar.builtin.gamma.baseline-drift": {
+      "longTermRampThresholdPct": 10.0
+    }
+  }
+}
+```
+
+#### Runtime Extensions REST Endpoints (Administrator Role + CSRF on `POST`)
+
+- `GET /sensorhub/oscar/extensions/status` — includes the `diagnostics` status object (`activeSource`, `customActive`, `packageKind`, `fileName`, `sha256`, `packId`, `packVersion`, `displayName`, `description`, `builtinRuleCount`, `customRuleCount`, `totalRuleCount`, `disabledRuleCount`, `disabledRuleIds`, `parameterOverrideCount`, `overriddenRuleIds`, `customRuleIds`, `builtinAdvisorCount`, `customAdvisorCount`, `totalAdvisorCount`, `customAdvisorIds`, `loadedAt`, `lastError`).
+- `GET /sensorhub/oscar/extensions/templates/diagnostics-pack.json` — downloads a ready-to-edit `oscar-diagnostics-pack-template.json` starter pack pre-filled with exact built-in rule parameter keys and defaults.
+- `GET /sensorhub/oscar/extensions/diagnostics/export` — downloads `oscar-diagnostics-pack.json` reflecting the site's currently active overrides and disabled rules.
+- `POST /sensorhub/oscar/extensions/diagnostics/upload?fileName=<name>` — validates, persists atomically, and hot-activates a `.json`, `.jar`, or `.zip` package (accepts `fileName`, `filename`, or `X-File-Name`), immediately updating `SubsystemHealthManager` and scheduling a non-blocking evaluation refresh.
+- `POST /sensorhub/oscar/extensions/diagnostics/action` with `{"action":"reset"}` — deletes persisted diagnostics extension files, closes any active plugin `URLClassLoader`, and restores shipped defaults (`19` rules, `6` advisors) immediately.
+
 ### Introspection & Triage Endpoints
 
-- `GET /sensorhub/oscar/diagnostics/rules` — authenticated read-only endpoint (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) returning `generatedAt` and all registered rules with `ruleId`, `version`, `targetDtc`, `priority`, `builtin`, `enabled`, `supportedFamilies`, and each parameter's `defaultValue`, `effectiveValue`, `minValue`, `maxValue`, `unit`, and `description`.
-- `GET /sensorhub/oscar/diagnostics/advisors` — authenticated read-only list of loaded Layer 2 advisors.
+- `GET /sensorhub/oscar/diagnostics/rules` — authenticated read-only endpoint (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) returning `generatedAt` and all registered rules with `ruleId`, `version`, `targetDtc`, `priority`, `builtIn`, `source` (`"builtin"` or `"extension"`), `enabled`, `supportedFamilies`, and each parameter's `defaultValue`, `effectiveValue`, `minValue`, `maxValue`, `unit`, and `description`.
+- `GET /sensorhub/oscar/diagnostics/advisors` — authenticated read-only list of loaded Layer 2 advisors including `advisorId`, `displayName`, `supportedFamilies`, `priority`, `builtIn`, and `source` (`"builtin"` or `"extension"`).
 - `POST /sensorhub/oscar/diagnostics/subsystems/{indicatorId}/acknowledge` — single-indicator triage (`operator`/`admin`) applying `SNOOZE_24H`, `SNOOZE_7D`, `SNOOZE_30D`, `DEFER_FOR_MAINTENANCE`, `DISMISS_AT_BASELINE`, `RESOLVE`, or `REOPEN`, with optional `ServiceAnnotation` creation.
 - `POST /sensorhub/oscar/diagnostics/subsystems/acknowledge-batch` — atomic multi-select bulk triage (`operator`/`admin`, bounded `<= 64 KiB` JSON body, up to `100` deduplicated `indicatorIds` per request). Executes all state transitions, smart re-arming baselines, and post-`resolvedAt` cutoffs inside a single `synchronized (evalMutationLock)` section with one atomic indicator flush. When `createServiceAnnotation` is enabled, it writes one grouped `ServiceAnnotation` per affected `(scopeType, targetUid, targetLabel)` carrying all updated `linkedIndicatorIds` in a single atomic annotation flush. Returns `{ requestedCount, updatedCount, notFoundCount, indicators, serviceAnnotations, notFoundIds }`; unknown IDs are returned in `notFoundIds` without failing valid updates.
 - `GET /sensorhub/oscar/diagnostics/handoff/public-key` — authenticated interactive endpoint (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) returning this site's Ed25519 (RFC 8032) Maintenance Handoff signing public key (`algorithm`, `keyId`, `keyFingerprintSha256`, `publicKeyB64`, `publicKeyPem`, and site metadata) as JSON by default, or as a downloadable SPKI PEM attachment (`oscar-handoff-pubkey-<keyId>.pem`) when `?format=pem`.
@@ -593,7 +642,7 @@ with a single line containing the fully qualified class name:
 com.example.oscar.rules.HarmonicGammaDiurnalRule
 ```
 
-Drop the JAR on OSCAR's classpath and restart: `GET /sensorhub/oscar/diagnostics/rules` immediately lists `acme.spectral.gamma.harmonic-diurnal` at `priority = 50`, indicators carry `ruleId` and `ruleVersion`, and `FleetReliabilityExporter` includes anonymous `ruleProvenance`.
+Upload the compiled `.jar` (or a `.zip` bundle pairing the `.jar` with `diagnostics-rules.json`) directly in **OSCAR Viewer -> Runtime Extensions -> Predictive Maintenance** (`/extensions`) for zero-downtime hot-reload (persisted upgrade-safely in `/var/lib/oscar/extensions/diagnostics/` with 1-click Reset to Shipped Default), or drop the JAR on OSCAR's static classpath and restart: `GET /sensorhub/oscar/diagnostics/rules` immediately lists `acme.spectral.gamma.harmonic-diurnal` at `priority = 50` with `builtIn: false` and `source: "extension"`, indicators carry `ruleId` and `ruleVersion`, and `FleetReliabilityExporter` includes anonymous `ruleProvenance`.
 
 ---
 
