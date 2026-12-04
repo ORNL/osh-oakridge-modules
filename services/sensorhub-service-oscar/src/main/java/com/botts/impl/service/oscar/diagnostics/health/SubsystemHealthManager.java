@@ -459,6 +459,7 @@ public final class SubsystemHealthManager {
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
     private final SubsystemHealthBackfillWorker backfillWorker;
+    private final Object evalMutationLock = new Object();
     private volatile ScheduledExecutorService scheduler;
     private volatile EvaluationResult latestEvaluation;
     private volatile HostHealthStatus latestHostStatus;
@@ -699,45 +700,47 @@ public final class SubsystemHealthManager {
      * flushes dirty monthly shards, and runs a complete Layer 1 + Layer 2 DTC evaluation.
      */
     public EvaluationResult evaluateAndFlushNow() throws IOException {
-        Instant now = clock.instant();
-        pollHostAndPowerSnapshots(now);
-        commitLiveAccumulatorsToStore();
-        store.flushDirtyRollups();
+        synchronized (evalMutationLock) {
+            Instant now = clock.instant();
+            pollHostAndPowerSnapshots(now);
+            commitLiveAccumulatorsToStore();
+            store.flushDirtyRollups();
 
-        long endSec = now.getEpochSecond();
-        long laneStartSec = endSec - (180L * 86_400L);
-        long startSec = endSec - (30L * 86_400L);
-        Map<String, List<LaneHourRollup>> lanes = store.queryLaneRollups(laneStartSec, endSec, null);
-        Map<String, List<MobileHourRollup>> mobiles = store.queryMobileRollups(startSec, endSec, null);
-        List<HostHourRollup> hostSeries = store.queryHostRollups(startSec, endSec);
+            long endSec = now.getEpochSecond();
+            long laneStartSec = endSec - (180L * 86_400L);
+            long startSec = endSec - (30L * 86_400L);
+            Map<String, List<LaneHourRollup>> lanes = store.queryLaneRollups(laneStartSec, endSec, null);
+            Map<String, List<MobileHourRollup>> mobiles = store.queryMobileRollups(startSec, endSec, null);
+            List<HostHourRollup> hostSeries = store.queryHostRollups(startSec, endSec);
 
-        List<DisconnectEvent> disconnects;
-        synchronized (recentDisconnects) {
-            disconnects = new ArrayList<>(recentDisconnects);
+            List<DisconnectEvent> disconnects;
+            synchronized (recentDisconnects) {
+                disconnects = new ArrayList<>(recentDisconnects);
+            }
+            List<TamperEvent> tampers;
+            synchronized (recentTampers) {
+                tampers = new ArrayList<>(recentTampers);
+            }
+
+            EvaluationResult eval = SubsystemHealthEvaluator.evaluate(
+                    lanes,
+                    mobiles,
+                    hostSeries,
+                    disconnects,
+                    tampers,
+                    store.snapshotIndicatorsByKey(),
+                    latestHostStatus,
+                    latestUpsStatus,
+                    latestTlsStatus,
+                    advisorRegistry,
+                    ruleRegistry,
+                    diagConfig,
+                    now
+            );
+            store.saveIndicators(eval.indicators());
+            this.latestEvaluation = eval;
+            return eval;
         }
-        List<TamperEvent> tampers;
-        synchronized (recentTampers) {
-            tampers = new ArrayList<>(recentTampers);
-        }
-
-        EvaluationResult eval = SubsystemHealthEvaluator.evaluate(
-                lanes,
-                mobiles,
-                hostSeries,
-                disconnects,
-                tampers,
-                store.snapshotIndicatorsByKey(),
-                latestHostStatus,
-                latestUpsStatus,
-                latestTlsStatus,
-                advisorRegistry,
-                ruleRegistry,
-                diagConfig,
-                now
-        );
-        store.saveIndicators(eval.indicators());
-        this.latestEvaluation = eval;
-        return eval;
     }
 
     private void pollHostAndPowerSnapshots(Instant now) {
@@ -2599,70 +2602,75 @@ public final class SubsystemHealthManager {
             ServiceCategory serviceCategory
     ) throws IOException {
         Objects.requireNonNull(action, "action");
-        Map<String, DiagnosticIndicator> byKey = store.snapshotIndicatorsByKey();
-        DiagnosticIndicator target = null;
-        for (DiagnosticIndicator ind : byKey.values()) {
-            if (indicatorId.equals(ind.indicatorId)) {
-                target = ind;
-                break;
+        DiagnosticIndicator target;
+        AckMetadata ack;
+        String nowIso;
+        synchronized (evalMutationLock) {
+            Map<String, DiagnosticIndicator> byKey = store.snapshotIndicatorsByKey();
+            target = null;
+            for (DiagnosticIndicator ind : byKey.values()) {
+                if (indicatorId.equals(ind.indicatorId)) {
+                    target = ind;
+                    break;
+                }
             }
-        }
-        if (target == null) {
-            return null;
-        }
-        Instant now = clock.instant();
-        String nowIso = now.toString();
-        AckMetadata ack = target.ack != null ? target.ack : new AckMetadata();
-        ack.action = action.name();
-        ack.byUser = byUser;
-        ack.at = nowIso;
-        ack.note = sanitizeShortNote(note, 500);
+            if (target == null) {
+                return null;
+            }
+            Instant now = clock.instant();
+            nowIso = now.toString();
+            ack = target.ack != null ? target.ack : new AckMetadata();
+            ack.action = action.name();
+            ack.byUser = byUser;
+            ack.at = nowIso;
+            ack.note = sanitizeShortNote(note, 500);
 
-        switch (action) {
-            case SNOOZE_24H -> {
-                target.state = IndicatorState.SNOOZED.name();
-                ack.until = now.plus(Duration.ofHours(24)).toString();
-                ack.baselineRate = target.currentRateMetric;
-                target.resolvedAt = null;
+            switch (action) {
+                case SNOOZE_24H -> {
+                    target.state = IndicatorState.SNOOZED.name();
+                    ack.until = now.plus(Duration.ofHours(24)).toString();
+                    ack.baselineRate = target.currentRateMetric;
+                    target.resolvedAt = null;
+                }
+                case SNOOZE_7D -> {
+                    target.state = IndicatorState.SNOOZED.name();
+                    ack.until = now.plus(Duration.ofDays(7)).toString();
+                    ack.baselineRate = target.currentRateMetric;
+                    target.resolvedAt = null;
+                }
+                case SNOOZE_30D -> {
+                    target.state = IndicatorState.SNOOZED.name();
+                    ack.until = now.plus(Duration.ofDays(30)).toString();
+                    ack.baselineRate = target.currentRateMetric;
+                    target.resolvedAt = null;
+                }
+                case DEFER_FOR_MAINTENANCE -> {
+                    target.state = IndicatorState.DEFERRED_MAINTENANCE.name();
+                    ack.until = null;
+                    ack.baselineRate = target.currentRateMetric;
+                    target.resolvedAt = null;
+                }
+                case DISMISS_AT_BASELINE -> {
+                    target.state = IndicatorState.DISMISSED_AT_BASELINE.name();
+                    ack.until = null;
+                    ack.baselineRate = target.currentRateMetric;
+                    target.resolvedAt = null;
+                }
+                case RESOLVE -> {
+                    target.state = IndicatorState.RESOLVED.name();
+                    ack.until = null;
+                    target.resolvedAt = nowIso;
+                }
+                case REOPEN -> {
+                    target.state = IndicatorState.ACTIVE.name();
+                    ack.until = null;
+                    target.resolvedAt = null;
+                }
             }
-            case SNOOZE_7D -> {
-                target.state = IndicatorState.SNOOZED.name();
-                ack.until = now.plus(Duration.ofDays(7)).toString();
-                ack.baselineRate = target.currentRateMetric;
-                target.resolvedAt = null;
-            }
-            case SNOOZE_30D -> {
-                target.state = IndicatorState.SNOOZED.name();
-                ack.until = now.plus(Duration.ofDays(30)).toString();
-                ack.baselineRate = target.currentRateMetric;
-                target.resolvedAt = null;
-            }
-            case DEFER_FOR_MAINTENANCE -> {
-                target.state = IndicatorState.DEFERRED_MAINTENANCE.name();
-                ack.until = null;
-                ack.baselineRate = target.currentRateMetric;
-                target.resolvedAt = null;
-            }
-            case DISMISS_AT_BASELINE -> {
-                target.state = IndicatorState.DISMISSED_AT_BASELINE.name();
-                ack.until = null;
-                ack.baselineRate = target.currentRateMetric;
-                target.resolvedAt = null;
-            }
-            case RESOLVE -> {
-                target.state = IndicatorState.RESOLVED.name();
-                ack.until = null;
-                target.resolvedAt = nowIso;
-            }
-            case REOPEN -> {
-                target.state = IndicatorState.ACTIVE.name();
-                ack.until = null;
-                target.resolvedAt = null;
-            }
+            target.ack = ack;
+            store.saveIndicators(byKey.values());
+            this.latestEvaluation = null; // Force fresh snapshot on next read
         }
-        target.ack = ack;
-        store.saveIndicators(byKey.values());
-        this.latestEvaluation = null; // Force fresh snapshot on next read
 
         ServiceAnnotation createdAnnotation = null;
         if (createServiceAnnotation) {
@@ -2865,29 +2873,35 @@ public final class SubsystemHealthManager {
         if (snap != null) {
             return snap;
         }
-        try {
-            return evaluateAndFlushNow();
-        } catch (IOException e) {
-            logger.warn("On-demand subsystem health evaluation encountered I/O error: {}", e.getMessage());
-            Instant now = clock.instant();
-            long endSec = now.getEpochSecond();
-            long laneStartSec = endSec - (180L * 86_400L);
-            long startSec = endSec - (30L * 86_400L);
-            return SubsystemHealthEvaluator.evaluate(
-                    store.queryLaneRollups(laneStartSec, endSec, null),
-                    store.queryMobileRollups(startSec, endSec, null),
-                    store.queryHostRollups(startSec, endSec),
-                    List.of(),
-                    List.of(),
-                    store.snapshotIndicatorsByKey(),
-                    latestHostStatus,
-                    latestUpsStatus,
-                    latestTlsStatus,
-                    advisorRegistry,
-                    ruleRegistry,
-                    diagConfig,
-                    now
-            );
+        synchronized (evalMutationLock) {
+            snap = this.latestEvaluation;
+            if (snap != null) {
+                return snap;
+            }
+            try {
+                return evaluateAndFlushNow();
+            } catch (IOException e) {
+                logger.warn("On-demand subsystem health evaluation encountered I/O error: {}", e.getMessage());
+                Instant now = clock.instant();
+                long endSec = now.getEpochSecond();
+                long laneStartSec = endSec - (180L * 86_400L);
+                long startSec = endSec - (30L * 86_400L);
+                return SubsystemHealthEvaluator.evaluate(
+                        store.queryLaneRollups(laneStartSec, endSec, null),
+                        store.queryMobileRollups(startSec, endSec, null),
+                        store.queryHostRollups(startSec, endSec),
+                        List.of(),
+                        List.of(),
+                        store.snapshotIndicatorsByKey(),
+                        latestHostStatus,
+                        latestUpsStatus,
+                        latestTlsStatus,
+                        advisorRegistry,
+                        ruleRegistry,
+                        diagConfig,
+                        now
+                );
+            }
         }
     }
 

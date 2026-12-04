@@ -606,6 +606,85 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertNull(rearmed.resolvedAt);
     }
 
+    @Test
+    public void concurrentEvaluateAndAcknowledgeNeverLosesOperatorState() throws Exception {
+        Instant now = Instant.parse("2026-12-03T02:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        SubsystemHealthManager mgr = buildSeededManager(now, clock);
+        var initial = mgr.evaluateAndFlushNow();
+        assertFalse(initial.indicators().isEmpty());
+        String indicatorId = initial.indicators().get(0).indicatorId;
+
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicReference<Throwable> bgFailure = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread evaluator = new Thread(() -> {
+            while (running.get()) {
+                try {
+                    mgr.evaluateAndFlushNow();
+                } catch (Throwable t) {
+                    bgFailure.compareAndSet(null, t);
+                    break;
+                }
+            }
+        }, "test-concurrent-health-eval");
+        evaluator.start();
+        try {
+            for (int round = 0; round < 20; round++) {
+                var deferRes = mgr.acknowledgeIndicator(
+                        indicatorId, AckAction.DEFER_FOR_MAINTENANCE, "round " + round, "admin", false, null);
+                assertNotNull(deferRes);
+                assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), deferRes.indicator().state);
+                assertStateVisible(mgr, indicatorId, IndicatorState.DEFERRED_MAINTENANCE.name(), true);
+
+                var resolveRes = mgr.acknowledgeIndicator(
+                        indicatorId, AckAction.RESOLVE, "resolved " + round, "admin", false, null);
+                assertNotNull(resolveRes);
+                assertEquals(IndicatorState.RESOLVED.name(), resolveRes.indicator().state);
+                assertNotNull(resolveRes.indicator().resolvedAt);
+                assertStateVisible(mgr, indicatorId, IndicatorState.RESOLVED.name(), false);
+
+                var reopenRes = mgr.acknowledgeIndicator(
+                        indicatorId, AckAction.REOPEN, "reopen " + round, "admin", false, null);
+                assertNotNull(reopenRes);
+                assertEquals(IndicatorState.ACTIVE.name(), reopenRes.indicator().state);
+                assertNull(reopenRes.indicator().resolvedAt);
+                assertStateVisible(mgr, indicatorId, IndicatorState.ACTIVE.name(), true);
+            }
+        } finally {
+            running.set(false);
+            evaluator.join(5_000L);
+        }
+        assertNull("Background evaluator should not fail", bgFailure.get());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertStateVisible(
+            SubsystemHealthManager mgr,
+            String indicatorId,
+            String expectedState,
+            boolean expectInDefault
+    ) {
+        Map<String, Object> defaultPayload = mgr.getSubsystemsPayload(null, null, false, 30);
+        List<Map<String, Object>> defInds = (List<Map<String, Object>>) defaultPayload.get("indicators");
+        Map<String, Object> inDef = defInds.stream()
+                .filter(m -> indicatorId.equals(m.get("indicatorId")))
+                .findFirst().orElse(null);
+        if (expectInDefault) {
+            assertNotNull("Expected indicator visible in default GET /subsystems for state " + expectedState, inDef);
+            assertEquals(expectedState, inDef.get("state"));
+        } else {
+            assertNull("Expected RESOLVED indicator hidden in default GET /subsystems", inDef);
+        }
+
+        Map<String, Object> fullPayload = mgr.getSubsystemsPayload(null, null, true, 30);
+        List<Map<String, Object>> fullInds = (List<Map<String, Object>>) fullPayload.get("indicators");
+        Map<String, Object> inFull = fullInds.stream()
+                .filter(m -> indicatorId.equals(m.get("indicatorId")))
+                .findFirst().orElse(null);
+        assertNotNull("Expected indicator visible in includeDismissed=true GET /subsystems", inFull);
+        assertEquals(expectedState, inFull.get("state"));
+    }
+
     private SubsystemHealthManager buildSeededManager(Instant now, Clock clock) throws Exception {
         OSCARServiceConfig oscarCfg = new OSCARServiceConfig();
         oscarCfg.nodeId = "PORT-ALPHA-NODE";
