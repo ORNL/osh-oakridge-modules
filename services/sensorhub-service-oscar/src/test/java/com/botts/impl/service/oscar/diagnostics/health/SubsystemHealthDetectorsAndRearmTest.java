@@ -617,12 +617,12 @@ public class SubsystemHealthDetectorsAndRearmTest {
                 ));
                 assertNotNull(g);
                 for (String tag : g.referenceTags()) {
-                    assertFalse("No prescriptive CM procedure code in referenceTags (" + g.advisorId() + "/" + code.code() + "): " + tag,
-                            tag.toUpperCase(Locale.ROOT).contains("DET-RPM-RAP-CM") || tag.toUpperCase(Locale.ROOT).contains("DET-RPM-RAP-RM"));
+                    assertFalse("No numbered external maintenance procedure code in referenceTags (" + g.advisorId() + "/" + code.code() + "): " + tag,
+                            tag.toUpperCase(Locale.ROOT).matches(".*-(?:CM|RM)\\d+.*"));
                 }
                 String joinedChecks = String.join(" ", g.recommendedChecks()).toLowerCase(Locale.ROOT);
-                assertFalse("No prescriptive CM procedure code in recommendedChecks (" + g.advisorId() + "/" + code.code() + ")",
-                        joinedChecks.contains("det-rpm-rap-cm") || joinedChecks.contains("det-rpm-rap-rm"));
+                assertFalse("No numbered external maintenance procedure code in recommendedChecks (" + g.advisorId() + "/" + code.code() + ")",
+                        joinedChecks.matches(".*-(?:cm|rm)\\d+.*"));
                 assertFalse("No prescriptive board/divider/PMT replacement instructions in recommendedChecks",
                         joinedChecks.contains("vd-580") || joinedChecks.contains("mca8000d") || joinedChecks.contains("fair-rite"));
                 if (requiresQualifiedEscalation.contains(code)
