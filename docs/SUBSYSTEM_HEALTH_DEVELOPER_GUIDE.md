@@ -441,10 +441,12 @@ In `OSCARServiceConfig -> subsystemDiagnosticsConfig`:
   ```
   Malformed JSON is ignored safely without disrupting evaluation. Numeric overrides outside `[minValue, maxValue]` are clamped automatically.
 
-### Introspection Endpoints
+### Introspection & Triage Endpoints
 
 - `GET /sensorhub/oscar/diagnostics/rules` — authenticated read-only endpoint (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) returning `generatedAt` and all registered rules with `ruleId`, `version`, `targetDtc`, `priority`, `builtin`, `enabled`, `supportedFamilies`, and each parameter's `defaultValue`, `effectiveValue`, `minValue`, `maxValue`, `unit`, and `description`.
 - `GET /sensorhub/oscar/diagnostics/advisors` — authenticated read-only list of loaded Layer 2 advisors.
+- `POST /sensorhub/oscar/diagnostics/subsystems/{indicatorId}/acknowledge` — single-indicator triage (`operator`/`admin`) applying `SNOOZE_24H`, `SNOOZE_7D`, `SNOOZE_30D`, `DEFER_FOR_MAINTENANCE`, `DISMISS_AT_BASELINE`, `RESOLVE`, or `REOPEN`, with optional `ServiceAnnotation` creation.
+- `POST /sensorhub/oscar/diagnostics/subsystems/acknowledge-batch` — atomic multi-select bulk triage (`operator`/`admin`, bounded `<= 64 KiB` JSON body, up to `100` deduplicated `indicatorIds` per request). Applies the exact same state transitions, smart re-arming baselines, and post-`resolvedAt` cutoffs inside a single evaluation-mutation lock and atomic indicator flush, optionally creating one grouped `ServiceAnnotation` per affected `(scopeType, targetUid, targetLabel)` with all updated `linkedIndicatorIds` in a single atomic annotation flush. Returns `{ requestedCount, updatedCount, notFoundCount, indicators, serviceAnnotations, notFoundIds }` (partial unknown IDs are reported in `notFoundIds` without failing valid updates).
 
 ---
 

@@ -35,6 +35,7 @@ import com.botts.impl.service.oscar.reports.helpers.ReportFormat;
 import com.botts.impl.service.oscar.reports.types.SubsystemHealthReport;
 import com.botts.impl.service.oscar.security.OscarServletSecurity;
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.Rule;
@@ -58,9 +59,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.Principal;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -75,6 +78,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -655,6 +659,473 @@ public class SubsystemHealthApiReportAndPrivacyTest {
             evaluator.join(5_000L);
         }
         assertNull("Background evaluator should not fail", bgFailure.get());
+    }
+
+    @Test
+    public void batchAcknowledgeDeferAndSnoozeGroupAnnotationsFlushAtomicallyAndUpdateExceptionStrip() throws Exception {
+        Instant now = Instant.parse("2026-12-03T02:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path stateDir = tempFolder.newFolder("bulk-defer-state").toPath();
+        SubsystemHealthManager mgr = buildMultiLaneBulkManager(now, clock, stateDir);
+
+        ISensorHub hub = stubHub(Map.of(
+                "operator", List.of("operator"),
+                "viewer", List.of("viewer")
+        ));
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-bulk-defer");
+        SystemDiagnosticsServlet servlet = new SystemDiagnosticsServlet(
+                hub,
+                new GatewayTlsCertInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                mgr,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        // Initial GET /subsystems: 3 ACTIVE indicators across 2 lanes
+        // (1 MAINTENANCE DIAG-GAMMA-DIURNAL + 1 ADVISORY DIAG-GAMMA-HIGH-REPEAT on BulkLane01,
+        //  1 ADVISORY DIAG-GAMMA-HIGH-REPEAT on BulkLane02)
+        ResponseCapture beforeResp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of(), beforeResp);
+        assertEquals(200, beforeResp.status);
+        JsonObject beforeJson = JsonParser.parseString(beforeResp.bodyUtf8()).getAsJsonObject();
+        JsonObject beforeStrip = beforeJson.getAsJsonObject("exceptionStrip");
+        assertEquals(1, beforeStrip.get("activeMaintenanceCount").getAsInt());
+        assertEquals(2, beforeStrip.get("advisoryCount").getAsInt());
+        assertEquals(0, beforeStrip.get("deferredMaintenanceCount").getAsInt());
+        assertEquals(1, beforeStrip.getAsJsonArray("affectedSummary").size());
+
+        List<JsonObject> lane1Inds = new ArrayList<>();
+        List<JsonObject> lane2Inds = new ArrayList<>();
+        for (var el : beforeJson.getAsJsonArray("indicators")) {
+            JsonObject obj = el.getAsJsonObject();
+            String uid = obj.get("targetUid").getAsString();
+            if ("urn:osh:system:lane:bulk-01".equals(uid)) {
+                lane1Inds.add(obj);
+            } else if ("urn:osh:system:lane:bulk-02".equals(uid)) {
+                lane2Inds.add(obj);
+            }
+        }
+        assertEquals("Expected 2 active indicators on BulkLane01", 2, lane1Inds.size());
+        assertEquals("Expected 1 active indicator on BulkLane02", 1, lane2Inds.size());
+
+        String idL1A = lane1Inds.get(0).get("indicatorId").getAsString();
+        String idL1B = lane1Inds.get(1).get("indicatorId").getAsString();
+        String idL2 = lane2Inds.get(0).get("indicatorId").getAsString();
+
+        long indWritesBefore = mgr.getStore().indicatorsDiskWriteCount();
+        long annWritesBefore = mgr.getStore().annotationsDiskWriteCount();
+
+        // Batch DEFER_FOR_MAINTENANCE with duplicates, whitespace, blank entries, and one unknown ID
+        Map<String, Object> deferBody = new LinkedHashMap<>();
+        deferBody.put("indicatorIds", List.of(idL1A, "  " + idL1B + "  ", idL2, "ind-missing-999", idL1A, "", "   "));
+        deferBody.put("action", "DEFER_FOR_MAINTENANCE");
+        deferBody.put("note", "Scheduled maintenance outage across north portals");
+        deferBody.put("createServiceAnnotation", true);
+        deferBody.put("serviceCategory", "CALIBRATION");
+
+        ResponseCapture deferResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "operator", new Gson().toJson(deferBody), deferResp);
+        assertEquals(200, deferResp.status);
+        assertEquals("no-store", deferResp.headers.get("Cache-Control"));
+        assertEquals("nosniff", deferResp.headers.get("X-Content-Type-Options"));
+
+        JsonObject deferJson = JsonParser.parseString(deferResp.bodyUtf8()).getAsJsonObject();
+        assertEquals(4, deferJson.get("requestedCount").getAsInt());
+        assertEquals(3, deferJson.get("updatedCount").getAsInt());
+        assertEquals(1, deferJson.get("notFoundCount").getAsInt());
+        JsonArray notFound = deferJson.getAsJsonArray("notFoundIds");
+        assertEquals(1, notFound.size());
+        assertEquals("ind-missing-999", notFound.get(0).getAsString());
+
+        JsonArray updated = deferJson.getAsJsonArray("indicators");
+        assertEquals(3, updated.size());
+        assertEquals(idL1A, updated.get(0).getAsJsonObject().get("indicatorId").getAsString());
+        assertEquals(idL1B, updated.get(1).getAsJsonObject().get("indicatorId").getAsString());
+        assertEquals(idL2, updated.get(2).getAsJsonObject().get("indicatorId").getAsString());
+        for (var el : updated) {
+            JsonObject ind = el.getAsJsonObject();
+            assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), ind.get("state").getAsString());
+            assertTrue(ind.get("resolvedAt").isJsonNull());
+            JsonObject ack = ind.getAsJsonObject("ack");
+            assertEquals(AckAction.DEFER_FOR_MAINTENANCE.name(), ack.get("action").getAsString());
+            assertEquals("operator", ack.get("byUser").getAsString());
+            assertTrue(ack.get("until").isJsonNull());
+            assertTrue(ack.get("baselineRate").getAsDouble() > 0.0);
+        }
+
+        // Verify 1 grouped annotation per target (2 annotations total: BulkLane01 linked to both IDs, BulkLane02 linked to 1)
+        JsonArray annotations = deferJson.getAsJsonArray("serviceAnnotations");
+        assertEquals(2, annotations.size());
+        JsonObject annL1 = annotations.get(0).getAsJsonObject();
+        assertEquals("LANE", annL1.get("scopeType").getAsString());
+        assertEquals("urn:osh:system:lane:bulk-01", annL1.get("targetUid").getAsString());
+        assertEquals("BulkLane01", annL1.get("targetLabel").getAsString());
+        assertEquals("CALIBRATION", annL1.get("category").getAsString());
+        assertEquals("Scheduled maintenance outage across north portals", annL1.get("summary").getAsString());
+        JsonArray linkedL1 = annL1.getAsJsonArray("linkedIndicatorIds");
+        assertEquals(2, linkedL1.size());
+        assertEquals(idL1A, linkedL1.get(0).getAsString());
+        assertEquals(idL1B, linkedL1.get(1).getAsString());
+
+        JsonObject annL2 = annotations.get(1).getAsJsonObject();
+        assertEquals("urn:osh:system:lane:bulk-02", annL2.get("targetUid").getAsString());
+        assertEquals("BulkLane02", annL2.get("targetLabel").getAsString());
+        assertEquals(1, annL2.getAsJsonArray("linkedIndicatorIds").size());
+        assertEquals(idL2, annL2.getAsJsonArray("linkedIndicatorIds").get(0).getAsString());
+
+        // Single atomic disk flush for indicators and single atomic disk flush for annotations
+        assertEquals(indWritesBefore + 1, mgr.getStore().indicatorsDiskWriteCount());
+        assertEquals(annWritesBefore + 1, mgr.getStore().annotationsDiskWriteCount());
+
+        // GET /subsystems reflects dropped activeMaintenanceCount & advisoryCount and raised deferredMaintenanceCount
+        ResponseCapture afterDeferResp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of(), afterDeferResp);
+        assertEquals(200, afterDeferResp.status);
+        JsonObject afterDeferJson = JsonParser.parseString(afterDeferResp.bodyUtf8()).getAsJsonObject();
+        JsonObject afterStrip = afterDeferJson.getAsJsonObject("exceptionStrip");
+        assertEquals(0, afterStrip.get("activeMaintenanceCount").getAsInt());
+        assertEquals(0, afterStrip.get("advisoryCount").getAsInt());
+        assertEquals(3, afterStrip.get("deferredMaintenanceCount").getAsInt());
+        assertEquals(0, afterStrip.getAsJsonArray("affectedSummary").size());
+        assertEquals(3, afterDeferJson.getAsJsonArray("indicators").size());
+
+        // Verify persistence across cold store reload
+        SubsystemHealthStore reloaded = new SubsystemHealthStore(
+                stateDir, 90, clock, LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class));
+        assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), reloaded.findIndicatorById(idL1A).state);
+        assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), reloaded.findIndicatorById(idL1B).state);
+        assertEquals(IndicatorState.DEFERRED_MAINTENANCE.name(), reloaded.findIndicatorById(idL2).state);
+        assertEquals(2, reloaded.listAnnotations().size());
+
+        // Batch SNOOZE_7D across both lanes with createServiceAnnotation=true and omitted note (auto grouped summary)
+        long indWritesBeforeSnooze = mgr.getStore().indicatorsDiskWriteCount();
+        long annWritesBeforeSnooze = mgr.getStore().annotationsDiskWriteCount();
+        Map<String, Object> snoozeBody = new LinkedHashMap<>();
+        snoozeBody.put("indicatorIds", List.of(idL1A, idL1B, idL2));
+        snoozeBody.put("action", "SNOOZE_7D");
+        snoozeBody.put("createServiceAnnotation", true);
+        snoozeBody.put("serviceCategory", "OTHER");
+
+        ResponseCapture snoozeResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "operator", new Gson().toJson(snoozeBody), snoozeResp);
+        assertEquals(200, snoozeResp.status);
+        JsonObject snoozeJson = JsonParser.parseString(snoozeResp.bodyUtf8()).getAsJsonObject();
+        assertEquals(3, snoozeJson.get("requestedCount").getAsInt());
+        assertEquals(3, snoozeJson.get("updatedCount").getAsInt());
+        assertEquals(0, snoozeJson.get("notFoundCount").getAsInt());
+
+        String expectedSnoozeUntil = now.plus(Duration.ofDays(7)).toString();
+        for (var el : snoozeJson.getAsJsonArray("indicators")) {
+            JsonObject ind = el.getAsJsonObject();
+            assertEquals(IndicatorState.SNOOZED.name(), ind.get("state").getAsString());
+            assertTrue(ind.get("resolvedAt").isJsonNull());
+            JsonObject ack = ind.getAsJsonObject("ack");
+            assertEquals(expectedSnoozeUntil, ack.get("until").getAsString());
+            assertTrue(ack.get("baselineRate").getAsDouble() > 0.0);
+        }
+        JsonArray snoozeAnns = snoozeJson.getAsJsonArray("serviceAnnotations");
+        assertEquals(2, snoozeAnns.size());
+        String l1Summary = snoozeAnns.get(0).getAsJsonObject().get("summary").getAsString();
+        assertTrue(l1Summary.contains("SNOOZE_7D"));
+        assertTrue(l1Summary.contains("BulkLane01"));
+        assertTrue(l1Summary.contains(lane1Inds.get(0).get("dtcCode").getAsString()));
+        assertTrue(l1Summary.contains(lane1Inds.get(1).get("dtcCode").getAsString()));
+        assertEquals(indWritesBeforeSnooze + 1, mgr.getStore().indicatorsDiskWriteCount());
+        assertEquals(annWritesBeforeSnooze + 1, mgr.getStore().annotationsDiskWriteCount());
+    }
+
+    @Test
+    public void batchAcknowledgeResolveEnforcesPostResolutionCutoffAndSelectiveRearm() throws Exception {
+        AtomicReference<Instant> currentNow = new AtomicReference<>(Instant.parse("2026-12-03T02:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return currentNow.get(); }
+        };
+        Path stateDir = tempFolder.newFolder("bulk-resolve-state").toPath();
+        SubsystemHealthManager mgr = buildMultiLaneBulkManager(currentNow.get(), mutableClock, stateDir);
+
+        ISensorHub hub = stubHub(Map.of("admin", List.of("admin"), "viewer", List.of("viewer")));
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-bulk-resolve");
+        SystemDiagnosticsServlet servlet = new SystemDiagnosticsServlet(
+                hub,
+                new GatewayTlsCertInspector(missing, mutableClock),
+                new UpsStatusInspector(missing, mutableClock),
+                mgr,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        var initialEval = mgr.evaluateAndFlushNow();
+        assertEquals(3, initialEval.indicators().size());
+        List<String> allIds = new ArrayList<>();
+        String lane2IndId = null;
+        for (var ind : initialEval.indicators()) {
+            allIds.add(ind.indicatorId);
+            if ("urn:osh:system:lane:bulk-02".equals(ind.targetUid)) {
+                lane2IndId = ind.indicatorId;
+            }
+        }
+        assertNotNull(lane2IndId);
+
+        long indWritesBefore = mgr.getStore().indicatorsDiskWriteCount();
+        long annWritesBefore = mgr.getStore().annotationsDiskWriteCount();
+
+        // Advance clock to 02:15 UTC and batch-RESOLVE all 3 indicators with grouped service annotations
+        currentNow.set(Instant.parse("2026-12-03T02:15:00Z"));
+        Map<String, Object> resolveBody = new LinkedHashMap<>();
+        resolveBody.put("indicatorIds", allIds);
+        resolveBody.put("action", "RESOLVE");
+        resolveBody.put("note", "Completed HV and calibration service");
+        resolveBody.put("createServiceAnnotation", true);
+        resolveBody.put("serviceCategory", "HARDWARE_REPLACE");
+
+        ResponseCapture resolveResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "admin", new Gson().toJson(resolveBody), resolveResp);
+        assertEquals(200, resolveResp.status);
+        JsonObject resJson = JsonParser.parseString(resolveResp.bodyUtf8()).getAsJsonObject();
+        assertEquals(3, resJson.get("updatedCount").getAsInt());
+        assertEquals(2, resJson.getAsJsonArray("serviceAnnotations").size());
+        for (var el : resJson.getAsJsonArray("indicators")) {
+            JsonObject ind = el.getAsJsonObject();
+            assertEquals(IndicatorState.RESOLVED.name(), ind.get("state").getAsString());
+            assertEquals("2026-12-03T02:15:00Z", ind.get("resolvedAt").getAsString());
+            assertTrue(ind.getAsJsonObject("ack").get("until").isJsonNull());
+        }
+        assertEquals(indWritesBefore + 1, mgr.getStore().indicatorsDiskWriteCount());
+        assertEquals(annWritesBefore + 1, mgr.getStore().annotationsDiskWriteCount());
+
+        // Immediate refresh at 02:16 UTC: post-resolution cutoff keeps ALL 3 indicators RESOLVED!
+        currentNow.set(Instant.parse("2026-12-03T02:16:00Z"));
+        ResponseCapture defResp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of(), defResp);
+        assertEquals(200, defResp.status);
+        JsonObject defJson = JsonParser.parseString(defResp.bodyUtf8()).getAsJsonObject();
+        assertEquals(0, defJson.getAsJsonArray("indicators").size());
+        assertEquals(0, defJson.getAsJsonObject("exceptionStrip").get("activeMaintenanceCount").getAsInt());
+
+        ResponseCapture fullResp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of("includeDismissed", "true"), fullResp);
+        assertEquals(200, fullResp.status);
+        JsonArray fullInds = JsonParser.parseString(fullResp.bodyUtf8()).getAsJsonObject().getAsJsonArray("indicators");
+        assertEquals(3, fullInds.size());
+        for (var el : fullInds) {
+            JsonObject ind = el.getAsJsonObject();
+            assertEquals(IndicatorState.RESOLVED.name(), ind.get("state").getAsString());
+            assertEquals(0, ind.getAsJsonObject("ack").get("rearmCount").getAsInt());
+        }
+
+        // Ingest 3 new post-resolvedAt fault hours ONLY on BulkLane02 -> only BulkLane02 re-arms to ACTIVE
+        long t0Hour = Instant.parse("2026-12-03T02:00:00Z").getEpochSecond();
+        for (int h = 1; h <= 3; h++) {
+            LaneHourRollup post = new LaneHourRollup();
+            post.bucketHourEpochSec = t0Hour + (h * 3600L);
+            post.laneUid = "urn:osh:system:lane:bulk-02";
+            post.laneLabel = "BulkLane02";
+            post.equipmentFamily = "RAPISCAN_RPM";
+            post.gammaSampleCount = 3600;
+            post.gammaBgMean = 120.0;
+            post.gammaBgP50 = 120.0;
+            post.gammaBgP95 = 124.0;
+            post.gammaFanoRatio = 1.04;
+            post.neutronSampleCount = 3600;
+            post.neutronBgMean = 1.4;
+            post.gammaHighCount = 1;
+            post.gammaHighQuickRecoveryCount = 1;
+            mgr.ingestLaneHourRollup(post);
+        }
+        currentNow.set(Instant.parse("2026-12-03T07:00:00Z"));
+        var rearmedEval = mgr.evaluateAndFlushNow();
+        int activeCount = 0;
+        int resolvedCount = 0;
+        for (var ind : rearmedEval.indicators()) {
+            if (lane2IndId.equals(ind.indicatorId)) {
+                assertEquals(IndicatorState.ACTIVE.name(), ind.state);
+                assertEquals(1, ind.ack.rearmCount);
+                assertNull(ind.resolvedAt);
+                activeCount++;
+            } else {
+                assertEquals(IndicatorState.RESOLVED.name(), ind.state);
+                assertEquals(0, ind.ack.rearmCount);
+                assertNotNull(ind.resolvedAt);
+                resolvedCount++;
+            }
+        }
+        assertEquals(1, activeCount);
+        assertEquals(2, resolvedCount);
+    }
+
+    @Test
+    public void batchAcknowledgeValidationBoundsPartialUnknownAndRbacEnforcement() throws Exception {
+        Instant now = Instant.parse("2026-12-03T02:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        SubsystemHealthManager mgr = buildSeededManager(now, clock);
+
+        ISensorHub hub = stubHub(Map.of(
+                "admin", List.of("admin"),
+                "operator", List.of("operator"),
+                "viewer", List.of("viewer"),
+                "svc-fed-hq", List.of("viewer")
+        ));
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-bulk-rbac");
+        SystemDiagnosticsServlet servlet = new SystemDiagnosticsServlet(
+                hub,
+                new GatewayTlsCertInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                mgr,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        String validId = mgr.evaluateAndFlushNow().indicators().get(0).indicatorId;
+
+        // 1. Unauthenticated -> 401
+        ResponseCapture unauth = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", null,
+                "{\"indicatorIds\":[\"" + validId + "\"],\"action\":\"SNOOZE_24H\"}", unauth);
+        assertEquals(401, unauth.status);
+
+        // 2. Viewer and federation service accounts -> 403
+        ResponseCapture viewerResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "viewer",
+                "{\"indicatorIds\":[\"" + validId + "\"],\"action\":\"SNOOZE_24H\"}", viewerResp);
+        assertEquals(403, viewerResp.status);
+
+        ResponseCapture fedResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "svc-fed-hq",
+                "{\"indicatorIds\":[\"" + validId + "\"],\"action\":\"SNOOZE_24H\"}", fedResp);
+        assertEquals(403, fedResp.status);
+
+        // 3. Empty / blank / missing indicatorIds -> 400
+        for (String badIdsBody : List.of(
+                "{\"indicatorIds\":[],\"action\":\"SNOOZE_24H\"}",
+                "{\"indicatorIds\":[\"\",\"   \"],\"action\":\"SNOOZE_24H\"}",
+                "{\"action\":\"SNOOZE_24H\"}"
+        )) {
+            ResponseCapture r = new ResponseCapture();
+            invokePost(servlet, "/subsystems/acknowledge-batch", "operator", badIdsBody, r);
+            assertEquals("Expected 400 for body: " + badIdsBody, 400, r.status);
+        }
+
+        // 4. > MAX_BATCH_ACKNOWLEDGE_IDS (101 unique IDs) -> 400
+        List<String> tooManyIds = new ArrayList<>();
+        for (int i = 0; i <= SubsystemHealthManager.MAX_BATCH_ACKNOWLEDGE_IDS; i++) {
+            tooManyIds.add("ind-" + i);
+        }
+        Map<String, Object> tooManyBody = new LinkedHashMap<>();
+        tooManyBody.put("indicatorIds", tooManyIds);
+        tooManyBody.put("action", "SNOOZE_24H");
+        ResponseCapture tooManyResp = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "operator", new Gson().toJson(tooManyBody), tooManyResp);
+        assertEquals(400, tooManyResp.status);
+
+        // 5. Invalid / missing action -> 400
+        for (String badActionBody : List.of(
+                "{\"indicatorIds\":[\"" + validId + "\"],\"action\":\"INVALID_ACTION\"}",
+                "{\"indicatorIds\":[\"" + validId + "\"]}"
+        )) {
+            ResponseCapture r = new ResponseCapture();
+            invokePost(servlet, "/subsystems/acknowledge-batch", "operator", badActionBody, r);
+            assertEquals("Expected 400 for body: " + badActionBody, 400, r.status);
+        }
+
+        // 6. Oversize body (>64 KiB) -> 413
+        ResponseCapture tooBig = new ResponseCapture();
+        String giant = "{\"indicatorIds\":[\"" + validId + "\"],\"action\":\"SNOOZE_24H\",\"note\":\""
+                + "X".repeat(OscarServletSecurity.DEFAULT_MAX_JSON_BODY_BYTES + 1024) + "\"}";
+        invokePost(servlet, "/subsystems/acknowledge-batch", "operator", giant, tooBig);
+        assertEquals(OscarServletSecurity.SC_PAYLOAD_TOO_LARGE, tooBig.status);
+
+        // 7. All-unknown IDs -> 200 with notFoundIds populated and ZERO disk writes
+        long indWritesBefore = mgr.getStore().indicatorsDiskWriteCount();
+        long annWritesBefore = mgr.getStore().annotationsDiskWriteCount();
+        ResponseCapture unknownOnly = new ResponseCapture();
+        invokePost(servlet, "/subsystems/acknowledge-batch", "operator",
+                "{\"indicatorIds\":[\"unknown-a\",\"unknown-b\"],\"action\":\"DEFER_FOR_MAINTENANCE\",\"createServiceAnnotation\":true}",
+                unknownOnly);
+        assertEquals(200, unknownOnly.status);
+        JsonObject unknownJson = JsonParser.parseString(unknownOnly.bodyUtf8()).getAsJsonObject();
+        assertEquals(2, unknownJson.get("requestedCount").getAsInt());
+        assertEquals(0, unknownJson.get("updatedCount").getAsInt());
+        assertEquals(2, unknownJson.get("notFoundCount").getAsInt());
+        assertEquals(0, unknownJson.getAsJsonArray("indicators").size());
+        assertEquals(0, unknownJson.getAsJsonArray("serviceAnnotations").size());
+        assertEquals("unknown-a", unknownJson.getAsJsonArray("notFoundIds").get(0).getAsString());
+        assertEquals("unknown-b", unknownJson.getAsJsonArray("notFoundIds").get(1).getAsString());
+        assertEquals(indWritesBefore, mgr.getStore().indicatorsDiskWriteCount());
+        assertEquals(annWritesBefore, mgr.getStore().annotationsDiskWriteCount());
+
+        // 8. Direct manager null action validation throws IllegalArgumentException
+        assertThrows(IllegalArgumentException.class, () ->
+                mgr.acknowledgeIndicatorsBatch(List.of(validId), null, "note", "operator", false, null));
+    }
+
+    private SubsystemHealthManager buildMultiLaneBulkManager(Instant now, Clock clock, Path stateDir) throws Exception {
+        OSCARServiceConfig oscarCfg = new OSCARServiceConfig();
+        oscarCfg.nodeId = "BULK-TEST-NODE";
+        oscarCfg.nodeName = "Bulk Triage Terminal";
+
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-bulk-" + System.nanoTime());
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null,
+                oscarCfg,
+                new SubsystemDiagnosticsConfig(),
+                stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        long endHour = now.getEpochSecond();
+        for (int h = 120; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+
+            // Lane 1: triggers BOTH DIAG-GAMMA-DIURNAL and DIAG-GAMMA-HIGH-REPEAT on the same target
+            LaneHourRollup r1 = new LaneHourRollup();
+            r1.bucketHourEpochSec = ts;
+            r1.laneUid = "urn:osh:system:lane:bulk-01";
+            r1.laneLabel = "BulkLane01";
+            r1.equipmentFamily = "RAPISCAN_RPM";
+            r1.gammaSampleCount = 3600;
+            r1.gammaBgMean = (hr >= 15 && hr <= 17) ? 162.0 : 120.0;
+            r1.gammaBgP50 = r1.gammaBgMean;
+            r1.gammaBgP95 = r1.gammaBgMean * 1.04;
+            r1.gammaFanoRatio = 1.05;
+            r1.gammaChannelMeans = (hr >= 15 && hr <= 17)
+                    ? new double[]{31.0, 50.0, 31.0, 50.0}
+                    : new double[]{30.0, 30.0, 30.0, 30.0};
+            r1.neutronSampleCount = 3600;
+            r1.neutronBgMean = 1.4;
+            if (h == 0 || h == 4 || h == 8 || h == 30 || h == 50) {
+                r1.gammaHighCount = 1;
+                r1.gammaHighQuickRecoveryCount = 1;
+            }
+            mgr.ingestLaneHourRollup(r1);
+
+            // Lane 2: triggers DIAG-GAMMA-HIGH-REPEAT on a second lane target
+            LaneHourRollup r2 = new LaneHourRollup();
+            r2.bucketHourEpochSec = ts;
+            r2.laneUid = "urn:osh:system:lane:bulk-02";
+            r2.laneLabel = "BulkLane02";
+            r2.equipmentFamily = "RAPISCAN_RPM";
+            r2.gammaSampleCount = 3600;
+            r2.gammaBgMean = 120.0;
+            r2.gammaBgP50 = 120.0;
+            r2.gammaBgP95 = 124.0;
+            r2.gammaFanoRatio = 1.04;
+            r2.gammaChannelMeans = new double[]{30.0, 30.0, 30.0, 30.0};
+            r2.neutronSampleCount = 3600;
+            r2.neutronBgMean = 1.4;
+            if (h == 0 || h == 4 || h == 8 || h == 30 || h == 50) {
+                r2.gammaHighCount = 1;
+                r2.gammaHighQuickRecoveryCount = 1;
+            }
+            mgr.ingestLaneHourRollup(r2);
+        }
+        mgr.evaluateAndFlushNow();
+        return mgr;
     }
 
     @SuppressWarnings("unchecked")
