@@ -26,6 +26,10 @@ import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.SensitiveContext;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AnnotationScopeType;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DisconnectEvent;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DtcCode;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.IndicatorState;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceCategory;
@@ -36,6 +40,7 @@ import com.botts.impl.service.oscar.reports.types.SubsystemHealthReport;
 import com.botts.impl.service.oscar.security.OscarServletSecurity;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.Rule;
@@ -56,6 +61,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Principal;
 import java.time.Clock;
@@ -1056,6 +1062,347 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         // 8. Direct manager null action validation throws IllegalArgumentException
         assertThrows(IllegalArgumentException.class, () ->
                 mgr.acknowledgeIndicatorsBatch(List.of(validId), null, "note", "operator", false, null));
+    }
+
+    @Test
+    public void subsystemsEndpointSerializesStructuredScalarMetricsAndHandlesLegacyIndicatorReload() throws Exception {
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path stateDir = tempFolder.newFolder("metrics-rest-state").toPath();
+        Path hostStatusPath = tempFolder.newFile("host-health-status.json").toPath();
+        Files.writeString(hostStatusPath, String.format(java.util.Locale.US,
+                "{\"schemaVersion\":1,\"updatedAt\":\"%s\",\"osFamily\":\"Ubuntu 24.04\",\"ssdModel\":\"Samsung NVMe\","
+                        + "\"nvmeWearPctUsed\":84.0,\"nvmeAvailableSparePct\":12.0,\"nvmeMediaErrors\":2,"
+                        + "\"hoursSinceVerifiedBackup\":60.0,\"backupEnabled\":true,"
+                        + "\"diskUsedPct\":86.5,\"diskUsedBytes\":432500000000,\"diskTotalBytes\":500000000000,"
+                        + "\"cpuTempCMax\":82.0,\"cpuThermalThrottleCount\":10,\"nicLinkSpeedMbps\":1000,"
+                        + "\"ntpOffsetMs\":12.0,\"ntpSynced\":true}",
+                now.toString()), StandardCharsets.UTF_8);
+
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-metrics-" + System.nanoTime());
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null,
+                new OSCARServiceConfig(),
+                new SubsystemDiagnosticsConfig(),
+                stateDir,
+                new HostHealthStatusInspector(hostStatusPath, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        long endHour = now.getEpochSecond();
+
+        // 1. Lane with DIAG-GAMMA-DIURNAL + DIAG-CAM-OPTICS-OCR + DIAG-OCC-SPEED-ANOMALY
+        for (int h = 120; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            LaneHourRollup r = new LaneHourRollup();
+            r.bucketHourEpochSec = ts;
+            r.laneUid = "urn:osh:system:lane:metrics-01";
+            r.laneLabel = "MetricsLane01";
+            r.equipmentFamily = "RAPISCAN_RPM";
+            r.gammaSampleCount = 3600;
+            int dayOfMonth = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getDayOfMonth();
+            double afternoonPeak = (hr == 15 && dayOfMonth % 2 == 1) ? 165.0
+                    : (hr == 17 && dayOfMonth % 2 == 0) ? 165.0
+                    : (hr >= 15 && hr <= 17) ? 160.0 : 120.0;
+            r.gammaBgMean = afternoonPeak;
+            r.gammaBgP50 = r.gammaBgMean;
+            r.gammaBgP95 = r.gammaBgMean * 1.04;
+            r.gammaFanoRatio = 1.05;
+            r.gammaChannelMeans = (hr >= 15 && hr <= 17)
+                    ? new double[]{31.0, 50.0, 31.0, 50.0}
+                    : new double[]{30.0, 30.0, 30.0, 30.0};
+            r.neutronSampleCount = 3600;
+            r.neutronBgMean = 1.4;
+
+            // Camera / Optics / OCR degradation (baseline P50=0.90 -> recent 24h P50=0.60 across 48 attempts)
+            if (h >= 24) {
+                r.ocrAttemptCount = 4;
+                r.ocrSuccessCount = 4;
+                r.ocrConfidenceP50 = 0.90;
+            } else {
+                r.ocrAttemptCount = 2;
+                r.ocrSuccessCount = 2;
+                r.ocrConfidenceP50 = 0.60;
+                if (h < 8) {
+                    r.cameraDisconnectCount = 1;
+                    r.cameraOfflineSeconds = 180;
+                }
+                if (h < 6) {
+                    r.webrelayErrorCount = 1;
+                }
+            }
+            if (hr == 2 && h <= 72) {
+                r.nightLowLumaPct = 88.0;
+            }
+
+            // Occupancy/speed anomalies (ghosts, missing speed, high modal speed, high gamma alarm rate)
+            r.occupancyCount = 10;
+            r.speedSampleCount = 4;
+            r.speedMissingOrZero = 6;
+            r.speedModeKph = 24.0;
+            r.gammaAlarmCount = 1;
+            if (h < 24) {
+                r.ghostOccupancyLt1s = 2;
+            }
+            mgr.ingestLaneHourRollup(r);
+        }
+
+        // 2. Lane with DIAG-GAMMA-HV-SHORT (bidirectional spikes + high Fano + repeated Gamma Low on g2)
+        for (int h = 48; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = new LaneHourRollup();
+            r.bucketHourEpochSec = ts;
+            r.laneUid = "urn:osh:system:lane:metrics-02";
+            r.laneLabel = "MetricsLane02";
+            r.equipmentFamily = "RAPISCAN_RPM";
+            r.gammaSampleCount = 3600;
+            r.gammaBgMean = 120.0;
+            r.gammaBgP50 = 120.0;
+            r.gammaBgP95 = 125.0;
+            r.gammaFanoRatio = (h < 10) ? 7.4 : 1.05;
+            r.gammaChannelMeans = new double[]{30.0, 30.0, 30.0, 30.0};
+            r.gammaChannelFano = (h < 10)
+                    ? new double[]{1.05, 7.4, 1.05, 1.05}
+                    : new double[]{1.05, 1.05, 1.05, 1.05};
+            r.gammaChannelBidirectionalSpikes = (h < 10) ? new int[]{0, 3, 0, 0} : new int[]{0, 0, 0, 0};
+            if (h < 6) {
+                r.gammaLowCount = 1;
+            }
+            r.neutronSampleCount = 3600;
+            r.neutronBgMean = 1.4;
+            r.occupancyCount = 4;
+            r.speedSampleCount = 4;
+            r.speedModeKph = 8.0;
+            mgr.ingestLaneHourRollup(r);
+        }
+
+        // 3. Lane with recent DIAG-WEATHER-RAINFALL (+33.3% washout + 3h decay tail)
+        for (int h = 48; h >= 0; h--) {
+            long ts = endHour - (h * 3600L);
+            LaneHourRollup r = new LaneHourRollup();
+            r.bucketHourEpochSec = ts;
+            r.laneUid = "urn:osh:system:lane:metrics-03";
+            r.laneLabel = "MetricsLane03";
+            r.equipmentFamily = "RAPISCAN_RPM";
+            r.gammaSampleCount = 3600;
+            double g = 120.0;
+            if (h == 4) g = 160.0;
+            else if (h == 3) g = 148.0;
+            else if (h == 2) g = 134.0;
+            else if (h == 1) g = 124.0;
+            r.gammaBgMean = g;
+            r.gammaBgP50 = g;
+            r.gammaBgP95 = g * 1.02;
+            r.gammaFanoRatio = 1.04;
+            r.gammaChannelMeans = new double[]{g / 4.0, g / 4.0, g / 4.0, g / 4.0};
+            r.neutronSampleCount = 3600;
+            r.neutronBgMean = 1.5;
+            r.occupancyCount = 4;
+            r.speedSampleCount = 4;
+            r.speedModeKph = 8.0;
+            mgr.ingestLaneHourRollup(r);
+        }
+
+        // 4. Host rollups with CPU thermal throttling + TLS expiry
+        for (int h = 5; h >= 1; h--) {
+            HostHourRollup hr = new HostHourRollup();
+            hr.bucketHourEpochSec = endHour - (h * 3600L);
+            hr.cpuThermalThrottleDelta = 2;
+            hr.diskUsedPct = 86.5;
+            hr.tlsCertDaysRemaining = 12;
+            mgr.getStore().upsertHostRollup(hr);
+        }
+
+        // 5. Correlated 3-lane network disconnect burst within <=3s
+        long burstMs = now.minusSeconds(1800).toEpochMilli();
+        mgr.recordDisconnectEvent(new DisconnectEvent(burstMs, "urn:osh:system:lane:metrics-01", "MetricsLane01", 45));
+        mgr.recordDisconnectEvent(new DisconnectEvent(burstMs + 400, "urn:osh:system:lane:metrics-02", "MetricsLane02", 45));
+        mgr.recordDisconnectEvent(new DisconnectEvent(burstMs + 800, "urn:osh:system:lane:metrics-03", "MetricsLane03", 45));
+
+        mgr.evaluateAndFlushNow();
+
+        ISensorHub hub = stubHub(Map.of("viewer", List.of("viewer")));
+        SystemDiagnosticsServlet servlet = new SystemDiagnosticsServlet(
+                hub,
+                new GatewayTlsCertInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                mgr,
+                LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class)
+        );
+
+        ResponseCapture resp = new ResponseCapture();
+        invokeGet(servlet, "/subsystems", "viewer", Map.of("windowDays", "30"), resp);
+        assertEquals(200, resp.status);
+        JsonObject subJson = JsonParser.parseString(resp.bodyUtf8()).getAsJsonObject();
+
+        // Verify structured fields on activeWeatherNotice
+        assertTrue(subJson.has("activeWeatherNotice") && subJson.get("activeWeatherNotice").isJsonObject());
+        JsonObject wx = subJson.getAsJsonObject("activeWeatherNotice");
+        assertEquals(1, wx.get("affectedLanesCount").getAsInt());
+        assertEquals(33.3, wx.get("peakRisePct").getAsDouble(), 0.2);
+        assertEquals(3.0, wx.get("decayHours").getAsDouble(), 0.1);
+        assertFalse(wx.get("summary").getAsString().isBlank());
+
+        // Verify structured fields on correlatedOutageGroups
+        JsonArray outages = subJson.getAsJsonArray("correlatedOutageGroups");
+        assertEquals(1, outages.size());
+        JsonObject outage0 = outages.get(0).getAsJsonObject();
+        assertEquals(3, outage0.get("affectedLaneCount").getAsInt());
+        assertEquals(3, outage0.get("windowSeconds").getAsInt());
+
+        // Map indicators by DTC code and verify every indicator emits strictly scalar metrics + legacy English fields
+        Map<String, JsonObject> byDtc = new LinkedHashMap<>();
+        for (JsonElement el : subJson.getAsJsonArray("indicators")) {
+            JsonObject indObj = el.getAsJsonObject();
+            String code = indObj.get("dtcCode").getAsString();
+            byDtc.put(code, indObj);
+
+            assertTrue("Missing metrics object on " + code, indObj.has("metrics") && indObj.get("metrics").isJsonObject());
+            JsonObject mObj = indObj.getAsJsonObject("metrics");
+            assertTrue("Expected non-empty metrics on " + code, mObj.size() > 0);
+            for (Map.Entry<String, JsonElement> entry : mObj.entrySet()) {
+                assertTrue("Metric " + code + "." + entry.getKey() + " must be JSON scalar primitive",
+                        entry.getValue().isJsonPrimitive());
+                assertFalse("Internal advisor prose key must not leak into indicator.metrics: " + entry.getKey(),
+                        Set.of("detail", "channelDetail", "shiftDetail", "affectedChannels").contains(entry.getKey()));
+            }
+            // Legacy English fields remain intact for REST clients, reports, and ServiceLoader plugins
+            assertFalse("observedText preserved for " + code, indObj.get("observedText").getAsString().isBlank());
+            assertFalse("operatorImpact preserved for " + code, indObj.get("operatorImpact").getAsString().isBlank());
+            assertTrue("possibleCauses preserved for " + code, indObj.getAsJsonArray("possibleCauses").size() >= 1);
+            assertTrue("recommendedChecks preserved for " + code, indObj.getAsJsonArray("recommendedChecks").size() >= 1);
+        }
+
+        // Verify DIAG-CAM-OPTICS-OCR canonical keys (including OCR drop parameters)
+        JsonObject camMetrics = byDtc.get(DtcCode.DIAG_CAM_OPTICS_OCR.code()).getAsJsonObject("metrics");
+        assertTrue(camMetrics.get("ocrConfidenceDrop").getAsBoolean());
+        assertEquals(33.3, camMetrics.get("ocrDropPct").getAsDouble(), 0.2);
+        assertEquals(0.90, camMetrics.get("ocrBaselineP50").getAsDouble(), 0.01);
+        assertEquals(0.60, camMetrics.get("ocrRecentP50").getAsDouble(), 0.01);
+        assertTrue(camMetrics.get("ocrAttempts").getAsInt() >= 40);
+        assertTrue(camMetrics.get("rtspChurn").getAsBoolean());
+        assertTrue(camMetrics.get("cameraDrops24h").getAsInt() >= 6);
+        assertTrue(camMetrics.get("cameraOfflineSec24h").getAsInt() >= 900);
+        assertTrue(camMetrics.get("nightLowLuma").getAsBoolean());
+        assertTrue(camMetrics.get("nightLowLumaDays").getAsInt() >= 2);
+        assertTrue(camMetrics.get("webrelayErrors").getAsBoolean());
+        assertTrue(camMetrics.get("webrelayErrorCount24h").getAsInt() >= 5);
+
+        // Verify DIAG-GAMMA-DIURNAL canonical keys
+        JsonObject diurnalMetrics = byDtc.get(DtcCode.DIAG_GAMMA_DIURNAL.code()).getAsJsonObject("metrics");
+        assertTrue(diurnalMetrics.get("maxSwingPct").getAsDouble() >= 25.0);
+        assertTrue(diurnalMetrics.has("peerRatio"));
+        assertTrue(diurnalMetrics.get("flaggedDays").getAsInt() >= 3);
+        assertTrue(diurnalMetrics.get("windowDays").getAsInt() >= 5);
+        assertEquals("15:00-17:00", diurnalMetrics.get("peakWindowUtc").getAsString());
+        assertEquals("g2, g4", diurnalMetrics.get("affectedChannelIds").getAsString());
+
+        // Verify DIAG-GAMMA-HV-SHORT canonical keys
+        JsonObject hvMetrics = byDtc.get(DtcCode.DIAG_GAMMA_HV_SHORT.code()).getAsJsonObject("metrics");
+        assertEquals(10, hvMetrics.get("badHours24h").getAsInt());
+        assertEquals(7.4, hvMetrics.get("maxFano").getAsDouble(), 0.05);
+        assertEquals(0, hvMetrics.get("stuckOrDeadHours").getAsInt());
+        assertTrue(hvMetrics.get("bidirectionalSpikes").getAsBoolean());
+        assertTrue(hvMetrics.get("repeatedGammaLow").getAsBoolean());
+        assertEquals(6, hvMetrics.get("gammaLow7d").getAsInt());
+        assertEquals(6, hvMetrics.get("gammaLow24h").getAsInt());
+        assertEquals("g2", hvMetrics.get("affectedChannel").getAsString());
+
+        // Verify DIAG-OCC-SPEED-ANOMALY canonical keys
+        JsonObject occMetrics = byDtc.get(DtcCode.DIAG_OCC_SPEED_ANOMALY.code()).getAsJsonObject("metrics");
+        assertTrue(occMetrics.get("ghostOccupancy").getAsBoolean());
+        assertTrue(occMetrics.get("missingSpeed").getAsBoolean());
+        assertTrue(occMetrics.get("highModalSpeed").getAsBoolean());
+        assertTrue(occMetrics.get("highGammaAlarmRate").getAsBoolean());
+        assertFalse(occMetrics.get("deadOccupancySensor").getAsBoolean());
+        assertFalse(occMetrics.get("stuckEveryOccAlarming").getAsBoolean());
+        assertEquals(48, occMetrics.get("ghostCount24h").getAsInt());
+        assertEquals(60.0, occMetrics.get("missingSpeedPct").getAsDouble(), 0.2);
+        assertEquals(24.0, occMetrics.get("modalSpeedKph").getAsDouble(), 0.2);
+        assertEquals(10.0, occMetrics.get("gammaAlarmRatePct").getAsDouble(), 0.2);
+        assertEquals(10.0, occMetrics.get("alarmRate24hPct").getAsDouble(), 0.2);
+        assertTrue(occMetrics.get("occCount24h").getAsInt() >= 240);
+
+        // Verify DIAG-HOST-STORAGE-THERMAL canonical keys
+        JsonObject hostMetrics = byDtc.get(DtcCode.DIAG_HOST_STORAGE_THERMAL.code()).getAsJsonObject("metrics");
+        assertTrue(hostMetrics.get("nvmeIssue").getAsBoolean());
+        assertEquals(84.0, hostMetrics.get("nvmeWearPct").getAsDouble(), 0.1);
+        assertEquals(12.0, hostMetrics.get("nvmeSparePct").getAsDouble(), 0.1);
+        assertEquals(2L, hostMetrics.get("nvmeMediaErrors").getAsLong());
+        assertTrue(hostMetrics.get("thermalThrottle").getAsBoolean());
+        assertEquals(5, hostMetrics.get("thermalThrottleHours24h").getAsInt());
+        assertTrue(hostMetrics.get("diskPressure").getAsBoolean());
+        assertEquals(86.5, hostMetrics.get("diskUsedPct").getAsDouble(), 0.1);
+        assertEquals(0.0, hostMetrics.get("diskDaysTo85").getAsDouble(), 0.1);
+        assertTrue(hostMetrics.get("staleBackup").getAsBoolean());
+        assertEquals(60.0, hostMetrics.get("backupAgeHours").getAsDouble(), 0.1);
+        assertTrue(hostMetrics.get("tlsExpiring").getAsBoolean());
+        assertEquals(12, hostMetrics.get("tlsDaysRemaining").getAsInt());
+
+        // Verify drilldownLinks.laneView is strictly null for non-lane targets and populated only for real lanes
+        JsonObject hostLinks = byDtc.get(DtcCode.DIAG_HOST_STORAGE_THERMAL.code()).getAsJsonObject("drilldownLinks");
+        assertTrue("Host indicator drilldownLinks.laneView must be null",
+                !hostLinks.has("laneView") || hostLinks.get("laneView").isJsonNull());
+        JsonObject netLinks = byDtc.get(DtcCode.DIAG_NET_CORRELATED_DROP.code()).getAsJsonObject("drilldownLinks");
+        assertTrue("Network indicator drilldownLinks.laneView must be null",
+                !netLinks.has("laneView") || netLinks.get("laneView").isJsonNull());
+        JsonObject diurnalLinks = byDtc.get(DtcCode.DIAG_GAMMA_DIURNAL.code()).getAsJsonObject("drilldownLinks");
+        assertEquals("/lane-view?name=MetricsLane01", diurnalLinks.get("laneView").getAsString());
+
+        // Verify exceptionStrip.affectedSummary exposes domain/subsystemType and sets laneView=null for host/network targets
+        JsonArray affected = subJson.getAsJsonObject("exceptionStrip").getAsJsonArray("affectedSummary");
+        boolean sawHostAffected = false;
+        boolean sawLaneAffected = false;
+        for (JsonElement el : affected) {
+            JsonObject item = el.getAsJsonObject();
+            String dtc = item.has("dtcCode") && !item.get("dtcCode").isJsonNull() ? item.get("dtcCode").getAsString() : "";
+            if (DtcCode.DIAG_HOST_STORAGE_THERMAL.code().equals(dtc)) {
+                sawHostAffected = true;
+                assertEquals("HOST", item.get("domain").getAsString());
+                assertTrue("Host affectedSummary item must have laneView == null",
+                        !item.has("laneView") || item.get("laneView").isJsonNull());
+            } else if (DtcCode.DIAG_GAMMA_DIURNAL.code().equals(dtc)) {
+                sawLaneAffected = true;
+                assertEquals("SENSORS", item.get("domain").getAsString());
+                assertEquals("/lane-view?name=MetricsLane01", item.get("laneView").getAsString());
+            }
+        }
+        assertTrue("Expected DIAG-HOST-STORAGE-THERMAL in exceptionStrip.affectedSummary", sawHostAffected);
+        assertTrue("Expected DIAG-GAMMA-DIURNAL in exceptionStrip.affectedSummary", sawLaneAffected);
+
+        // Verify reload compatibility when an older indicators.v1.json lacks "metrics" or sets it to null
+        Path legacyStateDir = tempFolder.newFolder("legacy-indicators-state").toPath();
+        Path legacyRoot = legacyStateDir.resolve(SubsystemHealthStore.ROOT_DIR_NAME);
+        Files.createDirectories(legacyRoot);
+        String legacyJson = "{\"schemaVersion\":1,\"updatedAt\":\"" + now + "\",\"indicators\":["
+                + "{\"indicatorId\":\"legacy-1\",\"dtcCode\":\"DIAG-TAMPER-FLAP\",\"domain\":\"SENSORS\","
+                + "\"severity\":\"ADVISORY\",\"subsystemType\":\"TAMPER\",\"targetUid\":\"lane-old-1\","
+                + "\"targetLabel\":\"LegacyLane01\",\"state\":\"ACTIVE\",\"observedText\":\"Legacy text\"},"
+                + "{\"indicatorId\":\"legacy-2\",\"dtcCode\":\"DIAG-GAMMA-DRIFT\",\"domain\":\"SENSORS\","
+                + "\"severity\":\"ADVISORY\",\"subsystemType\":\"GAMMA\",\"targetUid\":\"lane-old-2\","
+                + "\"targetLabel\":\"LegacyLane02\",\"state\":\"ACTIVE\",\"metrics\":null,\"observedText\":\"Legacy null\"}"
+                + "]}";
+        Files.writeString(legacyRoot.resolve(SubsystemHealthStore.INDICATORS_FILE_NAME), legacyJson, StandardCharsets.UTF_8);
+
+        SubsystemHealthStore reloadedStore = new SubsystemHealthStore(
+                legacyStateDir, 90, clock, LoggerFactory.getLogger(SubsystemHealthApiReportAndPrivacyTest.class));
+        Map<String, DiagnosticIndicator> loaded = reloadedStore.snapshotIndicatorsByKey();
+        assertEquals(2, loaded.size());
+        DiagnosticIndicator leg1 = loaded.get("DIAG-TAMPER-FLAP|lane-old-1");
+        DiagnosticIndicator leg2 = loaded.get("DIAG-GAMMA-DRIFT|lane-old-2");
+        assertNotNull(leg1);
+        assertNotNull(leg2);
+        assertNotNull("Legacy indicator missing metrics must initialize to empty map", leg1.metrics);
+        assertTrue(leg1.metrics.isEmpty());
+        assertNotNull("Legacy indicator with metrics:null must initialize to empty map", leg2.metrics);
+        assertTrue(leg2.metrics.isEmpty());
+        assertEquals(Map.of(), leg1.toMap().get("metrics"));
+        assertEquals(Map.of(), leg2.toMap().get("metrics"));
     }
 
     private SubsystemHealthManager buildMultiLaneBulkManager(Instant now, Clock clock, Path stateDir) throws Exception {

@@ -349,6 +349,9 @@ public final class SubsystemHealthStore {
                         if (ind.ack == null) {
                             ind.ack = new SubsystemHealthModels.AckMetadata();
                         }
+                        if (ind.metrics == null) {
+                            ind.metrics = new LinkedHashMap<>();
+                        }
                         indicatorsByKey.put(ind.key(), ind);
                         if (indicatorsByKey.size() >= MAX_INDICATORS) {
                             break;

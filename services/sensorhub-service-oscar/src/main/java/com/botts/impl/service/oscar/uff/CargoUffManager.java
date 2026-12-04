@@ -97,6 +97,7 @@ public final class CargoUffManager {
     public static final int METADATA_LRU_CAPACITY = 256;
 
     private static final long INDEX_FRESHNESS_TTL_MS = 15_000L;
+    private static final long MAX_ADAPTIVE_FRESHNESS_TTL_MS = 120_000L;
     private static final long MAX_STREAM_ENTRY_BYTES = 200L * 1024L * 1024L;
     private static final int MAX_EXTRACT_N42_BYTES = 16 * 1024 * 1024;
     private static final int MAX_EXTRACT_MANIFEST_BYTES = 32 * 1024 * 1024;
@@ -295,14 +296,16 @@ public final class CargoUffManager {
             return out;
         }
         boolean indexing = indexingInProgress.get();
+        int totalIndexed = shardStore.totalIndexed();
         out.put("sourceType", cfg.sourceType);
         out.put("correlationWindowMinutes", cfg.correlationWindowMinutes);
         out.put("allowFuzzyOcrMatch", cfg.allowFuzzyOcrMatch);
-        out.put("indexedCount", shardStore.totalIndexed());
+        out.put("indexedCount", totalIndexed);
         out.put("hotIndexedCount", shardStore.hotIndexedCount());
         out.put("shardCount", shardStore.shardCount());
         out.put("indexing", indexing);
         out.put("refreshInProgress", indexing);
+        out.put("initialIndexing", indexing && totalIndexed == 0);
         out.put("truncated", lastDiscoveryTruncated);
         out.put("discoveredTotal", lastDiscoveredTotal);
         out.put("maxIndexedFiles", lastMaxFilesLimit);
@@ -334,13 +337,15 @@ public final class CargoUffManager {
         out.put("updatedAt", cfg.updatedAt);
 
         boolean indexing = cfg.enabled && (refreshTriggered || indexingInProgress.get());
-        out.put("indexedCount", shardStore.totalIndexed());
+        int totalIndexed = shardStore.totalIndexed();
+        out.put("indexedCount", totalIndexed);
         out.put("hotIndexedCount", shardStore.hotIndexedCount());
         out.put("shardCount", shardStore.shardCount());
         out.put("uff2Count", shardStore.uff2Count());
         out.put("uff3Count", shardStore.uff3Count());
         out.put("indexing", indexing);
         out.put("refreshInProgress", indexing);
+        out.put("initialIndexing", indexing && totalIndexed == 0);
         out.put("truncated", lastDiscoveryTruncated);
         out.put("discoveredTotal", lastDiscoveredTotal);
         out.put("maxIndexedFiles", lastMaxFilesLimit);
@@ -509,13 +514,23 @@ public final class CargoUffManager {
         return indexingInProgress.get();
     }
 
+    long effectiveFreshnessTtlMs() {
+        long durationMs = Math.max(0L, lastRefreshDurationMs);
+        return Math.max(INDEX_FRESHNESS_TTL_MS, Math.min(MAX_ADAPTIVE_FRESHNESS_TTL_MS, durationMs * 4L));
+    }
+
+    void setLastRefreshTimingForTest(long completedMs, long durationMs) {
+        this.lastRefreshCompletedMs = completedMs;
+        this.lastRefreshDurationMs = Math.max(0L, durationMs);
+    }
+
     public boolean triggerAsyncRefresh(boolean force) {
         PersistedUffConfig cfg = this.currentConfig;
         if (!cfg.enabled) {
             return false;
         }
         long now = System.currentTimeMillis();
-        if (!force && (now - lastRefreshCompletedMs) < INDEX_FRESHNESS_TTL_MS && shardStore.totalIndexed() > 0) {
+        if (!force && (now - lastRefreshCompletedMs) < effectiveFreshnessTtlMs() && shardStore.totalIndexed() > 0) {
             return false;
         }
         if (!indexingInProgress.compareAndSet(false, true)) {
@@ -693,7 +708,7 @@ public final class CargoUffManager {
         if (!cfg.enabled) {
             return;
         }
-        if (!force && (nowMs - lastRefreshCompletedMs) < INDEX_FRESHNESS_TTL_MS && shardStore.totalIndexed() > 0) {
+        if (!force && (nowMs - lastRefreshCompletedMs) < effectiveFreshnessTtlMs() && shardStore.totalIndexed() > 0) {
             return;
         }
         if (!force && !refreshLock.tryLock()) {
@@ -705,7 +720,7 @@ public final class CargoUffManager {
         }
         long t0 = System.nanoTime();
         try {
-            if (!force && (nowMs - lastRefreshCompletedMs) < INDEX_FRESHNESS_TTL_MS && shardStore.totalIndexed() > 0) {
+            if (!force && (nowMs - lastRefreshCompletedMs) < effectiveFreshnessTtlMs() && shardStore.totalIndexed() > 0) {
                 return;
             }
             int maxFiles = UffSmbConnector.resolveMaxDiscoveredFiles();
@@ -909,7 +924,7 @@ public final class CargoUffManager {
         }
 
         long now = System.currentTimeMillis();
-        if ((now - lastRefreshCompletedMs) >= INDEX_FRESHNESS_TTL_MS || shardStore.totalIndexed() == 0) {
+        if ((now - lastRefreshCompletedMs) >= effectiveFreshnessTtlMs() || shardStore.totalIndexed() == 0) {
             triggerAsyncRefresh(false);
         }
 
@@ -937,8 +952,11 @@ public final class CargoUffManager {
         resp.put("totalMatches", outcome.totalMatches());
         resp.put("resultsLimit", limit);
         resp.put("resultsTruncated", outcome.totalMatches() > limit);
-        resp.put("totalIndexed", shardStore.totalIndexed());
-        resp.put("indexing", indexingInProgress.get());
+        int totalIndexed = shardStore.totalIndexed();
+        boolean indexing = indexingInProgress.get();
+        resp.put("totalIndexed", totalIndexed);
+        resp.put("indexing", indexing);
+        resp.put("initialIndexing", indexing && totalIndexed == 0);
         resp.put("truncated", lastDiscoveryTruncated);
         resp.put("discoveredTotal", lastDiscoveredTotal);
         resp.put("maxIndexedFiles", lastMaxFilesLimit);

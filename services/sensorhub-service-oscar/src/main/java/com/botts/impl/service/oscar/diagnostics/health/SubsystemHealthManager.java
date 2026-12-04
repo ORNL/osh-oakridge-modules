@@ -2209,12 +2209,19 @@ public final class SubsystemHealthManager {
                 if ("HOST".equals(ind.domain)) hostWarn++;
 
                 if (Severity.MAINTENANCE.name().equals(ind.severity) || Severity.CRITICAL.name().equals(ind.severity)) {
+                    String laneViewLink = (ind.drilldownLinks != null && SubsystemHealthEvaluator.isPerLaneSensorTarget(
+                            ind.domain, ind.subsystemType, ind.targetUid, ind.targetLabel))
+                            ? ind.drilldownLinks.laneView()
+                            : null;
                     Map<String, Object> item = new LinkedHashMap<>();
                     item.put("type", "MAINTENANCE_DTC");
+                    item.put("domain", ind.domain);
+                    item.put("subsystemType", ind.subsystemType);
                     item.put("targetUid", ind.targetUid);
                     item.put("label", ind.targetLabel);
                     item.put("severity", ind.severity);
                     item.put("dtcCode", ind.dtcCode);
+                    item.put("laneView", laneViewLink);
                     item.put("since", ind.firstSeenAt);
                     affectedSummary.add(item);
                 }
@@ -2244,17 +2251,17 @@ public final class SubsystemHealthManager {
             }
             if (!st.cameraOnline) {
                 camerasDown++;
-                affectedSummary.add(liveIssueItem("CAMERA_DOWN", st.laneUid, st.laneLabel, Severity.MAINTENANCE.name(),
+                affectedSummary.add(liveIssueItem("CAMERA_DOWN", "SENSORS", "CAMERA", st.laneUid, st.laneLabel, Severity.MAINTENANCE.name(),
                         null, st.cameraOfflineSinceMs));
             }
             if (!st.rpmOnline) {
                 rpmsOffline++;
-                affectedSummary.add(liveIssueItem("RPM_OFFLINE", st.laneUid, st.laneLabel, Severity.CRITICAL.name(),
+                affectedSummary.add(liveIssueItem("RPM_OFFLINE", "SENSORS", "GAMMA", st.laneUid, st.laneLabel, Severity.CRITICAL.name(),
                         null, st.rpmOfflineSinceMs));
             }
             if (st.tamperActive) {
                 tampersActive++;
-                affectedSummary.add(liveIssueItem("TAMPER_ACTIVE", st.laneUid, st.laneLabel, Severity.CRITICAL.name(),
+                affectedSummary.add(liveIssueItem("TAMPER_ACTIVE", "SENSORS", "TAMPER", st.laneUid, st.laneLabel, Severity.CRITICAL.name(),
                         null, st.tamperSinceMs));
             }
         }
@@ -3202,14 +3209,20 @@ public final class SubsystemHealthManager {
     }
 
     private static Map<String, Object> liveIssueItem(
-            String type, String targetUid, String label, String severity, String dtcCode, long sinceMs
+            String type, String domain, String subsystemType, String targetUid, String label, String severity, String dtcCode, long sinceMs
     ) {
+        String laneViewLink = SubsystemHealthEvaluator.isPerLaneSensorTarget(domain, subsystemType, targetUid, label)
+                ? "/lane-view?name=" + java.net.URLEncoder.encode(label, java.nio.charset.StandardCharsets.UTF_8)
+                : null;
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("type", type);
+        m.put("domain", domain);
+        m.put("subsystemType", subsystemType);
         m.put("targetUid", targetUid);
         m.put("label", label);
         m.put("severity", severity);
         m.put("dtcCode", dtcCode);
+        m.put("laneView", laneViewLink);
         m.put("since", sinceMs > 0L ? Instant.ofEpochMilli(sinceMs).toString() : null);
         return m;
     }

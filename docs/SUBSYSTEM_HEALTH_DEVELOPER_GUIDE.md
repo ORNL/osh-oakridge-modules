@@ -372,7 +372,7 @@ All 19 built-in rules run inside [`SubsystemHealthEvaluator`](../services/sensor
 
 #### 17. `DIAG-HOST-STORAGE-THERMAL` — Host SMART Wear, Thermal Throttling, Disk Burn & TLS Expiry (`oscar.builtin.host.storage-thermal-and-tls`)
 - **Domain / Severity:** `HOST` (`STORAGE`, target `host:server`) · `MAINTENANCE` or `CRITICAL`.
-- **Inputs & Window:** Live `/run/oscar-host-health/status.json` snapshot (with 24h rollup fallback), `GatewayTlsCertInspector`, and host disk utilization history for least-squares linear regression (`span >= 0.5 d`, `slope > 0.01%/day` projected to `85%`).
+- **Inputs & Window:** Live `/run/oscar-host-health/status.json` snapshot (with 24h rollup fallback), `GatewayTlsCertInspector`, and trailing 30-day host disk utilization history for least-squares linear regression (`span >= 3.0 d` / `72h`, `slope > 0.01%/day` projected to `85%`; disks already at `>= 85%` alert immediately on Hour 1).
 - **How the Logic Works (Five Triggers):**
   1. **SMART wear / media errors:** `nvmeWearPctUsed >= nvmeWearThresholdPct`, `usbBackupWearPctUsed >= nvmeWearThresholdPct`, `nvmeAvailableSparePct <= 15%`, or `nvmeMediaErrors > 0`.
   2. **CPU thermal throttling:** `>= thermalThrottleHours24h` distinct hours in 24h with `cpuThermalThrottleDelta > 0`.

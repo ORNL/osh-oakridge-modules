@@ -83,6 +83,26 @@ public final class SubsystemHealthEvaluator {
     private static final long CORRELATED_DROP_WINDOW_MS = 3_000L;
     private static final long SIMULTANEOUS_TAMPER_WINDOW_MS = 30_000L;
 
+    /**
+     * Internal Layer 1 -> Layer 2 advisor-only keys (English reachback prose duplicates and
+     * legacy advisor boolean aliases) preserved inside {@link TriggeredAssessment#metrics()} for
+     * {@link EquipmentDiagnosticAdvisor} plugins, but omitted from serialized
+     * {@link DiagnosticIndicator#metrics} so REST payloads carry only clean language-neutral scalars.
+     */
+    private static final Set<String> INTERNAL_ADVISOR_ONLY_METRIC_KEYS = Set.of(
+            "detail",
+            "channelDetail",
+            "shiftDetail",
+            "affectedChannels",
+            "nicDegraded",
+            "uffSmbIssue",
+            "smartWear",
+            "diskBurnRate",
+            "tlsExpiry",
+            "brownouts",
+            "outageBursts"
+    );
+
     public record EvaluationResult(
             Instant evaluatedAt,
             PeerBaselineResult peerBaseline,
@@ -268,11 +288,19 @@ public final class SubsystemHealthEvaluator {
                 String startedIso = Instant.ofEpochSecond(earliestRecentRainHourSec).toString();
                 String lastIso = Instant.ofEpochSecond(latestRainHourSec).toString();
                 String secondaryNote = "Hardware drift and repeat Gamma High alerts are suppressed during this rainfall window; secondary inspection still applies if an occupancy alarms or faults (especially for neutrons).";
+                int wxAffectedLanes = weatherTrig.metrics().get("affectedLanesCount") instanceof Number n
+                        ? n.intValue() : rainAffectedLanes;
+                double wxPeakRisePct = weatherTrig.metrics().get("peakRisePct") instanceof Number n
+                        ? n.doubleValue() : 0.0;
+                double wxDecayHours = weatherTrig.metrics().get("decayHours") instanceof Number n
+                        ? n.doubleValue() : 0.0;
                 activeWeatherNotice = new WeatherNotice(
                         DtcCode.DIAG_WEATHER_RAINFALL.code(),
                         startedIso,
                         lastIso,
-                        rainAffectedLanes,
+                        wxAffectedLanes,
+                        wxPeakRisePct,
+                        wxDecayHours,
                         weatherTrig.observedText(),
                         secondaryNote
                 );
@@ -346,6 +374,8 @@ public final class SubsystemHealthEvaluator {
         long window24hStart = nowSec - 86_400L;
         long latestRainHourSec = Long.MIN_VALUE;
         int rainAffectedLanes = 0;
+        double maxPeakRisePct = 0.0;
+        double maxDecayHours = 0.0;
         String rainSingleLaneUid = null;
         String rainSingleLaneLabel = null;
         String rainSingleFamily = "GENERIC_RPM";
@@ -372,6 +402,68 @@ public final class SubsystemHealthEvaluator {
                 LaneHourRollup latest = series.get(series.size() - 1);
                 rainSingleLaneLabel = safeLabel(latest.laneLabel, laneUid);
                 rainSingleFamily = safeFamily(latest.equipmentFamily);
+
+                int n = series.size();
+                int idx = 0;
+                while (idx < n) {
+                    LaneHourRollup cur = series.get(idx);
+                    if (cur == null || !rainHours.contains(cur.bucketHourEpochSec)) {
+                        idx++;
+                        continue;
+                    }
+                    int startIdx = idx;
+                    double peakGamma = cur.gammaBgMean;
+                    boolean touchesRecent = cur.bucketHourEpochSec >= window24hStart;
+                    long startSec = cur.bucketHourEpochSec;
+                    long endSec = cur.bucketHourEpochSec;
+                    int j = idx + 1;
+                    while (j < n) {
+                        LaneHourRollup nxt = series.get(j);
+                        if (nxt == null || !rainHours.contains(nxt.bucketHourEpochSec)) {
+                            break;
+                        }
+                        if (nxt.gammaBgMean > peakGamma) {
+                            peakGamma = nxt.gammaBgMean;
+                        }
+                        if (nxt.bucketHourEpochSec >= window24hStart) {
+                            touchesRecent = true;
+                        }
+                        endSec = nxt.bucketHourEpochSec;
+                        j++;
+                    }
+                    if (touchesRecent) {
+                        List<Double> preGamma = new ArrayList<>();
+                        for (int back = startIdx - 1; back >= 0 && preGamma.size() < 6; back--) {
+                            LaneHourRollup prev = series.get(back);
+                            if (prev != null && prev.gammaSampleCount > 0L && prev.gammaBgMean > 0.0
+                                    && !rainHours.contains(prev.bucketHourEpochSec)) {
+                                preGamma.add(prev.gammaBgMean);
+                            }
+                        }
+                        if (preGamma.isEmpty()) {
+                            for (LaneHourRollup r : series) {
+                                if (r != null && r.gammaSampleCount > 0L && r.gammaBgMean > 0.0
+                                        && !rainHours.contains(r.bucketHourEpochSec)) {
+                                    preGamma.add(r.gammaBgMean);
+                                }
+                            }
+                        }
+                        if (!preGamma.isEmpty()) {
+                            double baseG = PeerBaselineNormalizer.median(preGamma);
+                            if (baseG > 0.0) {
+                                double risePct = Math.max(0.0, ((peakGamma - baseG) / baseG) * 100.0);
+                                if (risePct > maxPeakRisePct) {
+                                    maxPeakRisePct = risePct;
+                                }
+                            }
+                        }
+                        double eventHours = Math.max(1.0, ((endSec - startSec) / 3600.0) + 1.0);
+                        if (eventHours > maxDecayHours) {
+                            maxDecayHours = eventHours;
+                        }
+                    }
+                    idx = j;
+                }
             }
         }
 
@@ -386,6 +478,11 @@ public final class SubsystemHealthEvaluator {
                 "All gamma detectors across %d lane(s) rose in concert (>=15%%) with flat neutron counts and a characteristic ~2-4h Pb-214 rainfall washout decay tail.",
                 rainAffectedLanes);
 
+        Map<String, Object> metrics = new LinkedHashMap<>();
+        metrics.put("affectedLanesCount", rainAffectedLanes);
+        metrics.put("peakRisePct", SubsystemHealthModels.round1(maxPeakRisePct));
+        metrics.put("decayHours", SubsystemHealthModels.round1(maxDecayHours));
+
         return List.of(new TriggeredAssessment(
                 DtcCode.DIAG_WEATHER_RAINFALL,
                 Severity.ADVISORY,
@@ -398,7 +495,7 @@ public final class SubsystemHealthEvaluator {
                 1,
                 rainAffectedLanes,
                 summary,
-                Map.of("affectedLanesCount", rainAffectedLanes),
+                metrics,
                 rainSingleLaneUid != null ? ctx.buildGammaSparkline(ctx.laneRollupsByUid().get(rainSingleLaneUid), 48) : null,
                 List.of(lastIso),
                 ruleId,
@@ -685,14 +782,17 @@ public final class SubsystemHealthEvaluator {
                 int minPk = peakHours.stream().min(Integer::compareTo).orElse(15);
                 int maxPk = peakHours.stream().max(Integer::compareTo).orElse(17);
                 List<String> chNotes = new ArrayList<>();
+                List<String> chIds = new ArrayList<>();
                 for (int c = 0; c < 4; c++) {
                     if (maxChannelSwing[c] > thresholdPct) {
+                        chIds.add("g" + (c + 1));
                         chNotes.add(String.format(Locale.US, "g%d (%.0f%% swing)", c + 1, maxChannelSwing[c]));
                     }
                 }
                 String peerClause = maxPeerRatio >= 1.5
                         ? String.format(Locale.US, " (%.1fx site median)", maxPeerRatio)
                         : "";
+                String peakWindowUtc = String.format(Locale.US, "%02d:00-%02d:00", minPk, maxPk);
                 String observed = String.format(Locale.US,
                         "Gamma background diurnal amplitude is %.1f%% of mean%s over %d of the last %d days, peaking %02d:00-%02d:00 UTC.",
                         maxSwingPct, peerClause, flaggedDays, byDay.size(), minPk, maxPk);
@@ -700,6 +800,11 @@ public final class SubsystemHealthEvaluator {
                 metrics.put("maxSwingPct", SubsystemHealthModels.round1(maxSwingPct));
                 metrics.put("peerRatio", SubsystemHealthModels.round2(maxPeerRatio));
                 metrics.put("flaggedDays", flaggedDays);
+                metrics.put("windowDays", byDay.size());
+                metrics.put("peakWindowUtc", peakWindowUtc);
+                if (!chIds.isEmpty()) {
+                    metrics.put("affectedChannelIds", String.join(", ", chIds));
+                }
                 if (!chNotes.isEmpty()) {
                     metrics.put("affectedChannels", "Detector(s) " + String.join(" and ", chNotes));
                 }
@@ -881,6 +986,11 @@ public final class SubsystemHealthEvaluator {
         long onsetHourSec = locatePageHinkleyOnset(clean, baseMed, signedShiftPct > 0);
         boolean postTamper = hasTamperPreceding(laneUid, onsetHourSec, series, tamperEvents, 6L * 3600L);
 
+        boolean peerNormalizedShortTerm = usePeerNorm && basePeerRatios.size() >= 12 && recentPeerRatios.size() >= 20;
+        Set<LocalDate> cleanDates = new HashSet<>();
+        for (LaneHourRollup r : clean) {
+            cleanDates.add(Instant.ofEpochSecond(r.bucketHourEpochSec).atZone(ZoneOffset.UTC).toLocalDate());
+        }
         Severity sev = absShiftPct >= maintenanceShiftThresholdPct ? Severity.MAINTENANCE : Severity.ADVISORY;
         String dir = signedShiftPct >= 0 ? "increased" : "decreased";
         String observed = String.format(Locale.US,
@@ -893,6 +1003,8 @@ public final class SubsystemHealthEvaluator {
         metrics.put("recentMean", SubsystemHealthModels.round1(recentMed));
         metrics.put("postTamper", postTamper);
         metrics.put("longTermSlowRamp", false);
+        metrics.put("peerNormalized", peerNormalizedShortTerm);
+        metrics.put("cleanDays", cleanDates.size());
         metrics.put("onsetUtc", SubsystemHealthModels.hourIso(onsetHourSec));
 
         return new TriggeredAssessment(
@@ -1094,6 +1206,7 @@ public final class SubsystemHealthEvaluator {
         metrics.put("longTermSlowRamp", true);
         metrics.put("peerNormalized", usePeerNorm && peerNormSamples > 0);
         metrics.put("cleanDays", normByDay.size());
+        metrics.put("onsetUtc", earliestDay.atStartOfDay().toInstant(ZoneOffset.UTC).toString());
         metrics.put("monotonicFortnightlySteps", monotonicSteps);
         metrics.put("fortnightlyMedians", fortMedList);
 
@@ -1242,19 +1355,31 @@ public final class SubsystemHealthEvaluator {
                 String detail;
                 double metric;
                 int occHours;
+                String affectedChannel;
+                boolean isPillarPair;
                 if (bestCh >= 0 && chMaxDivPct[bestCh] >= pillarMaxDivPct) {
                     detail = String.format(Locale.US,
                             "Gamma detector g%d diverged by up to %.1f%% from sibling detectors across %d hours in the last 24h.",
                             bestCh + 1, chMaxDivPct[bestCh], bestChHours);
                     metric = chMaxDivPct[bestCh];
                     occHours = bestChHours;
+                    affectedChannel = "g" + (bestCh + 1);
+                    isPillarPair = false;
                 } else {
                     detail = String.format(Locale.US,
                             "Master pillar (g1+g2) and Slave pillar (g3+g4) diverged by up to %.1f%% across %d hours in the last 24h.",
                             pillarMaxDivPct, pillarDivergentHours);
                     metric = pillarMaxDivPct;
                     occHours = pillarDivergentHours;
+                    affectedChannel = "Master vs Slave";
+                    isPillarPair = true;
                 }
+                Map<String, Object> metrics = new LinkedHashMap<>();
+                metrics.put("channelDetail", detail);
+                metrics.put("divergencePct", SubsystemHealthModels.round1(metric));
+                metrics.put("divergentHours24h", occHours);
+                metrics.put("affectedChannel", affectedChannel);
+                metrics.put("isPillarPair", isPillarPair);
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_GAMMA_ALIGNMENT,
                         Severity.MAINTENANCE,
@@ -1267,7 +1392,7 @@ public final class SubsystemHealthEvaluator {
                         1,
                         SubsystemHealthModels.round2(metric),
                         detail,
-                        Map.of("channelDetail", detail, "divergencePct", SubsystemHealthModels.round1(metric)),
+                        metrics,
                         ctx.buildGammaSparkline(series, 72),
                         List.of(),
                         ruleId,
@@ -1364,6 +1489,7 @@ public final class SubsystemHealthEvaluator {
 
             int badHours = 0;
             int stuckOrDeadHours = 0;
+            boolean anyBidirectionalSpikes = false;
             double maxFano = 0.0;
             double minFano = Double.POSITIVE_INFINITY;
             int[] chHits = new int[4];
@@ -1406,6 +1532,7 @@ public final class SubsystemHealthEvaluator {
                     }
                     if (hasBiSpikes || hasBiExcursion) {
                         anyChBidirectional = true;
+                        anyBidirectionalSpikes = true;
                     }
 
                     boolean hasChannelFano = r.gammaChannelFano != null
@@ -1526,9 +1653,17 @@ public final class SubsystemHealthEvaluator {
                 metrics.put("channelDetail", detail);
                 metrics.put("badHours24h", badHours);
                 metrics.put("maxFano", SubsystemHealthModels.round2(maxFano));
+                if (Double.isFinite(minFano)) {
+                    metrics.put("minFano", SubsystemHealthModels.round2(minFano));
+                }
+                metrics.put("stuckOrDeadHours", stuckOrDeadHours);
+                metrics.put("bidirectionalSpikes", anyBidirectionalSpikes);
                 metrics.put("repeatedGammaLow", repeatedGammaLow);
                 metrics.put("gammaLow7d", gammaLow7d);
                 metrics.put("gammaLow24h", gammaLow24h);
+                if (!impacted.isEmpty()) {
+                    metrics.put("affectedChannel", String.join(", ", impacted));
+                }
 
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_GAMMA_HV_SHORT,
@@ -1604,6 +1739,10 @@ public final class SubsystemHealthEvaluator {
                 String observed = String.format(Locale.US,
                         "Observed %d gamma background suppression dips (>=10%% below rolling median %.1f cps) paired with %d sub-threshold gamma alarms in 7 days.",
                         dipEvents, rollingMed, subThresholdAlarms);
+                Map<String, Object> metrics = new LinkedHashMap<>();
+                metrics.put("dipEvents7d", dipEvents);
+                metrics.put("subThresholdAlarms7d", subThresholdAlarms);
+                metrics.put("rollingMedianCps", SubsystemHealthModels.round1(rollingMed));
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_GAMMA_SUPPRESSION,
                         Severity.ADVISORY,
@@ -1616,7 +1755,7 @@ public final class SubsystemHealthEvaluator {
                         7,
                         subThresholdAlarms,
                         observed,
-                        Map.of("dipEvents7d", dipEvents, "subThresholdAlarms7d", subThresholdAlarms),
+                        metrics,
                         ctx.buildGammaSparkline(series, 72),
                         List.of(),
                         ruleId,
@@ -1694,6 +1833,12 @@ public final class SubsystemHealthEvaluator {
                 String observed = String.format(Locale.US,
                         "%d quick-recovery Gamma High faults in 7 days (%d in last 24h, excluding rainfall washout); %.0f%% clustered during %s.",
                         gh7d, gh24h, clusterPct, shiftWindow);
+                Map<String, Object> metrics = new LinkedHashMap<>();
+                metrics.put("gh7d", gh7d);
+                metrics.put("gh24h", gh24h);
+                metrics.put("shiftClusterPct", SubsystemHealthModels.round1(clusterPct));
+                metrics.put("peakShiftWindowUtc", shiftWindow);
+                metrics.put("shiftDetail", String.format(Locale.US, "%.0f%% of Gamma High faults occurred during %s.", clusterPct, shiftWindow));
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_GAMMA_HIGH_REPEAT,
                         Severity.ADVISORY,
@@ -1706,8 +1851,7 @@ public final class SubsystemHealthEvaluator {
                         7,
                         Math.max(gh7d, gh24h * 2.0),
                         observed,
-                        Map.of("gh7d", gh7d, "gh24h", gh24h, "shiftClusterPct", SubsystemHealthModels.round1(clusterPct),
-                                "shiftDetail", String.format(Locale.US, "%.0f%% of Gamma High faults occurred during %s.", clusterPct, shiftWindow)),
+                        metrics,
                         ctx.buildGammaSparkline(series, 72),
                         tailList(faultTimes, 10),
                         ruleId,
@@ -1832,13 +1976,15 @@ public final class SubsystemHealthEvaluator {
                 }
             }
 
-            if (worstCh >= 0 || morningCoronaDays >= minMorningDays) {
+            boolean singleChannelSpikes = worstCh >= 0;
+            boolean morningCondensation = morningCoronaDays >= minMorningDays;
+            if (singleChannelSpikes || morningCondensation) {
                 String observed;
-                if (worstCh >= 0 && morningCoronaDays >= minMorningDays) {
+                if (singleChannelSpikes && morningCondensation) {
                     observed = String.format(Locale.US,
                             "Neutron channel n%d exhibited %d spike bursts alongside early-morning (04:00-08:00 UTC) humidity-cycle elevation across %d days (%.1fx midday).",
                             worstCh + 1, worstChSpikes, morningCoronaDays, maxMorningRatio);
-                } else if (worstCh >= 0) {
+                } else if (singleChannelSpikes) {
                     observed = String.format(Locale.US,
                             "Single-channel neutron spike bursts observed on n%d (%d spikes across %d hours in 7d) while sibling channels remained nominal.",
                             worstCh + 1, worstChSpikes, chSpikeHours[worstCh]);
@@ -1847,6 +1993,17 @@ public final class SubsystemHealthEvaluator {
                             "Early-morning (04:00-08:00 UTC) anti-phase neutron background elevation detected across %d of the last 7 days (up to %.1fx midday baseline).",
                             morningCoronaDays, maxMorningRatio);
                 }
+                Map<String, Object> metrics = new LinkedHashMap<>();
+                metrics.put("channelDetail", observed);
+                metrics.put("singleChannelSpikes", singleChannelSpikes);
+                metrics.put("coronaSpikes7d", singleChannelSpikes ? worstChSpikes : 0);
+                if (singleChannelSpikes) {
+                    metrics.put("coronaChannel", "n" + (worstCh + 1));
+                    metrics.put("coronaSpikeHours7d", chSpikeHours[worstCh]);
+                }
+                metrics.put("morningCondensation", morningCondensation);
+                metrics.put("morningCoronaDays", morningCoronaDays);
+                metrics.put("morningCoronaRatio", SubsystemHealthModels.round1(maxMorningRatio));
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_NEUTRON_CORONA,
                         Severity.MAINTENANCE,
@@ -1859,7 +2016,7 @@ public final class SubsystemHealthEvaluator {
                         7,
                         Math.max(worstChSpikes, maxMorningRatio),
                         observed,
-                        Map.of("channelDetail", observed),
+                        metrics,
                         buildNeutronSparkline(series, 72),
                         tailList(faultTimes, 8),
                         ruleId,
@@ -1993,8 +2150,12 @@ public final class SubsystemHealthEvaluator {
                 }
             }
 
-            if (driftTriggered || abnormalFanoHours >= abnormalFanoHoursThr) {
+            boolean abnormalFano = abnormalFanoHours >= abnormalFanoHoursThr;
+            if (driftTriggered || abnormalFano) {
                 double effectiveShiftPct = driftTriggered ? absShiftPct : 0.0;
+                double worstFano = worstHighFano > 3.0
+                        ? worstHighFano
+                        : (Double.isFinite(worstLowFano) ? worstLowFano : 0.0);
                 Severity sev = (effectiveShiftPct >= 40.0 || worstHighFano > 5.0)
                         ? Severity.MAINTENANCE : Severity.ADVISORY;
                 String observed;
@@ -2017,6 +2178,14 @@ public final class SubsystemHealthEvaluator {
                 }
                 double rateMetric = Math.max(effectiveShiftPct,
                         worstHighFano > 3.0 ? worstHighFano : (double) abnormalFanoHours);
+                Map<String, Object> metrics = new LinkedHashMap<>();
+                metrics.put("rateShift", driftTriggered);
+                metrics.put("shiftPct", SubsystemHealthModels.round1(effectiveShiftPct));
+                metrics.put("baselineMean", SubsystemHealthModels.round2(baseMed));
+                metrics.put("recentMean", SubsystemHealthModels.round2(recentMed));
+                metrics.put("abnormalFano", abnormalFano);
+                metrics.put("abnormalFanoHours", abnormalFanoHours);
+                metrics.put("worstFano", SubsystemHealthModels.round2(worstFano));
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_NEUTRON_DRIFT,
                         sev,
@@ -2029,7 +2198,7 @@ public final class SubsystemHealthEvaluator {
                         14,
                         rateMetric,
                         observed,
-                        Map.of("shiftPct", SubsystemHealthModels.round1(effectiveShiftPct), "abnormalFanoHours", abnormalFanoHours),
+                        metrics,
                         buildNeutronSparkline(series, 72),
                         List.of(),
                         ruleId,
@@ -2363,10 +2532,16 @@ public final class SubsystemHealthEvaluator {
 
             Map<String, Object> metrics = new LinkedHashMap<>();
             metrics.put("simultaneousTamperLanes", maxSimulLanes);
-            metrics.put("batteryDepletionLanes", batteryDepletionLanes);
+            metrics.put("batteryDepletionLanes", batteryDepletionLanes.size());
             metrics.put("shortBatteryRuntime", shortBatteryRuntime);
             if (shortBatteryRuntime && Double.isFinite(minObservedSurvivalMin)) {
                 metrics.put("tamperToOfflineMinutes", SubsystemHealthModels.round1(minObservedSurvivalMin));
+            }
+            if (!bestClusterLaneLabels.isEmpty()) {
+                metrics.put("simultaneousTamperLaneLabels", String.join(", ", bestClusterLaneLabels));
+            }
+            if (!batteryDepletionLanes.isEmpty()) {
+                metrics.put("batteryDepletionLaneLabels", String.join(", ", batteryDepletionLanes));
             }
 
             return new TriggeredAssessment(
@@ -2640,9 +2815,21 @@ public final class SubsystemHealthEvaluator {
                 metrics.put("highGammaAlarmRate", highGammaAlarmRate);
                 metrics.put("deadOccupancySensor", deadOccupancySensor);
                 metrics.put("stuckEveryOccAlarming", stuckEveryOccAlarming);
+                metrics.put("ghostCount24h", ghost24h);
+                metrics.put("missingSpeedPct", SubsystemHealthModels.round1(missingRatio * 100.0));
+                if (overallModalSpeed != null) metrics.put("modalSpeedKph", SubsystemHealthModels.round1(overallModalSpeed));
                 metrics.put("gammaAlarmRatePct", SubsystemHealthModels.round2(gammaAlarmRatePct));
                 metrics.put("alarmRate24hPct", SubsystemHealthModels.round1(alarmRatio24h * 100.0));
-                if (overallModalSpeed != null) metrics.put("modalSpeedKph", overallModalSpeed);
+                metrics.put("occCount24h", occ24h);
+                metrics.put("occCount7d", occ7d);
+                metrics.put("alarmedOcc24h", alarmedOcc24h);
+                if (deadOccupancySensor) {
+                    metrics.put("offlinePct48h", SubsystemHealthModels.round1(offlinePct48h));
+                    metrics.put("siblingActiveAvgDaily", SubsystemHealthModels.round1(siblingActiveAvgDaily));
+                }
+                if (ghostAnomaly) {
+                    metrics.put("baselineDailyGhost", SubsystemHealthModels.round1(baselineDailyGhost));
+                }
 
                 Severity sev = stuckEveryOccAlarming ? Severity.MAINTENANCE : Severity.ADVISORY;
                 out.add(new TriggeredAssessment(
@@ -2802,11 +2989,24 @@ public final class SubsystemHealthEvaluator {
                     metric = Math.max(metric, webrelayErrors24h);
                 }
                 String observed = "Camera/Optics/OCR degradation: " + String.join("; ", parts) + ".";
+                double ocrDropPctVal = (baseOcrMed > 0.0 && !recentOcrP50.isEmpty())
+                        ? Math.max(0.0, ((baseOcrMed - recentOcrMed) / baseOcrMed) * 100.0)
+                        : 0.0;
                 Map<String, Object> metrics = new LinkedHashMap<>();
                 metrics.put("rtspChurn", rtspChurn);
                 metrics.put("nightLowLuma", nightLowLuma);
                 metrics.put("ocrConfidenceDrop", ocrDrop);
                 metrics.put("webrelayErrors", webrelayBurst);
+                metrics.put("cameraDrops24h", camDrops24h);
+                metrics.put("cameraOfflineSec24h", camOfflineSec24h);
+                metrics.put("nightLowLumaDays", lowLumaNights.size());
+                if (ocrDrop || (baseOcrMed > 0.0 && recentOcrAttempts > 0)) {
+                    metrics.put("ocrDropPct", SubsystemHealthModels.round1(ocrDropPctVal));
+                    metrics.put("ocrBaselineP50", SubsystemHealthModels.round2(baseOcrMed));
+                    metrics.put("ocrRecentP50", SubsystemHealthModels.round2(recentOcrMed));
+                }
+                metrics.put("ocrAttempts", recentOcrAttempts);
+                metrics.put("webrelayErrorCount24h", webrelayErrors24h);
                 metrics.put("detail", observed);
 
                 out.add(new TriggeredAssessment(
@@ -2939,7 +3139,9 @@ public final class SubsystemHealthEvaluator {
                 metrics.put("isolatedReboots7d", reboots7d);
                 metrics.put("filteredSiteRolloverHours", filteredSiteRolloverHours);
                 metrics.put("setupConfigChanged", hasConfigChange);
+                metrics.put("setupChangeCount", configChanges7d);
                 metrics.put("detectorMaskDisabled", hasMaskDrop);
+                metrics.put("maskDropCount", maskDrops7d);
                 metrics.put("clockSkew", hasClockSkew);
                 if (latestMask != null) metrics.put("latestDetectorMask", latestMask);
                 if (!summaries.isEmpty()) metrics.put("setupChangeSummary", String.join("; ", summaries));
@@ -3085,11 +3287,21 @@ public final class SubsystemHealthEvaluator {
                     parts.add(String.format(Locale.US, "RTC skew %.1fs / GPS fix loss %.1f%%", maxRtcSkew, gpsLossPct));
                 }
                 String observed = String.format(Locale.US, "Mobile unit %s (%s): %s.", label, model, String.join("; ", parts));
+                double fwhmDeltaPp = (latestFwhm != null && baseFwhmMed > 0.0) ? (latestFwhm - baseFwhmMed) : 0.0;
                 Map<String, Object> metrics = new LinkedHashMap<>();
                 metrics.put("batteryDecay", battIssue);
                 metrics.put("stabilizationIssue", stabIssue);
                 metrics.put("k40OrFwhmDrift", k40FwhmIssue);
                 metrics.put("rtcOrGpsIssue", rtcGpsIssue);
+                if (latestRuntime != null) metrics.put("runtimeMin", SubsystemHealthModels.round1(latestRuntime));
+                metrics.put("runtimeDecayPct", SubsystemHealthModels.round1(Math.max(0.0, runtimeDecayPct)));
+                if (latestStabP95 != null) metrics.put("stabP95Sec", SubsystemHealthModels.round1(latestStabP95));
+                metrics.put("lockLosses", lockLosses7d);
+                if (latestK40 != null) metrics.put("k40DriftPct", SubsystemHealthModels.round2(latestK40));
+                metrics.put("fwhmDeltaPp", SubsystemHealthModels.round2(fwhmDeltaPp));
+                if (latestFwhm != null) metrics.put("fwhmPct", SubsystemHealthModels.round2(latestFwhm));
+                metrics.put("rtcSkewSec", SubsystemHealthModels.round1(maxRtcSkew));
+                metrics.put("gpsLossPct", SubsystemHealthModels.round1(gpsLossPct));
                 metrics.put("detail", observed);
 
                 out.add(new TriggeredAssessment(
@@ -3221,7 +3433,8 @@ public final class SubsystemHealthEvaluator {
                         new ArrayList<>(laneMap.keySet()),
                         new ArrayList<>(laneMap.values()),
                         Math.max(1L, maxDur),
-                        summary
+                        summary,
+                        (int) (CORRELATED_DROP_WINDOW_MS / 1000L)
                 ));
                 i = j;
             } else {
@@ -3336,10 +3549,24 @@ public final class SubsystemHealthEvaluator {
             String observed = "Shared network infrastructure anomaly: " + String.join("; ", parts) + ".";
             Map<String, Object> metrics = new LinkedHashMap<>();
             metrics.put("correlatedBurst", correlatedBurst);
+            metrics.put("burstLanes", maxBurstLanes);
+            metrics.put("burstCount", outageGroups.size());
+            metrics.put("nicIssue", nicDowngrade);
             metrics.put("nicDegraded", nicDowngrade);
+            if (latestNicSpeed != null) metrics.put("nicSpeedMbps", latestNicSpeed);
+            if (linkSpeedDowngraded) metrics.put("nicPriorSpeedMbps", maxPriorNicSpeed);
+            metrics.put("nicLinkDowngraded", linkSpeedDowngraded);
+            metrics.put("nicErrors24h", nicRxTxErrors24h);
+            metrics.put("nicDropped24h", nicRxDropped24h);
+            metrics.put("nicCarrierChanges24h", nicCarrierChanges24h);
             metrics.put("ntpDrift", ntpDrift);
+            metrics.put("ntpOffsetMs", SubsystemHealthModels.round1(maxNtpOffsetMs));
+            metrics.put("uffIssue", uffSmbIssue);
             metrics.put("uffSmbIssue", uffSmbIssue);
+            metrics.put("uffErrors", uffErrors24h);
+            metrics.put("uffLatencyMs", SubsystemHealthModels.round1(maxUffLatencyMs));
             metrics.put("tunnelChurn", tunnelChurn);
+            metrics.put("tunnelDrops24h", tunnelDrops24h);
             metrics.put("detail", observed);
 
             return List.of(new TriggeredAssessment(
@@ -3368,14 +3595,20 @@ public final class SubsystemHealthEvaluator {
     // =========================================================================
     // 17. DIAG-HOST-STORAGE-THERMAL
     // =========================================================================
+    private static final double MIN_DISK_PROJECTION_SPAN_DAYS = 3.0;
+    private static final long DISK_PROJECTION_WINDOW_SECONDS = 30L * 86_400L;
+
     static Double computeProjectedDaysTo85PctDisk(List<HostHourRollup> hostRollups, HostHealthStatus latestSnap) {
-        Double currentPct = latestSnap != null ? latestSnap.diskUsedPct() : null;
-        List<double[]> points = new ArrayList<>(); // [dayOffset, diskUsedPct]
+        Double snapPct = latestSnap != null ? latestSnap.diskUsedPct() : null;
+        if (snapPct != null && snapPct >= 85.0) {
+            return 0.0;
+        }
+        Double currentPct = snapPct;
+        long latestRollupSec = Long.MIN_VALUE;
         if (hostRollups != null && !hostRollups.isEmpty()) {
-            long t0 = hostRollups.get(0).bucketHourEpochSec;
             for (HostHourRollup r : hostRollups) {
-                if (r.diskUsedPct != null) {
-                    points.add(new double[]{(r.bucketHourEpochSec - t0) / 86_400.0, r.diskUsedPct});
+                if (r != null && r.diskUsedPct != null && r.bucketHourEpochSec >= latestRollupSec) {
+                    latestRollupSec = r.bucketHourEpochSec;
                     currentPct = r.diskUsedPct;
                 }
             }
@@ -3386,11 +3619,36 @@ public final class SubsystemHealthEvaluator {
         if (currentPct >= 85.0) {
             return 0.0;
         }
+        if (latestRollupSec == Long.MIN_VALUE || hostRollups == null || hostRollups.size() < 2) {
+            return null;
+        }
+        long windowStartSec = latestRollupSec - DISK_PROJECTION_WINDOW_SECONDS;
+        long t0 = Long.MAX_VALUE;
+        for (HostHourRollup r : hostRollups) {
+            if (r != null && r.diskUsedPct != null && r.bucketHourEpochSec >= windowStartSec
+                    && r.bucketHourEpochSec < t0) {
+                t0 = r.bucketHourEpochSec;
+            }
+        }
+        if (t0 == Long.MAX_VALUE) {
+            return null;
+        }
+        List<double[]> points = new ArrayList<>(); // [dayOffset, diskUsedPct]
+        double minX = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY;
+        for (HostHourRollup r : hostRollups) {
+            if (r != null && r.diskUsedPct != null && r.bucketHourEpochSec >= windowStartSec) {
+                double x = (r.bucketHourEpochSec - t0) / 86_400.0;
+                points.add(new double[]{x, r.diskUsedPct});
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+            }
+        }
         if (points.size() < 2) {
             return null;
         }
-        double spanDays = points.get(points.size() - 1)[0] - points.get(0)[0];
-        if (spanDays < 0.5) {
+        double spanDays = maxX - minX;
+        if (spanDays < MIN_DISK_PROJECTION_SPAN_DAYS) {
             return null;
         }
         double meanX = 0.0;
@@ -3507,11 +3765,23 @@ public final class SubsystemHealthEvaluator {
             }
             String observed = "Host storage/thermal/maintenance warning: " + String.join("; ", parts) + ".";
             Map<String, Object> metrics = new LinkedHashMap<>();
+            metrics.put("nvmeIssue", smartWear);
             metrics.put("smartWear", smartWear);
+            if (nvmeWear != null) metrics.put("nvmeWearPct", SubsystemHealthModels.round1(nvmeWear));
+            if (nvmeSpare != null) metrics.put("nvmeSparePct", SubsystemHealthModels.round1(nvmeSpare));
+            if (nvmeMediaErrors != null) metrics.put("nvmeMediaErrors", nvmeMediaErrors);
+            if (usbWear != null) metrics.put("usbBackupWearPct", SubsystemHealthModels.round1(usbWear));
             metrics.put("thermalThrottle", thermalThrottle);
+            metrics.put("thermalThrottleHours24h", throttleHours24h);
+            metrics.put("diskPressure", diskBurn);
             metrics.put("diskBurnRate", diskBurn);
+            if (diskPct != null) metrics.put("diskUsedPct", SubsystemHealthModels.round1(diskPct));
+            if (projectedDaysTo85 != null) metrics.put("diskDaysTo85", SubsystemHealthModels.round1(projectedDaysTo85));
             metrics.put("staleBackup", staleBackup);
+            if (backupAgeH != null) metrics.put("backupAgeHours", SubsystemHealthModels.round1(backupAgeH));
+            metrics.put("tlsExpiring", tlsExpiry);
             metrics.put("tlsExpiry", tlsExpiry);
+            if (tlsDays != null) metrics.put("tlsDaysRemaining", tlsDays);
             metrics.put("detail", observed);
 
             return List.of(new TriggeredAssessment(
@@ -3607,9 +3877,17 @@ public final class SubsystemHealthEvaluator {
             String observed = "UPS power quality / battery health issue: " + String.join("; ", parts) + ".";
             Map<String, Object> metrics = new LinkedHashMap<>();
             metrics.put("replaceBattery", replaceBatt);
+            metrics.put("brownoutBurst", brownouts);
             metrics.put("brownouts", brownouts);
+            metrics.put("brownouts30d", brownouts30d);
+            metrics.put("outageBurst", outageBursts);
             metrics.put("outageBursts", outageBursts);
+            metrics.put("outages7d", outages7d);
+            metrics.put("outages30d", outages30d);
             metrics.put("runtimeDecay", runtimeDecay);
+            metrics.put("upsRuntimeDecayPct", SubsystemHealthModels.round1(Math.max(0.0, runtimeDecayPct)));
+            if (firstFullRtMin != null) metrics.put("upsInitialRuntimeMin", SubsystemHealthModels.round1(firstFullRtMin));
+            if (latestFullRtMin != null) metrics.put("upsLatestRuntimeMin", SubsystemHealthModels.round1(latestFullRtMin));
             metrics.put("detail", observed);
 
             return List.of(new TriggeredAssessment(
@@ -4010,12 +4288,14 @@ public final class SubsystemHealthEvaluator {
             ind.occurrenceCount = trig.occurrenceCount();
             ind.windowDays = trig.windowDays();
             ind.currentRateMetric = trig.currentRateMetric();
+            ind.metrics = sanitizeScalarMetrics(trig.metrics());
             ind.observedText = trig.observedText();
             ind.sparkline = trig.sparkline();
             ind.recentFaultTimestamps = trig.recentFaultTimestamps() != null
                     ? new ArrayList<>(trig.recentFaultTimestamps())
                     : new ArrayList<>();
-            ind.drilldownLinks = buildDrilldownLinks(trig.code().domain(), trig.code().subsystemType(), trig.targetLabel());
+            ind.drilldownLinks = buildDrilldownLinks(
+                    trig.code().domain(), trig.code().subsystemType(), trig.targetUid(), trig.targetLabel());
 
             // Layer 2 Modular Advisor Enrichment (honoring optional rule-suggested advisorId)
             EquipmentProfile profile = new EquipmentProfile(
@@ -4095,6 +4375,12 @@ public final class SubsystemHealthEvaluator {
         for (DiagnosticIndicator prev : prevByKey.values()) {
             if (prev == null || nextByKey.containsKey(prev.key())) {
                 continue;
+            }
+            if (prev.metrics == null) {
+                prev.metrics = new LinkedHashMap<>();
+            }
+            if (!isPerLaneSensorTarget(prev.domain, prev.subsystemType, prev.targetUid, prev.targetLabel)) {
+                prev.drilldownLinks = new DrilldownLinks(null, null);
             }
             if (IndicatorState.RESOLVED.name().equals(prev.state)) {
                 Instant resAt = parseInstantOrNull(prev.resolvedAt);
@@ -4256,10 +4542,62 @@ public final class SubsystemHealthEvaluator {
         return new SparklineSeries(ts, vals, List.of());
     }
 
-    private static DrilldownLinks buildDrilldownLinks(DiagnosticDomain domain, SubsystemType subsystemType, String targetLabel) {
-        if (domain != DiagnosticDomain.SENSORS || subsystemType == SubsystemType.MOBILE
-                || targetLabel == null || targetLabel.isBlank()
-                || targetLabel.startsWith("Site ")) {
+    static boolean isPerLaneSensorTarget(
+            String domainRaw,
+            String subsystemTypeRaw,
+            String targetUid,
+            String targetLabel
+    ) {
+        if (domainRaw == null || subsystemTypeRaw == null) {
+            return false;
+        }
+        try {
+            DiagnosticDomain domain = DiagnosticDomain.valueOf(domainRaw.trim().toUpperCase(Locale.ROOT));
+            SubsystemType subsystemType = SubsystemType.valueOf(subsystemTypeRaw.trim().toUpperCase(Locale.ROOT));
+            return isPerLaneSensorTarget(domain, subsystemType, targetUid, targetLabel);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    static boolean isPerLaneSensorTarget(
+            DiagnosticDomain domain,
+            SubsystemType subsystemType,
+            String targetUid,
+            String targetLabel
+    ) {
+        if (domain != DiagnosticDomain.SENSORS) {
+            return false;
+        }
+        if (subsystemType == null
+                || subsystemType == SubsystemType.MOBILE
+                || subsystemType == SubsystemType.NETWORK
+                || subsystemType == SubsystemType.STORAGE
+                || subsystemType == SubsystemType.UPS) {
+            return false;
+        }
+        if (targetUid == null || targetUid.isBlank()
+                || targetLabel == null || targetLabel.isBlank()) {
+            return false;
+        }
+        String uidLower = targetUid.trim().toLowerCase(Locale.ROOT);
+        if (uidLower.startsWith("host:") || uidLower.startsWith("site:") || uidLower.startsWith("mobile:")) {
+            return false;
+        }
+        String labelTrim = targetLabel.trim();
+        if (labelTrim.startsWith("Site ") || "OSCAR Host Server".equalsIgnoreCase(labelTrim)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static DrilldownLinks buildDrilldownLinks(
+            DiagnosticDomain domain,
+            SubsystemType subsystemType,
+            String targetUid,
+            String targetLabel
+    ) {
+        if (!isPerLaneSensorTarget(domain, subsystemType, targetUid, targetLabel)) {
             return new DrilldownLinks(null, null);
         }
         String enc = URLEncoder.encode(targetLabel, StandardCharsets.UTF_8);
@@ -4334,6 +4672,34 @@ public final class SubsystemHealthEvaluator {
 
     private static String safeStr(String s) {
         return s != null ? s : "";
+    }
+
+    static Map<String, Object> sanitizeScalarMetrics(Map<String, Object> raw) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (raw == null || raw.isEmpty()) {
+            return out;
+        }
+        for (Map.Entry<String, Object> entry : raw.entrySet()) {
+            String key = entry.getKey();
+            Object val = entry.getValue();
+            if (key == null || key.isBlank() || val == null || INTERNAL_ADVISOR_ONLY_METRIC_KEYS.contains(key)) {
+                continue;
+            }
+            if (val instanceof Boolean || val instanceof String) {
+                out.put(key, val);
+            } else if (val instanceof Double d) {
+                if (Double.isFinite(d)) {
+                    out.put(key, d == 0.0 ? 0.0 : d);
+                }
+            } else if (val instanceof Float f) {
+                if (Float.isFinite(f)) {
+                    out.put(key, f == 0.0f ? 0.0f : f);
+                }
+            } else if (val instanceof Number) {
+                out.put(key, val);
+            }
+        }
+        return out;
     }
 
     private static List<String> tailList(List<String> list, int max) {

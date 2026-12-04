@@ -542,6 +542,7 @@ public final class SubsystemHealthModels {
         public int occurrenceCount;
         public int windowDays;
         public double currentRateMetric;
+        public Map<String, Object> metrics = new LinkedHashMap<>();
         public String observedText;
         public String operatorImpact;
         public List<String> possibleCauses = new ArrayList<>();
@@ -580,6 +581,7 @@ public final class SubsystemHealthModels {
             m.put("occurrenceCount", occurrenceCount);
             m.put("windowDays", windowDays);
             m.put("currentRateMetric", round3(currentRateMetric));
+            m.put("metrics", metrics != null ? metrics : Map.of());
             m.put("observedText", observedText);
             m.put("operatorImpact", operatorImpact);
             m.put("possibleCauses", possibleCauses != null ? possibleCauses : List.of());
@@ -664,14 +666,29 @@ public final class SubsystemHealthModels {
             List<String> affectedLaneUids,
             List<String> affectedLaneLabels,
             long durationSeconds,
-            String summary
+            String summary,
+            int windowSeconds
     ) {
+        public CorrelatedOutageGroup(
+                String groupId,
+                String occurredAt,
+                List<String> affectedLaneUids,
+                List<String> affectedLaneLabels,
+                long durationSeconds,
+                String summary
+        ) {
+            this(groupId, occurredAt, affectedLaneUids, affectedLaneLabels, durationSeconds, summary, 3);
+        }
+
         public Map<String, Object> toMap() {
+            List<String> safeUids = affectedLaneUids != null ? affectedLaneUids : List.of();
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("groupId", groupId);
             m.put("occurredAt", occurredAt);
-            m.put("affectedLaneUids", affectedLaneUids != null ? affectedLaneUids : List.of());
+            m.put("affectedLaneUids", safeUids);
             m.put("affectedLaneLabels", affectedLaneLabels != null ? affectedLaneLabels : List.of());
+            m.put("affectedLaneCount", safeUids.size());
+            m.put("windowSeconds", windowSeconds > 0 ? windowSeconds : 3);
             m.put("durationSeconds", durationSeconds);
             m.put("summary", summary);
             return m;
@@ -683,15 +700,30 @@ public final class SubsystemHealthModels {
             String startedAt,
             String lastSeenAt,
             int affectedLanesCount,
+            double peakRisePct,
+            double decayHours,
             String summary,
             String secondaryInspectionNote
     ) {
+        public WeatherNotice(
+                String dtcCode,
+                String startedAt,
+                String lastSeenAt,
+                int affectedLanesCount,
+                String summary,
+                String secondaryInspectionNote
+        ) {
+            this(dtcCode, startedAt, lastSeenAt, affectedLanesCount, 0.0, 0.0, summary, secondaryInspectionNote);
+        }
+
         public Map<String, Object> toMap() {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("dtcCode", dtcCode);
             m.put("startedAt", startedAt);
             m.put("lastSeenAt", lastSeenAt);
             m.put("affectedLanesCount", affectedLanesCount);
+            m.put("peakRisePct", round1(peakRisePct));
+            m.put("decayHours", round1(decayHours));
             m.put("summary", summary);
             m.put("secondaryInspectionNote", secondaryInspectionNote);
             return m;
