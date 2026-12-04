@@ -150,7 +150,7 @@ Ouvrez `https://<hote-oscar>/sensorhub/admin` et saisissez les identifiants cré
 
 ### 3.1 Langue
 
-Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 36 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
+Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 37 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
 
 ### 3.2 Trois actions différentes
 
@@ -945,6 +945,23 @@ OSCAR normalise chaque voie par rapport à la médiane horaire du site dès que 
 
 Pour les formules complètes, les garde-fous contre les faux positifs, les bornes réglables `[min, max]` et les modèles `ServiceLoader` de couches 1 et 2, consultez le [Guide développeur de santé prédictive des sous-systèmes](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md).
 
+![Onglet Problèmes de maintenance dans État de santé affichant les alertes groupées, les explications en langage clair et les commandes Acquitter/Résoudre](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
+
+![Onglet Matrice de flotte et mobiles affichant la carte thermique de santé sur 50 voies](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
+
+![Onglet Hôte, alimentation et règles affichant la télémétrie matérielle en lecture seule, l’indexation historique et les Règles d’évaluation](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
+
+<details class="oscar-video-guide">
+  <summary>Guide vidéo (#37) : Trier la santé prédictive des sous-systèmes, la matrice de flotte et la télémétrie</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/37-predictive-subsystem-health.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/37-predictive-subsystem-health.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/37-predictive-subsystem-health.vtt" srclang="fr" label="Français" default>
+    <track kind="captions" src="/video-guides/captions/el/37-predictive-subsystem-health.vtt" srclang="el" label="Ελληνικά">
+  </video>
+</details>
+
 #### Surveillance native d’onduleur (UPS) et alertes actives de coupure secteur
 
 Lorsque la surveillance d'onduleur de l'hôte est configurée, **État de santé** (`/health`) affiche une carte en direct **Alimentation onduleur (UPS)** qui lit les instantanés électriques publiés par l'hôte via un montage sécurisé en lecture seule (sans élévation de privilèges des conteneurs). Les déploiements sans onduleur configuré restent en état `UNCONFIGURED` et **n'affichent rien** sur `/health` ni dans la barre supérieure.
@@ -1313,7 +1330,7 @@ Sur les sites équipés de scanners rayons X NII (`UFF 2.0` ou `UFF 3.0.0`) :
 
 ### Parcours guidé de révision (`:443`) et bac à sable éphémère de formation pratique (`:8444`)
 
-- **Mode révision en lecture seule (`:443`) :** Tout utilisateur connecté peut cliquer sur **Parcours guidé** (**icône de toque universitaire** dans la barre supérieure, ou dans **Aide (`?`)**, **icône de point d'interrogation cerclé (`?`)**) sur la console opérationnelle sans créer de fausses alarmes ni modifier les données réelles. Il propose les **22 ateliers par rôle** en `en`, `es`, `fr` et `el` (avec glossaire, points d'attention, guide des rôles et suivi d'avancement), les **36 guides vidéo hors ligne `1080p` à `30 i/s`** avec sous-titres automatiques, des captures annotées et des boutons **Mettre l'icône en évidence** pour repérer **État de santé** ou tout contrôle à l'écran.
+- **Mode révision en lecture seule (`:443`) :** Tout utilisateur connecté peut cliquer sur **Parcours guidé** (**icône de toque universitaire** dans la barre supérieure, ou dans **Aide (`?`)**, **icône de point d'interrogation cerclé (`?`)**) sur la console opérationnelle sans créer de fausses alarmes ni modifier les données réelles. Il propose les **22 ateliers par rôle** en `en`, `es`, `fr` et `el` (avec glossaire, points d'attention, guide des rôles et suivi d'avancement), les **37 guides vidéo hors ligne `1080p` à `30 i/s`** avec sous-titres automatiques, des captures annotées et des boutons **Mettre l'icône en évidence** pour repérer **État de santé** ou tout contrôle à l'écran.
 - **Lancer le Bac à sable de formation pratique (`oscar-sandbox`, `:8444`) :** Entraînez-vous à injecter des alarmes, téléverser des échantillons ou configurer des voies sans toucher aux capteurs réels. Lancez-le en 1 clic depuis **Parcours guidé** / **Aide (`?`)** (lorsque `sudo bash oscar.sh sandbox enable-ui-bridge` est activé sous Ubuntu) ou via CLI (tout utilisateur connecté peut le démarrer ; `stop`/`reset` anticipé est réservé aux **Administrateurs**) :
   - **Ubuntu Server 24.04 / 26.04 LTS :** `sudo bash oscar.sh sandbox start` (arrêt et purge avec `sudo bash oscar.sh sandbox stop`).
   - **Windows 11 + WSL 2 :** `.\oscar.bat sandbox start` (arrêt et purge avec `.\oscar.bat sandbox stop`).

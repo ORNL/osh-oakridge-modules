@@ -150,7 +150,7 @@ Abra `https://<host-oscar>/sensorhub/admin` e introduzca las credenciales creada
 
 ### 3.1 Idioma
 
-Use el selector de idioma (o **Configuración**, identificada por el **icono de engranaje**) de la parte superior de la administración o de OSCAR Viewer. Se admiten inglés, español, francés y griego. La preferencia se comparte entre ambas interfaces y se aplica al cargar o recargar la otra interfaz. Esta pestaña README abre automáticamente el manual localizado, y las 36 videoguías sin conexión `1080p` a `30 fps` incluyen pistas nativas de subtítulos en inglés (`en`), español (`es`), francés (`fr`) y griego (`el`) que cambian automáticamente según el idioma seleccionado por el operador. Tras cada actualización de OSCAR, abra **Ayuda (`?`) → Novedades** para revisar cambios en controles y enlaces directos a la ayuda y videoguías actualizadas.
+Use el selector de idioma (o **Configuración**, identificada por el **icono de engranaje**) de la parte superior de la administración o de OSCAR Viewer. Se admiten inglés, español, francés y griego. La preferencia se comparte entre ambas interfaces y se aplica al cargar o recargar la otra interfaz. Esta pestaña README abre automáticamente el manual localizado, y las 37 videoguías sin conexión `1080p` a `30 fps` incluyen pistas nativas de subtítulos en inglés (`en`), español (`es`), francés (`fr`) y griego (`el`) que cambian automáticamente según el idioma seleccionado por el operador. Tras cada actualización de OSCAR, abra **Ayuda (`?`) → Novedades** para revisar cambios en controles y enlaces directos a la ayuda y videoguías actualizadas.
 
 ### 3.2 Tres acciones distintas
 
@@ -946,6 +946,23 @@ OSCAR normaliza cada carril frente a la mediana horaria del sitio cuando al meno
 
 Para consultar fórmulas completas, salvaguardas contra falsos positivos, límites ajustables `[min, max]` y plantillas `ServiceLoader` de Capa 1 y Capa 2, consulte la [Guía para desarrolladores de salud predictiva de subsistemas](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md).
 
+![Pestaña Incidencias de mantenimiento en Estado de salud con alertas agrupadas, pistas en lenguaje claro y controles Confirmar/Resolver](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
+
+![Pestaña Matriz de flota y móviles mostrando el mapa de calor de salud de 50 carriles](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
+
+![Pestaña Servidor, energía y reglas con telemetría de hardware en solo lectura, indexación histórica y Reglas de evaluación](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
+
+<details class="oscar-video-guide">
+  <summary>Videoguía (#37): Diagnosticar salud predictiva de subsistemas, matriz de flota y telemetría</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/37-predictive-subsystem-health.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/37-predictive-subsystem-health.vtt" srclang="es" label="Español" default>
+    <track kind="captions" src="/video-guides/captions/fr/37-predictive-subsystem-health.vtt" srclang="fr" label="Français">
+    <track kind="captions" src="/video-guides/captions/el/37-predictive-subsystem-health.vtt" srclang="el" label="Ελληνικά">
+  </video>
+</details>
+
 #### Supervisión nativa de SAI/UPS y alertas activas de corte eléctrico
 
 Cuando la supervisión de UPS del host está configurada, **Estado de salud** (`/health`) muestra una tarjeta en vivo **Alimentación SAI (UPS)** que lee instantáneas de energía publicadas por el servidor mediante un montaje seguro de solo lectura (sin escalada de privilegios en contenedores). Las instalaciones sin UPS configurado permanecen en estado `UNCONFIGURED` y **no muestran nada** en `/health` ni en la barra superior.
@@ -1314,7 +1331,7 @@ En instalaciones que operan junto a escáneres NII de rayos X (`UFF 2.0` o `UFF 
 
 ### Recorrido guiado de repaso (`:443`) y entorno práctico efímero de formación (`:8444`)
 
-- **Modo de repaso de solo lectura (`:443`):** Cualquier usuario autenticado puede pulsar **Recorrido guiado** (**icono de birrete** en la barra superior, o dentro de **Ayuda (`?`)**, **icono de signo de interrogación en círculo (`?`)**) en la consola operativa sin generar alarmas falsas ni alterar datos reales. Incluye los **22 laboratorios por rol** en `en`, `es`, `fr` y `el` (con términos clave, errores frecuentes, guía de permisos y barras de progreso), las **36 videoguías sin conexión `1080p` a `30 fps`** con subtítulos automáticos, capturas comentadas y botones **Resaltar icono** de 1 clic para señalar **Estado de salud** o cualquier control en pantalla.
+- **Modo de repaso de solo lectura (`:443`):** Cualquier usuario autenticado puede pulsar **Recorrido guiado** (**icono de birrete** en la barra superior, o dentro de **Ayuda (`?`)**, **icono de signo de interrogación en círculo (`?`)**) en la consola operativa sin generar alarmas falsas ni alterar datos reales. Incluye los **22 laboratorios por rol** en `en`, `es`, `fr` y `el` (con términos clave, errores frecuentes, guía de permisos y barras de progreso), las **37 videoguías sin conexión `1080p` a `30 fps`** con subtítulos automáticos, capturas comentadas y botones **Resaltar icono** de 1 clic para señalar **Estado de salud** o cualquier control en pantalla.
 - **Iniciar el Entorno práctico de formación (`oscar-sandbox`, `:8444`):** Practique la inyección de alarmas, subida de muestras o edición de carriles con total seguridad antes de modificar sensores reales. Inícielo en 1 clic desde **Recorrido guiado** / **Ayuda (`?`)** (cuando `sudo bash oscar.sh sandbox enable-ui-bridge` está activo en Ubuntu) o por CLI (cualquier usuario autenticado puede iniciarlo; `stop`/`reset` anticipado requiere **Administrador**):
   - **Ubuntu Server 24.04 / 26.04 LTS:** `sudo bash oscar.sh sandbox start` (detener y borrar con `sudo bash oscar.sh sandbox stop`).
   - **Windows 11 + WSL 2:** `.\oscar.bat sandbox start` (detener y borrar con `.\oscar.bat sandbox stop`).

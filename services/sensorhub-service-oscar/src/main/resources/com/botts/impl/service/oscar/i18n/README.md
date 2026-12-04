@@ -150,7 +150,7 @@ Open `https://<oscar-host>/sensorhub/admin` and enter the administrator credenti
 
 ### 3.1 Language
 
-Use the language selector (or **Settings**, marked by the **gear icon**) at the top of the administration interface or OSCAR Viewer. English, Spanish, French, and Greek are supported. The choice is shared between the two interfaces and takes effect when the destination interface loads or reloads. This README tab automatically opens the matching localized manual, and all 36 bundled offline `1080p` `30 fps` video guides include native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected language. After any OSCAR upgrade, open **Help (`?`) → What's New** to review user-impacting control updates and jump directly to updated Help tabs and video guides.
+Use the language selector (or **Settings**, marked by the **gear icon**) at the top of the administration interface or OSCAR Viewer. English, Spanish, French, and Greek are supported. The choice is shared between the two interfaces and takes effect when the destination interface loads or reloads. This README tab automatically opens the matching localized manual, and all 37 bundled offline `1080p` `30 fps` video guides include native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected language. After any OSCAR upgrade, open **Help (`?`) → What's New** to review user-impacting control updates and jump directly to updated Help tabs and video guides.
 
 ### 3.2 Three actions that are easy to confuse
 
@@ -958,6 +958,23 @@ OSCAR cross-normalizes lanes against the site hourly median whenever at least `4
 
 For full rule formulas, false-positive suppression guards, tunable `[min, max]` bounds, and custom Layer 1/Layer 2 `ServiceLoader` SPI templates, see the [Predictive Subsystem Health Developer Guide](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md).
 
+![Maintenance Issues tab on Status of Health showing grouped alerts, expanded plain-language clues, and Acknowledge/Resolve controls](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
+
+![Fleet Matrix & Mobile tab displaying the 50-lane health heatmap across trailing days](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
+
+![Host, Power & Rules tab displaying read-only hardware telemetry, Historical Rollup Backfill, and Assessment Rules](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
+
+<details class="oscar-video-guide">
+  <summary>Video guide (#37): Triage Predictive Subsystem Health, Fleet Matrix &amp; Host Telemetry</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/37-predictive-subsystem-health.vtt" srclang="en" label="English" default>
+    <track kind="captions" src="/video-guides/captions/es/37-predictive-subsystem-health.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/37-predictive-subsystem-health.vtt" srclang="fr" label="Français">
+    <track kind="captions" src="/video-guides/captions/el/37-predictive-subsystem-health.vtt" srclang="el" label="Ελληνικά">
+  </video>
+</details>
+
 #### Native UPS Monitoring &amp; Active Power-Loss Alerts
 
 When host UPS monitoring is configured, **Status of Health** (`/health`) displays a live **UPS Power** status card reading host-published power snapshots over a secure read-only mount (with zero container privilege escalation). Deployments without UPS monitoring configured remain in `UNCONFIGURED` state and display **nothing** on `/health` or in the top navigation bar.
@@ -1337,7 +1354,7 @@ For portals operating alongside cargo X-ray NII scanners (`UFF 2.0` or `UFF 3.0.
 
 ### Guided walkthrough refresher (`:443`) and ephemeral hands-on training sandbox (`:8444`)
 
-- **Read-Only Refresher Mode (`:443`):** Any signed-in user can click **Guided Walkthrough** (**graduation-cap icon** in the top bar, or inside **Help (`?`)**, **circled question-mark (`?`) icon**) on the live console without creating fake alarms or modifying operational data. It provides all **22 role-based labs** in `en`, `es`, `fr`, and `el` (with plain-language key terms, common pitfalls, role guides, and progress bars), all **36 bundled offline `1080p` `30 fps` video guides** with auto-switching subtitles, annotated screenshots, and 1-click **Highlight Icon** buttons to spotlight **Status of Health** or any console tool on screen.
+- **Read-Only Refresher Mode (`:443`):** Any signed-in user can click **Guided Walkthrough** (**graduation-cap icon** in the top bar, or inside **Help (`?`)**, **circled question-mark (`?`) icon**) on the live console without creating fake alarms or modifying operational data. It provides all **22 role-based labs** in `en`, `es`, `fr`, and `el` (with plain-language key terms, common pitfalls, role guides, and progress bars), all **37 bundled offline `1080p` `30 fps` video guides** with auto-switching subtitles, annotated screenshots, and 1-click **Highlight Icon** buttons to spotlight **Status of Health** or any console tool on screen.
 - **Launch the Hands-On Training Sandbox (`oscar-sandbox`, `:8444`):** Practice injecting alarms, uploading sample files, or editing lanes safely before touching live sensors. Launch in 1 click from **Guided Walkthrough** / **Help (`?`)** (when `sudo bash oscar.sh sandbox enable-ui-bridge` is enabled on Ubuntu) or via CLI (any signed-in user can start; early `stop`/`reset` requires **Administrator**):
   - **Ubuntu Server 24.04 / 26.04 LTS:** `sudo bash oscar.sh sandbox start` (stop and wipe with `sudo bash oscar.sh sandbox stop`).
   - **Windows 11 + WSL 2:** `.\oscar.bat sandbox start` (stop and wipe with `.\oscar.bat sandbox stop`).

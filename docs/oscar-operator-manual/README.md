@@ -7,9 +7,9 @@ The localized OSCAR 4.1.0 administrator and operator manuals are loaded directly
 - [Français](../../services/sensorhub-service-oscar/src/main/resources/com/botts/impl/service/oscar/i18n/README_fr.md)
 - [Ελληνικά](../../services/sensorhub-service-oscar/src/main/resources/com/botts/impl/service/oscar/i18n/README_el.md)
 
-The `images` directory contains all **61** shared, ordered training screenshots (`images/01-certificate-warning.png` through `images/61-ups-power-loss-alert-banner.png`), covering Custom Widget Dashboards (`/dashboards`), Mobile Detector live GPS mapping and `/lane-view` spectroscopy, Android Root CA import, Native UPS Monitoring on `/health`, and the global Active Power-Loss Alert banner. Keep image filenames stable because all four localized manuals reference their upstream raw GitHub URLs so screenshots also render inside the SensorHub Admin README panel.
+The `images` directory contains all **64** shared, ordered training screenshots (`images/01-certificate-warning.png` through `images/64-predictive-subsystem-health-infrastructure.png`), covering Custom Widget Dashboards (`/dashboards`), Mobile Detector live GPS mapping and `/lane-view` spectroscopy, Android Root CA import, Native UPS Monitoring on `/health`, the global Active Power-Loss Alert banner, and the 4-tab Predictive Subsystem Health console (Maintenance Issues, Fleet Matrix, and Host & Power telemetry). Keep image filenames stable because all four localized manuals reference their upstream raw GitHub URLs so screenshots also render inside the SensorHub Admin README panel.
 
-Companion bite-sized `1080p` `30 fps` workflow screen recordings are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides). All **36** bundled offline video guides ship with native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected UI language.
+Companion bite-sized `1080p` `30 fps` workflow screen recordings are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides). All **37** bundled offline video guides ship with native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected UI language.
 
 ## Deployment methods
 
