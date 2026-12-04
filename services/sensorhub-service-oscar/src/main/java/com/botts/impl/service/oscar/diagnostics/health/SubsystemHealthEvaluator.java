@@ -761,7 +761,7 @@ public final class SubsystemHealthEvaluator {
 
             TriggeredAssessment shortTerm = evaluateShortTermGammaDrift(
                     laneUid, laneLabel, opView, family, driverModel,
-                    series, rainHours, ctx.tamperEvents(), window14dStart,
+                    series, rainHours, ctx.peerBaseline(), ctx.tamperEvents(), window14dStart,
                     shortTermShiftThresholdPct, maintenanceShiftThresholdPct,
                     sparkline, ruleId, ruleVersion);
             if (shortTerm != null) {
@@ -789,6 +789,7 @@ public final class SubsystemHealthEvaluator {
             String driverModel,
             List<LaneHourRollup> series,
             Set<Long> rainHours,
+            PeerBaselineResult peerBaseline,
             List<TamperEvent> tamperEvents,
             long window14dStart,
             double shortTermShiftThresholdPct,
@@ -810,13 +811,31 @@ public final class SubsystemHealthEvaluator {
         long latestHour = clean.get(clean.size() - 1).bucketHourEpochSec;
         long recentCutoff = latestHour - (23L * 3600L);
 
+        boolean usePeerNorm = peerBaseline != null
+                && PeerBaselineNormalizer.PEER_MODE_SITE_MEDIAN.equals(peerBaseline.peerMode());
         List<Double> baseVals = new ArrayList<>();
         List<Double> recentVals = new ArrayList<>();
+        List<Double> basePeerRatios = usePeerNorm ? new ArrayList<>() : List.of();
+        List<Double> recentPeerRatios = usePeerNorm ? new ArrayList<>() : List.of();
         for (LaneHourRollup r : clean) {
             if (r.bucketHourEpochSec < recentCutoff) {
                 baseVals.add(r.gammaBgMean);
+                if (usePeerNorm) {
+                    PeerBaselineNormalizer.PeerEnvelopePoint pt =
+                            peerBaseline.siteEnvelopeByHour().get(r.bucketHourEpochSec);
+                    if (pt != null && pt.laneCount() >= 2 && pt.p50() > 0.0) {
+                        basePeerRatios.add(r.gammaBgMean / pt.p50());
+                    }
+                }
             } else {
                 recentVals.add(r.gammaBgMean);
+                if (usePeerNorm) {
+                    PeerBaselineNormalizer.PeerEnvelopePoint pt =
+                            peerBaseline.siteEnvelopeByHour().get(r.bucketHourEpochSec);
+                    if (pt != null && pt.laneCount() >= 2 && pt.p50() > 0.0) {
+                        recentPeerRatios.add(r.gammaBgMean / pt.p50());
+                    }
+                }
             }
         }
         if (baseVals.size() < 12 || recentVals.size() < 20) {
@@ -831,6 +850,18 @@ public final class SubsystemHealthEvaluator {
         double absShiftPct = Math.abs(signedShiftPct);
         if (absShiftPct < shortTermShiftThresholdPct) {
             return null;
+        }
+
+        // Suppress site-wide environmental/baseline shifts when lane tracks the site peer median
+        if (usePeerNorm && basePeerRatios.size() >= 12 && recentPeerRatios.size() >= 20) {
+            double basePeerMed = PeerBaselineNormalizer.median(basePeerRatios);
+            double recentPeerMed = PeerBaselineNormalizer.median(recentPeerRatios);
+            if (basePeerMed > 0.0) {
+                double peerRatioShiftPct = ((recentPeerMed - basePeerMed) / basePeerMed) * 100.0;
+                if (Math.abs(peerRatioShiftPct) < shortTermShiftThresholdPct * 0.60) {
+                    return null;
+                }
+            }
         }
 
         // Verify shift is sustained across >=75% of recent 24h (not a short spike)
@@ -1286,6 +1317,19 @@ public final class SubsystemHealthEvaluator {
         return laneMedians.size() >= 4 ? PeerBaselineNormalizer.median(laneMedians) : Double.NaN;
     }
 
+    static double gammaBidirectionalHighThreshold(double mean) {
+        return mean + Math.max(mean * 0.5, 5.5 * Math.sqrt(mean));
+    }
+
+    static double gammaBidirectionalLowThreshold(double mean) {
+        return Math.max(0.0, mean - Math.max(mean * 0.5, 4.5 * Math.sqrt(mean)));
+    }
+
+    static double neutronSingleChannelSpikeThreshold(double siblingAvg) {
+        double safeSib = Math.max(0.0, siblingAvg);
+        return Math.max(8.0, Math.max(safeSib * 5.0, safeSib + 7.0 * Math.sqrt(Math.max(safeSib, 1.0))));
+    }
+
     public static List<TriggeredAssessment> evaluateGammaHvShortRule(
             AssessmentContext ctx,
             String ruleId,
@@ -1344,30 +1388,38 @@ public final class SubsystemHealthEvaluator {
                 boolean hourBad = false;
                 boolean hourCritical = false;
                 boolean anyChBidirectional = false;
+                boolean hasGrossFano = Double.isFinite(r.gammaFanoRatio) && r.gammaFanoRatio > 0.0;
 
                 for (int c = 0; c < 4; c++) {
                     boolean chBad = false;
                     boolean hasBiSpikes = r.gammaChannelBidirectionalSpikes != null
                             && r.gammaChannelBidirectionalSpikes.length == 4
                             && r.gammaChannelBidirectionalSpikes[c] > 0;
-                    boolean hasBiExcursion = r.gammaChannelMeans != null && r.gammaChannelMeans.length == 4
+                    boolean hasBiExcursion = false;
+                    if (r.gammaChannelMeans != null && r.gammaChannelMeans.length == 4
                             && r.gammaChannelMax != null && r.gammaChannelMax.length == 4
                             && r.gammaChannelMin != null && r.gammaChannelMin.length == 4
-                            && r.gammaChannelMeans[c] > 5.0
-                            && r.gammaChannelMax[c] > r.gammaChannelMeans[c] * 1.5
-                            && r.gammaChannelMin[c] < r.gammaChannelMeans[c] * 0.5;
+                            && r.gammaChannelMeans[c] > 5.0) {
+                        double mean = r.gammaChannelMeans[c];
+                        hasBiExcursion = r.gammaChannelMax[c] > gammaBidirectionalHighThreshold(mean)
+                                && r.gammaChannelMin[c] < gammaBidirectionalLowThreshold(mean);
+                    }
                     if (hasBiSpikes || hasBiExcursion) {
-                        chBad = true;
                         anyChBidirectional = true;
                     }
 
-                    if (r.gammaChannelFano != null && r.gammaChannelFano.length == 4) {
+                    boolean hasChannelFano = r.gammaChannelFano != null
+                            && r.gammaChannelFano.length == 4
+                            && Double.isFinite(r.gammaChannelFano[c])
+                            && r.gammaChannelFano[c] > 0.0;
+                    if (hasChannelFano) {
                         double cf = r.gammaChannelFano[c];
                         if (cf > highFanoThr || (cf > pairedFanoThr && (hasBiSpikes || hasBiExcursion))) {
                             chBad = true;
-                            if (cf > maxFano) maxFano = cf;
+                            maxFano = Math.max(maxFano, cf);
                         } else if (r.gammaSampleCount >= 10L && r.gammaChannelMeans != null
-                                && r.gammaChannelMeans[c] > 1.0 && cf > 0.0) {
+                                && r.gammaChannelMeans.length == 4
+                                && r.gammaChannelMeans[c] > 1.0) {
                             boolean hasPoissonSibling = false;
                             for (int o = 0; o < 4; o++) {
                                 if (o != c && Double.isFinite(r.gammaChannelFano[o]) && r.gammaChannelFano[o] >= 0.35) {
@@ -1384,6 +1436,13 @@ public final class SubsystemHealthEvaluator {
                                 if (cf < minFano) minFano = cf;
                             }
                         }
+                    } else if (hasGrossFano) {
+                        if (r.gammaFanoRatio > pairedFanoThr && (hasBiSpikes || hasBiExcursion)) {
+                            chBad = true;
+                            maxFano = Math.max(maxFano, r.gammaFanoRatio);
+                        }
+                    } else if (hasBiExcursion) {
+                        chBad = true;
                     }
                     if (r.gammaChannelMeans != null && r.gammaChannelMeans.length == 4) {
                         double[] sibs = new double[3];
@@ -1401,9 +1460,10 @@ public final class SubsystemHealthEvaluator {
                     }
                 }
 
-                if (r.gammaFanoRatio > highFanoThr || (r.gammaFanoRatio > pairedFanoThr && anyChBidirectional)) {
+                if (hasGrossFano && (r.gammaFanoRatio > highFanoThr
+                        || (r.gammaFanoRatio > pairedFanoThr && anyChBidirectional))) {
                     hourBad = true;
-                    if (r.gammaFanoRatio > maxFano) maxFano = r.gammaFanoRatio;
+                    maxFano = Math.max(maxFano, r.gammaFanoRatio);
                 }
                 if (r.gammaSampleCount >= 10L && r.gammaBgMean > 5.0 && r.gammaFanoRatio > 0.0 && r.gammaFanoRatio < 0.05) {
                     boolean flatGrossWithoutChannels = !multiLaneSite
@@ -1436,11 +1496,24 @@ public final class SubsystemHealthEvaluator {
                         : Severity.MAINTENANCE;
                 String detail;
                 if (badHours >= minBadHours24h) {
-                    String baseDetail = stuckOrDeadHours >= 3
-                            ? String.format(Locale.US, "Stuck/dead scaler or ground-short behavior on %s across %d hours in 24h (min Fano %.2f, max Fano %.2f)",
-                                    chStr, badHours, Double.isFinite(minFano) ? minFano : 0.0, maxFano)
-                            : String.format(Locale.US, "Bidirectional HV spikes or excess noise (max Fano %.2f) on %s across %d hours in 24h",
-                                    maxFano, chStr, badHours);
+                    String baseDetail;
+                    if (stuckOrDeadHours >= 3) {
+                        baseDetail = Double.isFinite(minFano)
+                                ? String.format(Locale.US,
+                                        "Stuck or dead gamma channel on %s across %d hours in 24h (abnormally flat noise ratio %.2f vs. ~1.0 normal)",
+                                        chStr, badHours, minFano)
+                                : String.format(Locale.US,
+                                        "Stuck or dead gamma channel on %s across %d hours in 24h",
+                                        chStr, badHours);
+                    } else if (maxFano > 0.0) {
+                        baseDetail = String.format(Locale.US,
+                                "Abnormal high-voltage electrical noise or bidirectional swings on %s across %d hours in 24h (peak variance-to-mean ratio %.2f vs. ~1.0 normal)",
+                                chStr, badHours, maxFano);
+                    } else {
+                        baseDetail = String.format(Locale.US,
+                                "Bidirectional high-voltage count swings on %s across %d hours in 24h",
+                                chStr, badHours);
+                    }
                     detail = repeatedGammaLow
                             ? String.format(Locale.US, "%s; additionally, %d Gamma Low (GL) faults occurred in 7d (%d in 24h).", baseDetail, gammaLow7d, gammaLow24h)
                             : baseDetail + ".";
@@ -1687,8 +1760,14 @@ public final class SubsystemHealthEvaluator {
                 if (r.neutronChannelSpikes != null && r.neutronChannelSpikes.length == 4) {
                     for (int c = 0; c < 4; c++) {
                         if (r.neutronChannelSpikes[c] > 0) {
-                            chSpikeTotal[c] += r.neutronChannelSpikes[c];
-                            hourSpiked[c] = true;
+                            boolean legacySubFloor = r.neutronChannelMax != null
+                                    && r.neutronChannelMax.length == 4
+                                    && r.neutronChannelMax[c] > 0.0
+                                    && r.neutronChannelMax[c] < 8.0;
+                            if (!legacySubFloor) {
+                                chSpikeTotal[c] += r.neutronChannelSpikes[c];
+                                hourSpiked[c] = true;
+                            }
                         }
                     }
                 }
@@ -1699,7 +1778,7 @@ public final class SubsystemHealthEvaluator {
                         int idx = 0;
                         for (int o = 0; o < 4; o++) if (o != c) sibMax[idx++] = r.neutronChannelMax[o];
                         double sibMed = PeerBaselineNormalizer.median(sibMax);
-                        if (r.neutronChannelMax[c] >= Math.max(5.0, sibMed * 5.0)) {
+                        if (r.neutronChannelMax[c] >= neutronSingleChannelSpikeThreshold(sibMed)) {
                             hourSpiked[c] = true;
                             if (chSpikeTotal[c] == 0) {
                                 chSpikeTotal[c] = 1;
@@ -1805,6 +1884,32 @@ public final class SubsystemHealthEvaluator {
         double minAbsDeltaNps = ctx.paramDouble(ruleId, "minAbsoluteDeltaNps", 0.30, 0.05, 5.0);
         int abnormalFanoHoursThr = ctx.paramInt(ruleId, "abnormalFanoHoursThreshold", 24, 6, 168);
 
+        // Precompute hourly site median neutron background on multi-lane sites (>=4 lanes)
+        // to suppress site-wide environmental/barometric/snow/cutover baseline shifts.
+        Map<Long, Double> siteNeutronMedianByHour = Map.of();
+        if (ctx.laneRollupsByUid().size() >= 4) {
+            Map<Long, List<Double>> byHour = new HashMap<>();
+            for (List<LaneHourRollup> s : ctx.laneRollupsByUid().values()) {
+                if (s == null || s.isEmpty()) continue;
+                for (LaneHourRollup r : s) {
+                    if (r != null && r.bucketHourEpochSec >= window14dStart
+                            && r.neutronSampleCount > 0L && r.neutronBgMean > 0.05) {
+                        byHour.computeIfAbsent(r.bucketHourEpochSec, k -> new ArrayList<>()).add(r.neutronBgMean);
+                    }
+                }
+            }
+            Map<Long, Double> medians = new HashMap<>();
+            for (Map.Entry<Long, List<Double>> e : byHour.entrySet()) {
+                if (e.getValue().size() >= 2) {
+                    double med = PeerBaselineNormalizer.median(e.getValue());
+                    if (med > 0.05) {
+                        medians.put(e.getKey(), med);
+                    }
+                }
+            }
+            siteNeutronMedianByHour = medians;
+        }
+
         List<TriggeredAssessment> out = new ArrayList<>();
         for (Map.Entry<String, List<LaneHourRollup>> laneEntry : ctx.laneRollupsByUid().entrySet()) {
             String laneUid = laneEntry.getKey();
@@ -1820,14 +1925,19 @@ public final class SubsystemHealthEvaluator {
 
             List<LaneHourRollup> valid = new ArrayList<>();
             int abnormalFanoHours = 0;
-            double worstFano = 0.0;
+            double worstHighFano = 0.0;
+            double worstLowFano = Double.POSITIVE_INFINITY;
             for (LaneHourRollup r : series) {
                 if (r.bucketHourEpochSec >= window14dStart && r.neutronSampleCount > 0L) {
                     valid.add(r);
-                    if (r.neutronSampleCount >= 10L && r.neutronBgMean >= 0.5
-                            && (r.neutronFanoRatio > 3.0 || (r.neutronFanoRatio > 0.0 && r.neutronFanoRatio < 0.15))) {
-                        abnormalFanoHours++;
-                        if (r.neutronFanoRatio > worstFano) worstFano = r.neutronFanoRatio;
+                    if (r.neutronSampleCount >= 10L && r.neutronBgMean >= 0.5 && Double.isFinite(r.neutronFanoRatio)) {
+                        if (r.neutronFanoRatio > 3.0) {
+                            abnormalFanoHours++;
+                            if (r.neutronFanoRatio > worstHighFano) worstHighFano = r.neutronFanoRatio;
+                        } else if (r.neutronFanoRatio > 0.0 && r.neutronFanoRatio < 0.15) {
+                            abnormalFanoHours++;
+                            if (r.neutronFanoRatio < worstLowFano) worstLowFano = r.neutronFanoRatio;
+                        }
                     }
                 }
             }
@@ -1856,17 +1966,57 @@ public final class SubsystemHealthEvaluator {
                         }
                     }
                 }
+                if (driftTriggered && !siteNeutronMedianByHour.isEmpty()) {
+                    List<Double> basePeerRatios = new ArrayList<>();
+                    List<Double> recentPeerRatios = new ArrayList<>();
+                    for (LaneHourRollup r : valid) {
+                        if (r.neutronBgMean <= 0.05) continue;
+                        Double siteMed = siteNeutronMedianByHour.get(r.bucketHourEpochSec);
+                        if (siteMed != null && siteMed > 0.05) {
+                            if (r.bucketHourEpochSec < cutoff) {
+                                basePeerRatios.add(r.neutronBgMean / siteMed);
+                            } else {
+                                recentPeerRatios.add(r.neutronBgMean / siteMed);
+                            }
+                        }
+                    }
+                    if (basePeerRatios.size() >= 12 && recentPeerRatios.size() >= 20) {
+                        double basePeerMed = PeerBaselineNormalizer.median(basePeerRatios);
+                        double recentPeerMed = PeerBaselineNormalizer.median(recentPeerRatios);
+                        if (basePeerMed > 0.0) {
+                            double peerRatioShiftPct = ((recentPeerMed - basePeerMed) / basePeerMed) * 100.0;
+                            if (Math.abs(peerRatioShiftPct) < shiftThresholdPct * 0.60) {
+                                driftTriggered = false;
+                            }
+                        }
+                    }
+                }
             }
 
             if (driftTriggered || abnormalFanoHours >= abnormalFanoHoursThr) {
-                Severity sev = (absShiftPct >= 40.0 || worstFano > 5.0) ? Severity.MAINTENANCE : Severity.ADVISORY;
-                String observed = driftTriggered
-                        ? String.format(Locale.US,
-                                "Sustained neutron background shift of %.1f%% (from %.2f to %.2f nps) across >=24 hours.",
-                                absShiftPct, baseMed, recentMed)
-                        : String.format(Locale.US,
-                                "Abnormal neutron Fano variance ratio (max %.2f) persisted across %d hours.",
-                                worstFano, abnormalFanoHours);
+                double effectiveShiftPct = driftTriggered ? absShiftPct : 0.0;
+                Severity sev = (effectiveShiftPct >= 40.0 || worstHighFano > 5.0)
+                        ? Severity.MAINTENANCE : Severity.ADVISORY;
+                String observed;
+                if (driftTriggered) {
+                    observed = String.format(Locale.US,
+                            "Sustained neutron background shift of %.1f%% (from %.2f to %.2f nps) across >=24 hours.",
+                            absShiftPct, baseMed, recentMed);
+                } else if (worstHighFano > 3.0) {
+                    observed = String.format(Locale.US,
+                            "Neutron counter noise stayed abnormally high (peak variance-to-mean ratio %.2f vs. ~1.0 normal) across %d hours.",
+                            worstHighFano, abnormalFanoHours);
+                } else if (Double.isFinite(worstLowFano)) {
+                    observed = String.format(Locale.US,
+                            "Neutron counter readings stayed abnormally flat/stuck (minimum variance-to-mean ratio %.2f vs. ~1.0 normal) across %d hours.",
+                            worstLowFano, abnormalFanoHours);
+                } else {
+                    observed = String.format(Locale.US,
+                            "Abnormal neutron counter variance persisted across %d hours.",
+                            abnormalFanoHours);
+                }
+                double rateMetric = Math.max(effectiveShiftPct,
+                        worstHighFano > 3.0 ? worstHighFano : (double) abnormalFanoHours);
                 out.add(new TriggeredAssessment(
                         DtcCode.DIAG_NEUTRON_DRIFT,
                         sev,
@@ -1877,9 +2027,9 @@ public final class SubsystemHealthEvaluator {
                         driverModel,
                         Math.max(24, abnormalFanoHours),
                         14,
-                        Math.max(absShiftPct, worstFano),
+                        rateMetric,
                         observed,
-                        Map.of("shiftPct", SubsystemHealthModels.round1(absShiftPct), "abnormalFanoHours", abnormalFanoHours),
+                        Map.of("shiftPct", SubsystemHealthModels.round1(effectiveShiftPct), "abnormalFanoHours", abnormalFanoHours),
                         buildNeutronSparkline(series, 72),
                         List.of(),
                         ruleId,
@@ -2536,6 +2686,49 @@ public final class SubsystemHealthEvaluator {
         double ocrDropRatio = ctx.paramDouble(ruleId, "ocrConfidenceDropRatio", 0.75, 0.30, 0.95);
         int webrelayErrors24hThr = ctx.paramInt(ruleId, "webrelayErrors24hThreshold", 5, 1, 100);
 
+        // On multi-lane sites (>=4 lanes), filter simultaneous site-wide camera disconnects
+        // (e.g., container restart/upgrade) by subtracting the common-mode hourly median floor.
+        int totalLanes = ctx.laneRollupsByUid().size();
+        Map<Long, Integer> commonModeDropsByHour = Map.of();
+        Map<Long, Integer> commonModeOfflineSecByHour = Map.of();
+        if (totalLanes >= 4) {
+            int simultaneousLaneFloor = Math.max(4, (int) Math.ceil(totalLanes * 0.50));
+            Map<Long, List<Double>> dropsPerHour = new HashMap<>();
+            Map<Long, List<Double>> offlineSecPerHour = new HashMap<>();
+            for (List<LaneHourRollup> s : ctx.laneRollupsByUid().values()) {
+                if (s == null || s.isEmpty()) continue;
+                Map<Long, Integer> laneDropsByHour = new HashMap<>();
+                Map<Long, Integer> laneOfflineByHour = new HashMap<>();
+                for (LaneHourRollup r : s) {
+                    if (r == null || r.bucketHourEpochSec < window24hStart) continue;
+                    if (r.cameraDisconnectCount > 0) {
+                        laneDropsByHour.merge(r.bucketHourEpochSec, r.cameraDisconnectCount, Integer::sum);
+                        laneOfflineByHour.merge(r.bucketHourEpochSec, Math.max(0, r.cameraOfflineSeconds), Integer::sum);
+                    }
+                }
+                for (Map.Entry<Long, Integer> e : laneDropsByHour.entrySet()) {
+                    long hr = e.getKey();
+                    dropsPerHour.computeIfAbsent(hr, k -> new ArrayList<>()).add(e.getValue().doubleValue());
+                    offlineSecPerHour.computeIfAbsent(hr, k -> new ArrayList<>())
+                            .add(laneOfflineByHour.getOrDefault(hr, 0).doubleValue());
+                }
+            }
+            Map<Long, Integer> commonDrops = new HashMap<>();
+            Map<Long, Integer> commonOffline = new HashMap<>();
+            for (Map.Entry<Long, List<Double>> e : dropsPerHour.entrySet()) {
+                if (e.getValue().size() >= simultaneousLaneFloor) {
+                    long hr = e.getKey();
+                    commonDrops.put(hr, (int) Math.round(PeerBaselineNormalizer.median(e.getValue())));
+                    List<Double> offVals = offlineSecPerHour.get(hr);
+                    commonOffline.put(hr, offVals != null && !offVals.isEmpty()
+                            ? (int) Math.round(PeerBaselineNormalizer.median(offVals))
+                            : 0);
+                }
+            }
+            commonModeDropsByHour = commonDrops;
+            commonModeOfflineSecByHour = commonOffline;
+        }
+
         List<TriggeredAssessment> out = new ArrayList<>();
         for (Map.Entry<String, List<LaneHourRollup>> laneEntry : ctx.laneRollupsByUid().entrySet()) {
             String laneUid = laneEntry.getKey();
@@ -2560,8 +2753,10 @@ public final class SubsystemHealthEvaluator {
                     continue;
                 }
                 if (r.bucketHourEpochSec >= window24hStart) {
-                    camDrops24h += Math.max(0, r.cameraDisconnectCount);
-                    camOfflineSec24h += Math.max(0, r.cameraOfflineSeconds);
+                    int commonDrops = commonModeDropsByHour.getOrDefault(r.bucketHourEpochSec, 0);
+                    int commonOfflineSec = commonModeOfflineSecByHour.getOrDefault(r.bucketHourEpochSec, 0);
+                    camDrops24h += Math.max(0, Math.max(0, r.cameraDisconnectCount) - commonDrops);
+                    camOfflineSec24h += Math.max(0, Math.max(0, r.cameraOfflineSeconds) - commonOfflineSec);
                     webrelayErrors24h += Math.max(0, r.webrelayErrorCount);
                     recentOcrAttempts += Math.max(0, r.ocrAttemptCount);
                     if (r.ocrConfidenceP50 != null && r.ocrAttemptCount > 0) {
@@ -3061,7 +3256,8 @@ public final class SubsystemHealthEvaluator {
 
         int maxPriorNicSpeed = 0;
         Integer latestNicSpeed = hostSnapshot != null ? hostSnapshot.nicLinkSpeedMbps() : null;
-        long nicErrors24h = 0L;
+        long nicRxTxErrors24h = 0L;
+        long nicRxDropped24h = 0L;
         long nicCarrierChanges24h = 0L;
         double maxNtpOffsetMs = hostSnapshot != null && hostSnapshot.ntpOffsetMs() != null
                 ? Math.abs(hostSnapshot.ntpOffsetMs()) : 0.0;
@@ -3077,7 +3273,8 @@ public final class SubsystemHealthEvaluator {
                 if (latestNicSpeed == null && r.nicLinkSpeedMbps != null) {
                     latestNicSpeed = r.nicLinkSpeedMbps;
                 }
-                nicErrors24h += Math.max(0L, r.nicRxTxErrorsDelta) + Math.max(0L, r.nicRxDroppedDelta);
+                nicRxTxErrors24h += Math.max(0L, r.nicRxTxErrorsDelta);
+                nicRxDropped24h += Math.max(0L, r.nicRxDroppedDelta);
                 nicCarrierChanges24h += Math.max(0L, r.nicCarrierChangesDelta);
                 if (r.ntpMaxOffsetMs != null && Math.abs(r.ntpMaxOffsetMs) > maxNtpOffsetMs) {
                     maxNtpOffsetMs = Math.abs(r.ntpMaxOffsetMs);
@@ -3090,8 +3287,13 @@ public final class SubsystemHealthEvaluator {
             }
         }
 
-        boolean nicDowngrade = (maxPriorNicSpeed >= 1000 && latestNicSpeed != null && latestNicSpeed > 0 && latestNicSpeed <= 100)
-                || nicErrors24h >= nicErrors24hThr || nicCarrierChanges24h >= 3L;
+        boolean linkSpeedDowngraded = maxPriorNicSpeed >= 1000 && latestNicSpeed != null
+                && latestNicSpeed > 0 && latestNicSpeed <= 100;
+        boolean nicHardwareErrors = nicRxTxErrors24h >= nicErrors24hThr;
+        boolean nicCarrierFlaps = nicCarrierChanges24h >= 3L;
+        boolean nicMassiveDrops = nicRxDropped24h >= Math.max(50_000L, (long) nicErrors24hThr * 500L)
+                || (correlatedBurst && nicRxDropped24h >= nicErrors24hThr);
+        boolean nicDowngrade = linkSpeedDowngraded || nicHardwareErrors || nicCarrierFlaps || nicMassiveDrops;
         boolean ntpDrift = maxNtpOffsetMs > ntpOffsetMsThr;
         boolean uffSmbIssue = uffErrors24h >= 5 || maxUffLatencyMs > uffLatencyMsThr;
         boolean tunnelChurn = tunnelDrops24h >= tunnelDrops24hThr;
@@ -3105,8 +3307,21 @@ public final class SubsystemHealthEvaluator {
                 times.add(outageGroups.get(outageGroups.size() - 1).occurredAt());
             }
             if (nicDowngrade) {
-                parts.add(String.format(Locale.US, "host NIC link degraded (speed=%s Mbps, errors=%d, carrierChanges=%d)",
-                        latestNicSpeed != null ? latestNicSpeed : "unknown", nicErrors24h, nicCarrierChanges24h));
+                List<String> nicParts = new ArrayList<>();
+                if (linkSpeedDowngraded) {
+                    nicParts.add(String.format(Locale.US, "link speed downgraded from %d Mbps to %d Mbps",
+                            maxPriorNicSpeed, latestNicSpeed));
+                }
+                if (nicHardwareErrors) {
+                    nicParts.add(String.format(Locale.US, "%d hardware RX/TX errors in 24h", nicRxTxErrors24h));
+                }
+                if (nicCarrierFlaps) {
+                    nicParts.add(String.format(Locale.US, "%d link carrier changes in 24h", nicCarrierChanges24h));
+                }
+                if (nicMassiveDrops) {
+                    nicParts.add(String.format(Locale.US, "%d sustained RX packet drops in 24h", nicRxDropped24h));
+                }
+                parts.add("host NIC issue (" + String.join(", ", nicParts) + ")");
             }
             if (ntpDrift) {
                 parts.add(String.format(Locale.US, "NTP clock offset %.0f ms (>%.0f ms)", maxNtpOffsetMs, ntpOffsetMsThr));
@@ -3275,8 +3490,13 @@ public final class SubsystemHealthEvaluator {
                 if ((projectedDaysTo85 != null && projectedDaysTo85 <= 7.0) || (diskPct != null && diskPct >= 90.0)) {
                     critical = true;
                 }
-                parts.add(String.format(Locale.US, "disk utilization %.1f%% (projected %.1f days to 85%% threshold)",
-                        diskPct != null ? diskPct : 0.0, projectedDaysTo85 != null ? projectedDaysTo85 : 0.0));
+                if (projectedDaysTo85 != null && projectedDaysTo85 > 0.0) {
+                    parts.add(String.format(Locale.US, "disk utilization %.1f%% (projected ~%.1f days to 85%% threshold)",
+                            diskPct != null ? diskPct : 0.0, projectedDaysTo85));
+                } else {
+                    parts.add(String.format(Locale.US, "disk utilization %.1f%% (at or above %.0f%% threshold)",
+                            diskPct != null ? diskPct : 0.0, diskUsedThrPct));
+                }
             }
             if (staleBackup) {
                 parts.add(String.format(Locale.US, "last verified backup is %.1fh old (>48h)", backupAgeH));

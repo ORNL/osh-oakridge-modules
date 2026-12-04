@@ -1664,6 +1664,404 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertEquals(IndicatorState.RESOLVED.name(), sorted.indicators().get(4).state);
     }
 
+    @Test
+    public void gammaHvShortEnforcesPoissonBoundsPairedFanoGateAndPlainLanguageTelemetry() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 1. Healthy 26 cps Poisson channel crossing legacy 1.5x/0.5x bounds (42/11 cps) with healthy Fano ~1.0
+        //    AND pre-upgrade legacy bidirectional spike counts -> MUST NOT fire!
+        List<LaneHourRollup> healthy26 = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-healthy-26", "LaneHealthy26", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 104.0, 2.0);
+            r.gammaFanoRatio = 1.03;
+            r.gammaChannelMeans = new double[]{26.0, 26.0, 26.0, 26.0};
+            r.gammaChannelMax = new double[]{42.0, 41.0, 43.0, 42.0}; // > 26*1.5=39, but < 26+5.5*sqrt(26)=54.04
+            r.gammaChannelMin = new double[]{11.0, 12.0, 10.0, 11.0}; // < 26*0.5=13, but > 26-4.5*sqrt(26)=3.05
+            r.gammaChannelFano = new double[]{1.01, 1.04, 0.99, 1.02};
+            r.gammaChannelBidirectionalSpikes = new int[]{18, 15, 22, 19}; // legacy uncalibrated counts
+            healthy26.add(r);
+        }
+        lanes.put("lane-healthy-26", healthy26);
+
+        // 2. Real paired-Fano arcing (cf=4.2 > 3.0 paired with Poisson-exceeding swings 60/2 on g3) -> fires with plain text
+        List<LaneHourRollup> pairedArc = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-paired-arc", "LanePairedArc", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 104.0, 2.0);
+            r.gammaFanoRatio = 1.9;
+            r.gammaChannelMeans = new double[]{26.0, 26.0, 26.0, 26.0};
+            r.gammaChannelFano = h < 8 ? new double[]{1.0, 1.0, 4.2, 1.0} : new double[]{1.0, 1.0, 1.0, 1.0};
+            r.gammaChannelMax = h < 8 ? new double[]{35.0, 35.0, 60.0, 35.0} : new double[]{35.0, 35.0, 35.0, 35.0};
+            r.gammaChannelMin = h < 8 ? new double[]{18.0, 18.0, 2.0, 18.0} : new double[]{18.0, 18.0, 18.0, 18.0};
+            pairedArc.add(r);
+        }
+        lanes.put("lane-paired-arc", pairedArc);
+
+        // 3. Absent Fano (both channel & gross <= 0) with Poisson-exceeding bidirectional excursion -> fires without 0.00!
+        List<LaneHourRollup> noFanoExcursion = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-nofano-exc", "LaneNoFanoExc", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 104.0, 2.0);
+            r.gammaFanoRatio = 0.0;
+            r.gammaChannelFano = null;
+            r.gammaChannelMeans = new double[]{26.0, 26.0, 26.0, 26.0};
+            r.gammaChannelMax = h < 8 ? new double[]{35.0, 35.0, 62.0, 35.0} : new double[]{35.0, 35.0, 35.0, 35.0};
+            r.gammaChannelMin = h < 8 ? new double[]{18.0, 18.0, 1.0, 18.0} : new double[]{18.0, 18.0, 18.0, 18.0};
+            noFanoExcursion.add(r);
+        }
+        lanes.put("lane-nofano-exc", noFanoExcursion);
+
+        // 4. Absent Fano with ONLY legacy hasBiSpikes (no Poisson-aware excursion) -> MUST NOT fire!
+        List<LaneHourRollup> noFanoLegacyOnly = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-nofano-legacy", "LaneNoFanoLegacy", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 104.0, 2.0);
+            r.gammaFanoRatio = 0.0;
+            r.gammaChannelFano = null;
+            r.gammaChannelMeans = new double[]{26.0, 26.0, 26.0, 26.0};
+            r.gammaChannelMax = new double[]{42.0, 42.0, 42.0, 42.0};
+            r.gammaChannelMin = new double[]{11.0, 11.0, 11.0, 11.0};
+            r.gammaChannelBidirectionalSpikes = new int[]{10, 0, 0, 0};
+            noFanoLegacyOnly.add(r);
+        }
+        lanes.put("lane-nofano-legacy", noFanoLegacyOnly);
+
+        // 5. Stuck scaler (cf=0.01 vs Poisson siblings) + collapsed channel (g4=0.5 vs 30 siblings, no low Fano)
+        List<LaneHourRollup> stuckScaler = new ArrayList<>();
+        List<LaneHourRollup> deadChannel = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup rs = nominalLaneHour("lane-stuck-fano", "LaneStuckFano", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 104.0, 2.0);
+            rs.gammaFanoRatio = 0.95;
+            rs.gammaChannelFano = h < 8 ? new double[]{0.01, 1.02, 1.04, 0.98} : new double[]{1.0, 1.0, 1.0, 1.0};
+            stuckScaler.add(rs);
+
+            LaneHourRollup rd = nominalLaneHour("lane-dead-g4", "LaneDeadG4", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 90.5, 2.0);
+            rd.gammaFanoRatio = 1.0;
+            rd.gammaChannelFano = new double[]{1.0, 1.0, 1.0, 1.0};
+            rd.gammaChannelMeans = h < 8 ? new double[]{30.0, 30.0, 30.0, 0.5} : new double[]{30.0, 30.0, 30.0, 30.0};
+            deadChannel.add(rd);
+        }
+        lanes.put("lane-stuck-fano", stuckScaler);
+        lanes.put("lane-dead-g4", deadChannel);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+
+        assertNull("Healthy 26 cps Poisson channel with legacy bidirectional spike counts must NOT fire DIAG-GAMMA-HV-SHORT",
+                findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-healthy-26"));
+        assertNull("Absent-Fano lane with ONLY legacy uncalibrated spikes must NOT fire DIAG-GAMMA-HV-SHORT",
+                findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-nofano-legacy"));
+
+        DiagnosticIndicator paired = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-paired-arc");
+        assertNotNull("Paired Fano + Poisson excursion must fire DIAG-GAMMA-HV-SHORT", paired);
+        assertEquals(Severity.MAINTENANCE.name(), paired.severity);
+        assertTrue(paired.observedText.contains("Abnormal high-voltage electrical noise or bidirectional swings on g3"));
+        assertTrue(paired.observedText.contains("peak variance-to-mean ratio 4.20 vs. ~1.0 normal"));
+        assertFalse(paired.observedText.contains("0.00"));
+
+        DiagnosticIndicator noFano = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-nofano-exc");
+        assertNotNull("Absent-Fano Poisson excursion must fire DIAG-GAMMA-HV-SHORT", noFano);
+        assertTrue(noFano.observedText.contains("Bidirectional high-voltage count swings on g3"));
+        assertFalse("Must never print 0.00 Fano artifact", noFano.observedText.contains("0.00"));
+
+        DiagnosticIndicator stuck = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-stuck-fano");
+        assertNotNull("Stuck scaler must fire DIAG-GAMMA-HV-SHORT", stuck);
+        assertEquals(Severity.CRITICAL.name(), stuck.severity);
+        assertTrue(stuck.observedText.contains("Stuck or dead gamma channel on g1"));
+        assertTrue(stuck.observedText.contains("abnormally flat noise ratio 0.01 vs. ~1.0 normal"));
+        assertFalse(stuck.observedText.contains("0.00"));
+
+        DiagnosticIndicator dead = findDtc(res, DtcCode.DIAG_GAMMA_HV_SHORT, "lane-dead-g4");
+        assertNotNull("Collapsed channel must fire DIAG-GAMMA-HV-SHORT", dead);
+        assertEquals(Severity.CRITICAL.name(), dead.severity);
+        assertTrue(dead.observedText.contains("Stuck or dead gamma channel on g4 across 8 hours in 24h."));
+        assertFalse(dead.observedText.contains("0.00"));
+    }
+
+    @Test
+    public void neutronCoronaIgnoresLegacySub8SpikesWhileFiringRealHighSpikes() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // Legacy pre-upgrade rollup: healthy ~0.5 nps tube hit 5-7 counts/sec across 4 hours -> MUST clear on upgrade!
+        List<LaneHourRollup> legacySub8 = new ArrayList<>();
+        for (int h = 120; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-n-sub8", "LaneNSub8", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 120.0, 2.0);
+            r.neutronChannelMeans = new double[]{0.5, 0.5, 0.5, 0.5};
+            r.neutronChannelMax = new double[]{2.0, 2.0, 2.0, 2.0};
+            if (h == 10 || h == 20 || h == 30 || h == 40) {
+                r.neutronChannelSpikes = new int[]{0, 3, 0, 0}; // 12 legacy spikes!
+                r.neutronChannelMax = new double[]{1.0, 7.0, 1.0, 1.0}; // peak < 8.0 -> natural Poisson tail
+            }
+            legacySub8.add(r);
+        }
+        lanes.put("lane-n-sub8", legacySub8);
+
+        // Real corona burst with peak >= 8.0 -> MUST fire!
+        List<LaneHourRollup> realCorona = new ArrayList<>();
+        for (int h = 120; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-n-ge8", "LaneNGe8", "RAPISCAN_RPM",
+                    endHour - h * 3600L, 120.0, 2.0);
+            r.neutronChannelMeans = new double[]{0.5, 0.5, 0.5, 0.5};
+            r.neutronChannelMax = new double[]{2.0, 2.0, 2.0, 2.0};
+            if (h == 12 || h == 36) {
+                r.neutronChannelSpikes = new int[]{0, 3, 0, 0};
+                r.neutronChannelMax = new double[]{1.0, 9.0, 1.0, 1.0}; // >= 8.0
+            }
+            realCorona.add(r);
+        }
+        lanes.put("lane-n-ge8", realCorona);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertNull("Legacy pre-upgrade neutronChannelSpikes with peak < 8.0 must NOT fire DIAG-NEUTRON-CORONA",
+                findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-n-sub8"));
+        assertNotNull("Real corona bursts with peak >= 8.0 must fire DIAG-NEUTRON-CORONA",
+                findDtc(res, DtcCode.DIAG_NEUTRON_CORONA, "lane-n-ge8"));
+
+        // Verify Poisson-calibrated thresholds directly
+        assertEquals(8.0, SubsystemHealthEvaluator.neutronSingleChannelSpikeThreshold(0.5), 0.01);
+        assertTrue(SubsystemHealthEvaluator.neutronSingleChannelSpikeThreshold(2.0) > 11.8);
+        assertEquals(20.0, SubsystemHealthEvaluator.neutronSingleChannelSpikeThreshold(4.0), 0.01);
+        assertTrue(SubsystemHealthEvaluator.gammaBidirectionalHighThreshold(26.0) > 54.0);
+        assertTrue(SubsystemHealthEvaluator.gammaBidirectionalLowThreshold(26.0) < 3.1);
+    }
+
+    @Test
+    public void shortTermGammaAndNeutronDriftSuppressSiteWideShiftsAndFixNeutronStuckFanoWording() {
+        long endHour = NOW.getEpochSecond();
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 5 healthy lanes that ALL experience a simultaneous site-wide +25% gamma & +45% neutron shift
+        // (e.g., barometric drop, snowpack melt, or site baseline cutover) -> ZERO should fire drift!
+        for (int i = 1; i <= 5; i++) {
+            String uid = "lane-site-" + i;
+            List<LaneHourRollup> s = new ArrayList<>();
+            for (int h = 96; h >= 0; h--) {
+                double gBg = h < 24 ? 150.0 : 120.0; // +25% across all peers
+                double nBg = h < 24 ? 2.18 : 1.50;   // +45% across all peers
+                s.add(nominalLaneHour(uid, "LaneSite0" + i, "RAPISCAN_RPM", endHour - h * 3600L, gBg, nBg));
+            }
+            lanes.put(uid, s);
+        }
+
+        // 6th lane: genuine isolated hardware drift (+60% gamma, +110% neutron vs peers) -> MUST fire BOTH!
+        List<LaneHourRollup> outlier = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            double gBg = h < 24 ? 192.0 : 120.0; // +28% above site median (150)
+            double nBg = h < 24 ? 3.20 : 1.50;   // +47% above site median (2.18)
+            outlier.add(nominalLaneHour("lane-outlier", "LaneOutlier", "RAPISCAN_RPM", endHour - h * 3600L, gBg, nBg));
+        }
+        lanes.put("lane-outlier", outlier);
+
+        // 7th lane: neutron stuck scaler (Fano = 0.04 for 30 hours, tracks site shift) -> flat/stuck wording, NO 0.00!
+        List<LaneHourRollup> nStuck = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            double gBg = h < 24 ? 150.0 : 120.0;
+            double nBg = h < 24 ? 2.18 : 1.50;
+            LaneHourRollup r = nominalLaneHour("lane-n-stuck", "LaneNStuck", "RAPISCAN_RPM", endHour - h * 3600L, gBg, nBg);
+            if (h < 30) {
+                r.neutronFanoRatio = 0.04;
+            }
+            nStuck.add(r);
+        }
+        lanes.put("lane-n-stuck", nStuck);
+
+        // 8th lane: neutron high noise (Fano = 5.5 for 30 hours) -> high-noise wording + MAINTENANCE!
+        List<LaneHourRollup> nNoisy = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            double gBg = h < 24 ? 150.0 : 120.0;
+            double nBg = h < 24 ? 2.18 : 1.50;
+            LaneHourRollup r = nominalLaneHour("lane-n-noisy", "LaneNNoisy", "RAPISCAN_RPM", endHour - h * 3600L, gBg, nBg);
+            if (h < 30) {
+                r.neutronFanoRatio = 5.5;
+            }
+            nNoisy.add(r);
+        }
+        lanes.put("lane-n-noisy", nNoisy);
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+
+        for (int i = 1; i <= 5; i++) {
+            assertNull("Site-wide gamma shift must NOT fire DIAG-GAMMA-DRIFT on lane-site-" + i,
+                    findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-site-" + i));
+            assertNull("Site-wide neutron shift must NOT fire DIAG-NEUTRON-DRIFT on lane-site-" + i,
+                    findDtc(res, DtcCode.DIAG_NEUTRON_DRIFT, "lane-site-" + i));
+        }
+
+        assertNotNull("Isolated outlier must fire DIAG-GAMMA-DRIFT", findDtc(res, DtcCode.DIAG_GAMMA_DRIFT, "lane-outlier"));
+        assertNotNull("Isolated outlier must fire DIAG-NEUTRON-DRIFT", findDtc(res, DtcCode.DIAG_NEUTRON_DRIFT, "lane-outlier"));
+
+        DiagnosticIndicator stuck = findDtc(res, DtcCode.DIAG_NEUTRON_DRIFT, "lane-n-stuck");
+        assertNotNull("Stuck neutron scaler must fire DIAG-NEUTRON-DRIFT", stuck);
+        assertEquals(Severity.ADVISORY.name(), stuck.severity);
+        assertTrue(stuck.observedText.contains("abnormally flat/stuck (minimum variance-to-mean ratio 0.04 vs. ~1.0 normal)"));
+        assertFalse("Stuck neutron scaler must never print 0.00", stuck.observedText.contains("0.00"));
+
+        DiagnosticIndicator noisy = findDtc(res, DtcCode.DIAG_NEUTRON_DRIFT, "lane-n-noisy");
+        assertNotNull("Noisy neutron scaler must fire DIAG-NEUTRON-DRIFT", noisy);
+        assertEquals(Severity.MAINTENANCE.name(), noisy.severity);
+        assertTrue(noisy.observedText.contains("noise stayed abnormally high (peak variance-to-mean ratio 5.50 vs. ~1.0 normal)"));
+    }
+
+    @Test
+    public void cameraOpticsOcrFiltersSimultaneousContainerRestartWhileCatchingIsolatedCameraFailure() {
+        long endHour = NOW.getEpochSecond();
+        long restartHour = endHour - (3L * 3600L);
+        Map<String, List<LaneHourRollup>> lanes = new LinkedHashMap<>();
+
+        // 6-lane site: all 6 lanes disconnect 8 times (1200s offline) in the same container-restart hour.
+        // Lanes 1-5 are healthy; Lane 6 has 15 drops / 2400s offline (7 drops / 1200s above common floor).
+        for (int i = 1; i <= 6; i++) {
+            String uid = "lane-cam-" + i;
+            List<LaneHourRollup> s = new ArrayList<>();
+            for (int h = 24; h >= 0; h--) {
+                long ts = endHour - h * 3600L;
+                LaneHourRollup r = nominalLaneHour(uid, "LaneCam0" + i, "RAPISCAN_RPM", ts, 120.0, 1.4);
+                if (ts == restartHour) {
+                    r.cameraDisconnectCount = (i == 6) ? 15 : 8;
+                    r.cameraOfflineSeconds = (i == 6) ? 2400 : 1200;
+                }
+                s.add(r);
+            }
+            lanes.put(uid, s);
+        }
+
+        EvaluationResult res = evaluate(lanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        for (int i = 1; i <= 5; i++) {
+            assertNull("Simultaneous site-wide camera restart must NOT fire DIAG-CAM-OPTICS-OCR on lane-cam-" + i,
+                    findDtc(res, DtcCode.DIAG_CAM_OPTICS_OCR, "lane-cam-" + i));
+        }
+        DiagnosticIndicator brokenCam = findDtc(res, DtcCode.DIAG_CAM_OPTICS_OCR, "lane-cam-6");
+        assertNotNull("Camera exceeding common-mode restart floor by >=6 drops MUST fire DIAG-CAM-OPTICS-OCR", brokenCam);
+        assertTrue(brokenCam.observedText.contains("7 drops"));
+
+        // Small site (<4 lanes) remains untouched
+        Map<String, List<LaneHourRollup>> smallSite = new LinkedHashMap<>();
+        for (int i = 1; i <= 2; i++) {
+            String uid = "small-cam-" + i;
+            LaneHourRollup r = nominalLaneHour(uid, "SmallCam" + i, "RAPISCAN_RPM", restartHour, 120.0, 1.4);
+            r.cameraDisconnectCount = 8;
+            r.cameraOfflineSeconds = 1200;
+            smallSite.put(uid, List.of(r));
+        }
+        EvaluationResult smallRes = evaluate(smallSite, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        assertNotNull("Small site (<4 lanes) must remain untouched", findDtc(smallRes, DtcCode.DIAG_CAM_OPTICS_OCR, "small-cam-1"));
+        assertNotNull("Small site (<4 lanes) must remain untouched", findDtc(smallRes, DtcCode.DIAG_CAM_OPTICS_OCR, "small-cam-2"));
+    }
+
+    @Test
+    public void networkHealthSeparatesNicRxDropsFromHardwareErrorsAndHostDiskAvoidsZeroProjection() {
+        long endHour = NOW.getEpochSecond();
+
+        // 1. Healthy 1000 Mbps NIC with 567 benign multicast/broadcast RX drops and 0 hardware RX/TX errors -> NO alert!
+        HostHourRollup benignDropsHr = new HostHourRollup();
+        benignDropsHr.bucketHourEpochSec = endHour - 3600L;
+        benignDropsHr.nicLinkSpeedMbps = 1000;
+        benignDropsHr.nicRxTxErrorsDelta = 0L;
+        benignDropsHr.nicRxDroppedDelta = 567L;
+        benignDropsHr.nicCarrierChangesDelta = 0L;
+        HostHealthStatus healthyNicSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04 LTS", "NVMe", 10.0, 100.0, 0L, 0L, 42.0, 0.5,
+                null, null, false, 45.0, 100L, 500L, 45.0, 0L, 1000, 0L, 567L, 0L, 1.0, false, null);
+        EvaluationResult benignRes = evaluate(Map.of(), Map.of(), List.of(benignDropsHr), List.of(), List.of(),
+                Map.of(), healthyNicSnap, null, null);
+        assertNull("Benign RX drops on healthy 1000 Mbps NIC with 0 RX/TX errors must NOT fire DIAG-NET-CORRELATED-DROP",
+                findDtc(benignRes, DtcCode.DIAG_NET_CORRELATED_DROP));
+
+        // 2. Real hardware RX/TX errors (250) on a 1000 Mbps link -> fires accurately without calling 1000 Mbps degraded!
+        HostHourRollup hwErrHr = new HostHourRollup();
+        hwErrHr.bucketHourEpochSec = endHour - 3600L;
+        hwErrHr.nicLinkSpeedMbps = 1000;
+        hwErrHr.nicRxTxErrorsDelta = 250L;
+        hwErrHr.nicRxDroppedDelta = 12L;
+        EvaluationResult hwErrRes = evaluate(Map.of(), Map.of(), List.of(hwErrHr), List.of(), List.of(),
+                Map.of(), healthyNicSnap, null, null);
+        DiagnosticIndicator hwErrInd = findDtc(hwErrRes, DtcCode.DIAG_NET_CORRELATED_DROP);
+        assertNotNull("Hardware RX/TX errors must fire DIAG-NET-CORRELATED-DROP", hwErrInd);
+        assertTrue(hwErrInd.observedText.contains("250 hardware RX/TX errors in 24h"));
+        assertFalse("Must never blame healthy 1000 Mbps link speed", hwErrInd.observedText.contains("speed=1000 Mbps"));
+
+        // 3. Link speed downgrade (1000 -> 100 Mbps) + 4 carrier changes -> names both causes cleanly
+        HostHourRollup priorGbe = new HostHourRollup();
+        priorGbe.bucketHourEpochSec = endHour - 2L * 86_400L;
+        priorGbe.nicLinkSpeedMbps = 1000;
+        HostHourRollup downHr = new HostHourRollup();
+        downHr.bucketHourEpochSec = endHour - 3600L;
+        downHr.nicLinkSpeedMbps = 100;
+        downHr.nicCarrierChangesDelta = 4L;
+        EvaluationResult downRes = evaluate(Map.of(), Map.of(), List.of(priorGbe, downHr), List.of(), List.of(),
+                Map.of(), null, null, null);
+        DiagnosticIndicator downInd = findDtc(downRes, DtcCode.DIAG_NET_CORRELATED_DROP);
+        assertNotNull(downInd);
+        assertTrue(downInd.observedText.contains("link speed downgraded from 1000 Mbps to 100 Mbps"));
+        assertTrue(downInd.observedText.contains("4 link carrier changes in 24h"));
+
+        // 4. Massive sustained RX drops (>= 50,000) -> triggers with sustained RX drops wording
+        HostHourRollup massiveDropsHr = new HostHourRollup();
+        massiveDropsHr.bucketHourEpochSec = endHour - 3600L;
+        massiveDropsHr.nicLinkSpeedMbps = 1000;
+        massiveDropsHr.nicRxDroppedDelta = 60_000L;
+        EvaluationResult massiveRes = evaluate(Map.of(), Map.of(), List.of(massiveDropsHr), List.of(), List.of(),
+                Map.of(), healthyNicSnap, null, null);
+        DiagnosticIndicator massiveInd = findDtc(massiveRes, DtcCode.DIAG_NET_CORRELATED_DROP);
+        assertNotNull(massiveInd);
+        assertTrue(massiveInd.observedText.contains("60000 sustained RX packet drops in 24h"));
+
+        // 4b. Moderate RX drops (150) paired with correlated 3-lane outage burst -> triggers sustained RX packet drops
+        long burstMs = NOW.minusSeconds(3600).toEpochMilli();
+        List<DisconnectEvent> burstDrops = List.of(
+                new DisconnectEvent(burstMs, "lane-b1", "LaneB1", 20),
+                new DisconnectEvent(burstMs + 300, "lane-b2", "LaneB2", 20),
+                new DisconnectEvent(burstMs + 600, "lane-b3", "LaneB3", 20)
+        );
+        HostHourRollup burstDropHr = new HostHourRollup();
+        burstDropHr.bucketHourEpochSec = endHour - 3600L;
+        burstDropHr.nicLinkSpeedMbps = 1000;
+        burstDropHr.nicRxDroppedDelta = 150L;
+        EvaluationResult burstDropRes = evaluate(Map.of(), Map.of(), List.of(burstDropHr), burstDrops, List.of(),
+                Map.of(), healthyNicSnap, null, null);
+        DiagnosticIndicator burstDropInd = findDtc(burstDropRes, DtcCode.DIAG_NET_CORRELATED_DROP);
+        assertNotNull(burstDropInd);
+        assertEquals(Severity.CRITICAL.name(), burstDropInd.severity);
+        assertTrue(burstDropInd.observedText.contains("150 sustained RX packet drops in 24h"));
+
+        // 5. DIAG-HOST-STORAGE-THERMAL: disk at 87.5% (already >=85%, projectedDaysTo85 = 0.0 / null) vs positive projection
+        HostHealthStatus diskHighSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04 LTS", "NVMe", 10.0, 100.0, 0L, 0L, 42.0, 0.5,
+                null, null, false, 87.5, 437L, 500L, 45.0, 0L, 1000, 0L, 0L, 0L, 1.0, false, null);
+        EvaluationResult diskHighRes = evaluate(Map.of(), Map.of(), List.of(), List.of(), List.of(),
+                Map.of(), diskHighSnap, null, null);
+        DiagnosticIndicator diskHighInd = findDtc(diskHighRes, DtcCode.DIAG_HOST_STORAGE_THERMAL);
+        assertNotNull(diskHighInd);
+        assertTrue("Already-full disk must say at or above threshold",
+                diskHighInd.observedText.contains("disk utilization 87.5% (at or above 85% threshold)"));
+        assertFalse("Must never print projected 0.0 days", diskHighInd.observedText.contains("0.0 days"));
+
+        List<HostHourRollup> growingDisk = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            HostHourRollup hr = new HostHourRollup();
+            hr.bucketHourEpochSec = endHour - h * 3600L;
+            hr.diskUsedPct = 76.0 + ((48 - h) / 48.0) * 2.0; // +1%/day -> 78% now, ~7.0 days to 85%
+            growingDisk.add(hr);
+        }
+        HostHealthStatus diskGrowSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04 LTS", "NVMe", 10.0, 100.0, 0L, 0L, 42.0, 0.5,
+                null, null, false, 78.0, 390L, 500L, 45.0, 0L, 1000, 0L, 0L, 0L, 1.0, false, null);
+        EvaluationResult diskGrowRes = evaluate(Map.of(), Map.of(), growingDisk, List.of(), List.of(),
+                Map.of(), diskGrowSnap, null, null);
+        DiagnosticIndicator diskGrowInd = findDtc(diskGrowRes, DtcCode.DIAG_HOST_STORAGE_THERMAL);
+        assertNotNull(diskGrowInd);
+        assertTrue("Growing disk below 85% must print ~projected days, got: " + diskGrowInd.observedText,
+                diskGrowInd.observedText.contains("disk utilization 78.0% (projected ~7.0 days to 85% threshold)"));
+    }
+
     private static EvaluationResult evaluate(
             Map<String, List<LaneHourRollup>> lanes,
             Map<String, List<MobileHourRollup>> mobiles,

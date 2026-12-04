@@ -1240,8 +1240,10 @@ public final class SubsystemHealthManager {
                         long prevCnt = acc.gammaChAcc[c].count();
                         acc.gammaChAcc[c].accept(v);
                         if (prevCnt >= 5 && prevMean > 5.0) {
-                            if (v > prevMean * 1.5) acc.gammaChHighSpikeSeen[c] = true;
-                            if (v < prevMean * 0.5) acc.gammaChLowSpikeSeen[c] = true;
+                            double highThresh = SubsystemHealthEvaluator.gammaBidirectionalHighThreshold(prevMean);
+                            double lowThresh = SubsystemHealthEvaluator.gammaBidirectionalLowThreshold(prevMean);
+                            if (v > highThresh) acc.gammaChHighSpikeSeen[c] = true;
+                            if (v < lowThresh) acc.gammaChLowSpikeSeen[c] = true;
                             if (acc.gammaChHighSpikeSeen[c] && acc.gammaChLowSpikeSeen[c]) {
                                 acc.gammaChBidirectionalSpikes[c]++;
                                 acc.gammaChHighSpikeSeen[c] = false;
@@ -1300,7 +1302,7 @@ public final class SubsystemHealthManager {
                             if (o != c) sibSum += Math.max(0.0, channelCounts4[o]);
                         }
                         double sibAvg = sibSum / 3.0;
-                        if (v >= Math.max(5.0, sibAvg * 5.0)) {
+                        if (v >= SubsystemHealthEvaluator.neutronSingleChannelSpikeThreshold(sibAvg)) {
                             acc.neutronChSpikes[c]++;
                         }
                     }
