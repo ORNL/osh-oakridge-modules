@@ -108,6 +108,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class SubsystemHealthManager {
 
+    public static final int MAX_BATCH_ACKNOWLEDGE_IDS = 100;
+
     private static final int MAX_RECENT_DISCONNECT_EVENTS = 2_000;
     private static final int MAX_RECENT_TAMPER_EVENTS = 2_000;
     private static final int MAX_FAULT_TICKS_PER_HOUR = 16;
@@ -115,6 +117,19 @@ public final class SubsystemHealthManager {
     public record AcknowledgeResult(
             DiagnosticIndicator indicator,
             ServiceAnnotation serviceAnnotation
+    ) {}
+
+    public record BatchAcknowledgeResult(
+            int requestedCount,
+            List<DiagnosticIndicator> updatedIndicators,
+            List<ServiceAnnotation> serviceAnnotations,
+            List<String> notFoundIds
+    ) {}
+
+    private record AnnotationGroupKey(
+            AnnotationScopeType scopeType,
+            String targetUid,
+            String targetLabel
     ) {}
 
     public record ReportSnapshot(
@@ -2602,14 +2617,18 @@ public final class SubsystemHealthManager {
             ServiceCategory serviceCategory
     ) throws IOException {
         Objects.requireNonNull(action, "action");
+        if (indicatorId == null || indicatorId.isBlank()) {
+            return null;
+        }
+        String normalizedId = indicatorId.trim();
+        String cleanNote = sanitizeShortNote(note, 500);
         DiagnosticIndicator target;
-        AckMetadata ack;
         String nowIso;
         synchronized (evalMutationLock) {
             Map<String, DiagnosticIndicator> byKey = store.snapshotIndicatorsByKey();
             target = null;
             for (DiagnosticIndicator ind : byKey.values()) {
-                if (indicatorId.equals(ind.indicatorId)) {
+                if (normalizedId.equals(ind.indicatorId)) {
                     target = ind;
                     break;
                 }
@@ -2619,67 +2638,16 @@ public final class SubsystemHealthManager {
             }
             Instant now = clock.instant();
             nowIso = now.toString();
-            ack = target.ack != null ? target.ack : new AckMetadata();
-            ack.action = action.name();
-            ack.byUser = byUser;
-            ack.at = nowIso;
-            ack.note = sanitizeShortNote(note, 500);
-
-            switch (action) {
-                case SNOOZE_24H -> {
-                    target.state = IndicatorState.SNOOZED.name();
-                    ack.until = now.plus(Duration.ofHours(24)).toString();
-                    ack.baselineRate = target.currentRateMetric;
-                    target.resolvedAt = null;
-                }
-                case SNOOZE_7D -> {
-                    target.state = IndicatorState.SNOOZED.name();
-                    ack.until = now.plus(Duration.ofDays(7)).toString();
-                    ack.baselineRate = target.currentRateMetric;
-                    target.resolvedAt = null;
-                }
-                case SNOOZE_30D -> {
-                    target.state = IndicatorState.SNOOZED.name();
-                    ack.until = now.plus(Duration.ofDays(30)).toString();
-                    ack.baselineRate = target.currentRateMetric;
-                    target.resolvedAt = null;
-                }
-                case DEFER_FOR_MAINTENANCE -> {
-                    target.state = IndicatorState.DEFERRED_MAINTENANCE.name();
-                    ack.until = null;
-                    ack.baselineRate = target.currentRateMetric;
-                    target.resolvedAt = null;
-                }
-                case DISMISS_AT_BASELINE -> {
-                    target.state = IndicatorState.DISMISSED_AT_BASELINE.name();
-                    ack.until = null;
-                    ack.baselineRate = target.currentRateMetric;
-                    target.resolvedAt = null;
-                }
-                case RESOLVE -> {
-                    target.state = IndicatorState.RESOLVED.name();
-                    ack.until = null;
-                    target.resolvedAt = nowIso;
-                }
-                case REOPEN -> {
-                    target.state = IndicatorState.ACTIVE.name();
-                    ack.until = null;
-                    target.resolvedAt = null;
-                }
-            }
-            target.ack = ack;
+            applyAcknowledgeLocked(target, action, cleanNote, byUser, now, nowIso);
             store.saveIndicators(byKey.values());
             this.latestEvaluation = null; // Force fresh snapshot on next read
         }
 
         ServiceAnnotation createdAnnotation = null;
         if (createServiceAnnotation) {
-            AnnotationScopeType scope = "MOBILE".equals(target.subsystemType)
-                    ? AnnotationScopeType.MOBILE
-                    : ("HOST".equals(target.domain) ? AnnotationScopeType.HOST
-                    : ("NETWORK".equals(target.domain) ? AnnotationScopeType.NETWORK : AnnotationScopeType.LANE));
-            String summary = (ack.note != null && !ack.note.isBlank())
-                    ? ack.note
+            AnnotationScopeType scope = resolveAnnotationScope(target);
+            String summary = (cleanNote != null && !cleanNote.isBlank())
+                    ? cleanNote
                     : (action.name() + " on " + target.dtcCode + " (" + target.targetLabel + ")");
             createdAnnotation = addServiceAnnotation(
                     scope,
@@ -2693,6 +2661,208 @@ public final class SubsystemHealthManager {
             );
         }
         return new AcknowledgeResult(target, createdAnnotation);
+    }
+
+    /**
+     * Atomically applies a single acknowledge/triage action across up to
+     * {@link #MAX_BATCH_ACKNOWLEDGE_IDS} deduplicated indicator IDs under {@code evalMutationLock},
+     * flushing indicators once and optionally creating one grouped {@link ServiceAnnotation}
+     * per affected {@code (scopeType, targetUid, targetLabel)} target in a single atomic write.
+     */
+    public BatchAcknowledgeResult acknowledgeIndicatorsBatch(
+            List<String> indicatorIds,
+            AckAction action,
+            String note,
+            String byUser,
+            boolean createServiceAnnotation,
+            ServiceCategory serviceCategory
+    ) throws IOException {
+        if (action == null) {
+            throw new IllegalArgumentException("Acknowledge action is required");
+        }
+        List<String> normalizedIds = new ArrayList<>();
+        if (indicatorIds != null) {
+            Set<String> seen = new LinkedHashSet<>();
+            for (String rawId : indicatorIds) {
+                if (rawId == null) {
+                    continue;
+                }
+                String trimmed = rawId.trim();
+                if (!trimmed.isEmpty() && seen.add(trimmed)) {
+                    normalizedIds.add(trimmed);
+                }
+            }
+        }
+        if (normalizedIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one indicatorId is required");
+        }
+        if (normalizedIds.size() > MAX_BATCH_ACKNOWLEDGE_IDS) {
+            throw new IllegalArgumentException(
+                    "Cannot acknowledge more than " + MAX_BATCH_ACKNOWLEDGE_IDS
+                            + " indicators per batch (received " + normalizedIds.size() + ")");
+        }
+
+        String cleanNote = sanitizeShortNote(note, 500);
+        List<DiagnosticIndicator> updatedIndicators = new ArrayList<>();
+        List<String> notFoundIds = new ArrayList<>();
+        List<ServiceAnnotation> createdAnnotations = new ArrayList<>();
+
+        synchronized (evalMutationLock) {
+            Map<String, DiagnosticIndicator> byKey = store.snapshotIndicatorsByKey();
+            Map<String, DiagnosticIndicator> byIndicatorId = new HashMap<>(byKey.size() * 2 + 1);
+            for (DiagnosticIndicator ind : byKey.values()) {
+                if (ind != null && ind.indicatorId != null) {
+                    byIndicatorId.put(ind.indicatorId, ind);
+                }
+            }
+
+            Instant now = clock.instant();
+            String nowIso = now.toString();
+
+            for (String id : normalizedIds) {
+                DiagnosticIndicator target = byIndicatorId.get(id);
+                if (target == null) {
+                    notFoundIds.add(id);
+                    continue;
+                }
+                applyAcknowledgeLocked(target, action, cleanNote, byUser, now, nowIso);
+                updatedIndicators.add(target);
+            }
+
+            if (!updatedIndicators.isEmpty()) {
+                store.saveIndicators(byKey.values());
+                this.latestEvaluation = null; // Force fresh snapshot on next read
+
+                if (createServiceAnnotation) {
+                    Map<AnnotationGroupKey, List<DiagnosticIndicator>> grouped = new LinkedHashMap<>();
+                    for (DiagnosticIndicator ind : updatedIndicators) {
+                        String uid = ind.targetUid != null ? ind.targetUid.trim() : "";
+                        if (uid.isEmpty()) {
+                            continue;
+                        }
+                        String label = (ind.targetLabel != null && !ind.targetLabel.isBlank())
+                                ? ind.targetLabel.trim()
+                                : uid;
+                        AnnotationGroupKey key = new AnnotationGroupKey(resolveAnnotationScope(ind), uid, label);
+                        grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(ind);
+                    }
+                    String effectiveCategory = (serviceCategory != null ? serviceCategory : ServiceCategory.OTHER).name();
+                    String effectiveAuthor = (byUser != null && !byUser.isBlank()) ? byUser.trim() : "operator";
+                    for (Map.Entry<AnnotationGroupKey, List<DiagnosticIndicator>> entry : grouped.entrySet()) {
+                        AnnotationGroupKey key = entry.getKey();
+                        List<DiagnosticIndicator> group = entry.getValue();
+                        List<String> linkedIds = new ArrayList<>(group.size());
+                        Set<String> dtcCodes = new LinkedHashSet<>();
+                        for (DiagnosticIndicator ind : group) {
+                            linkedIds.add(ind.indicatorId);
+                            if (ind.dtcCode != null && !ind.dtcCode.isBlank()) {
+                                dtcCodes.add(ind.dtcCode);
+                            }
+                        }
+                        String rawSummary = (cleanNote != null && !cleanNote.isBlank())
+                                ? cleanNote
+                                : (action.name() + " on " + String.join(", ", dtcCodes) + " (" + key.targetLabel() + ")");
+                        String summary = sanitizeShortNote(rawSummary, 500);
+                        if (summary == null || summary.isBlank()) {
+                            summary = action.name() + " (" + key.targetLabel() + ")";
+                        }
+                        createdAnnotations.add(new ServiceAnnotation(
+                                UUID.randomUUID().toString(),
+                                key.scopeType().name(),
+                                key.targetUid(),
+                                key.targetLabel(),
+                                nowIso,
+                                effectiveCategory,
+                                summary,
+                                effectiveAuthor,
+                                linkedIds
+                        ));
+                    }
+                    if (!createdAnnotations.isEmpty()) {
+                        store.addAnnotations(createdAnnotations);
+                    }
+                }
+            }
+        }
+
+        return new BatchAcknowledgeResult(
+                normalizedIds.size(),
+                List.copyOf(updatedIndicators),
+                List.copyOf(createdAnnotations),
+                List.copyOf(notFoundIds)
+        );
+    }
+
+    private void applyAcknowledgeLocked(
+            DiagnosticIndicator target,
+            AckAction action,
+            String sanitizedNote,
+            String byUser,
+            Instant now,
+            String nowIso
+    ) {
+        AckMetadata ack = target.ack != null ? target.ack : new AckMetadata();
+        ack.action = action.name();
+        ack.byUser = byUser;
+        ack.at = nowIso;
+        ack.note = sanitizedNote;
+
+        switch (action) {
+            case SNOOZE_24H -> {
+                target.state = IndicatorState.SNOOZED.name();
+                ack.until = now.plus(Duration.ofHours(24)).toString();
+                ack.baselineRate = target.currentRateMetric;
+                target.resolvedAt = null;
+            }
+            case SNOOZE_7D -> {
+                target.state = IndicatorState.SNOOZED.name();
+                ack.until = now.plus(Duration.ofDays(7)).toString();
+                ack.baselineRate = target.currentRateMetric;
+                target.resolvedAt = null;
+            }
+            case SNOOZE_30D -> {
+                target.state = IndicatorState.SNOOZED.name();
+                ack.until = now.plus(Duration.ofDays(30)).toString();
+                ack.baselineRate = target.currentRateMetric;
+                target.resolvedAt = null;
+            }
+            case DEFER_FOR_MAINTENANCE -> {
+                target.state = IndicatorState.DEFERRED_MAINTENANCE.name();
+                ack.until = null;
+                ack.baselineRate = target.currentRateMetric;
+                target.resolvedAt = null;
+            }
+            case DISMISS_AT_BASELINE -> {
+                target.state = IndicatorState.DISMISSED_AT_BASELINE.name();
+                ack.until = null;
+                ack.baselineRate = target.currentRateMetric;
+                target.resolvedAt = null;
+            }
+            case RESOLVE -> {
+                target.state = IndicatorState.RESOLVED.name();
+                ack.until = null;
+                target.resolvedAt = nowIso;
+            }
+            case REOPEN -> {
+                target.state = IndicatorState.ACTIVE.name();
+                ack.until = null;
+                target.resolvedAt = null;
+            }
+        }
+        target.ack = ack;
+    }
+
+    private static AnnotationScopeType resolveAnnotationScope(DiagnosticIndicator target) {
+        if ("MOBILE".equals(target.subsystemType)) {
+            return AnnotationScopeType.MOBILE;
+        }
+        if ("HOST".equals(target.domain)) {
+            return AnnotationScopeType.HOST;
+        }
+        if ("NETWORK".equals(target.domain)) {
+            return AnnotationScopeType.NETWORK;
+        }
+        return AnnotationScopeType.LANE;
     }
 
     public ServiceAnnotation addServiceAnnotation(

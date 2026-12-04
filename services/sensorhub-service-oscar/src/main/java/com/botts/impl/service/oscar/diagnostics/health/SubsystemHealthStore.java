@@ -190,6 +190,8 @@ public final class SubsystemHealthStore {
     private final Logger logger;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private final Object shardIoLock = new Object();
+    private final Object indicatorIoLock = new Object();
+    private final Object annotationIoLock = new Object();
     private final Object coldCacheLock = new Object();
     private final Map<String, CachedColdLaneMonth> coldLaneMonthCache =
             new LinkedHashMap<>(8, 0.75f, true) {
@@ -199,6 +201,8 @@ public final class SubsystemHealthStore {
                 }
             };
     private long coldLaneDiskReadCount = 0L;
+    private long indicatorsDiskWriteCount = 0L;
+    private long annotationsDiskWriteCount = 0L;
 
     // Hot RAM ring keyed by (laneUid -> sorted hourEpochSec -> rollup)
     private final Map<String, TreeMap<Long, LaneHourRollup>> hotLaneRollups = new LinkedHashMap<>();
@@ -1198,31 +1202,34 @@ public final class SubsystemHealthStore {
     }
 
     public void saveIndicators(Collection<DiagnosticIndicator> updated) throws IOException {
-        PersistedIndicatorsFile payload = new PersistedIndicatorsFile();
-        payload.updatedAt = clock.instant().toString();
-        boolean hadExisting;
-        lock.writeLock().lock();
-        try {
-            hadExisting = !indicatorsByKey.isEmpty() || Files.exists(indicatorsFile, LinkOption.NOFOLLOW_LINKS);
-            indicatorsByKey.clear();
-            if (updated != null) {
-                for (DiagnosticIndicator ind : updated) {
-                    if (ind != null && ind.dtcCode != null && ind.targetUid != null) {
-                        indicatorsByKey.put(ind.key(), ind);
-                        if (indicatorsByKey.size() >= MAX_INDICATORS) {
-                            break;
+        synchronized (indicatorIoLock) {
+            PersistedIndicatorsFile payload = new PersistedIndicatorsFile();
+            payload.updatedAt = clock.instant().toString();
+            boolean hadExisting;
+            lock.writeLock().lock();
+            try {
+                hadExisting = !indicatorsByKey.isEmpty() || Files.exists(indicatorsFile, LinkOption.NOFOLLOW_LINKS);
+                indicatorsByKey.clear();
+                if (updated != null) {
+                    for (DiagnosticIndicator ind : updated) {
+                        if (ind != null && ind.dtcCode != null && ind.targetUid != null) {
+                            indicatorsByKey.put(ind.key(), ind);
+                            if (indicatorsByKey.size() >= MAX_INDICATORS) {
+                                break;
+                            }
                         }
                     }
                 }
+                payload.indicators.addAll(indicatorsByKey.values());
+            } finally {
+                lock.writeLock().unlock();
             }
-            payload.indicators.addAll(indicatorsByKey.values());
-        } finally {
-            lock.writeLock().unlock();
+            if (payload.indicators.isEmpty() && !hadExisting) {
+                return;
+            }
+            writeJsonAtomically(indicatorsFile, payload);
+            indicatorsDiskWriteCount++;
         }
-        if (payload.indicators.isEmpty() && !hadExisting) {
-            return;
-        }
-        writeJsonAtomically(indicatorsFile, payload);
     }
 
     public List<ServiceAnnotation> listAnnotations() {
@@ -1236,21 +1243,45 @@ public final class SubsystemHealthStore {
 
     public ServiceAnnotation addAnnotation(ServiceAnnotation annotation) throws IOException {
         Objects.requireNonNull(annotation, "annotation");
-        PersistedAnnotationsFile payload = new PersistedAnnotationsFile();
-        payload.updatedAt = clock.instant().toString();
-        lock.writeLock().lock();
-        try {
-            annotations.add(annotation);
-            sortAnnotationsNewestFirst();
-            while (annotations.size() > MAX_ANNOTATIONS) {
-                annotations.remove(annotations.size() - 1);
-            }
-            payload.annotations.addAll(annotations);
-        } finally {
-            lock.writeLock().unlock();
-        }
-        writeJsonAtomically(annotationsFile, payload);
+        addAnnotations(List.of(annotation));
         return annotation;
+    }
+
+    /**
+     * Atomically appends one or more service annotations, sorts newest-first, enforces
+     * {@link #MAX_ANNOTATIONS}, and flushes {@code annotations.v1.json} to disk once.
+     */
+    public List<ServiceAnnotation> addAnnotations(Collection<ServiceAnnotation> additions) throws IOException {
+        if (additions == null || additions.isEmpty()) {
+            return List.of();
+        }
+        List<ServiceAnnotation> valid = new ArrayList<>(additions.size());
+        for (ServiceAnnotation annotation : additions) {
+            if (annotation != null) {
+                valid.add(annotation);
+            }
+        }
+        if (valid.isEmpty()) {
+            return List.of();
+        }
+        synchronized (annotationIoLock) {
+            PersistedAnnotationsFile payload = new PersistedAnnotationsFile();
+            payload.updatedAt = clock.instant().toString();
+            lock.writeLock().lock();
+            try {
+                annotations.addAll(valid);
+                sortAnnotationsNewestFirst();
+                while (annotations.size() > MAX_ANNOTATIONS) {
+                    annotations.remove(annotations.size() - 1);
+                }
+                payload.annotations.addAll(annotations);
+            } finally {
+                lock.writeLock().unlock();
+            }
+            writeJsonAtomically(annotationsFile, payload);
+            annotationsDiskWriteCount++;
+        }
+        return List.copyOf(valid);
     }
 
     private void sortAnnotationsNewestFirst() {
@@ -1306,6 +1337,18 @@ public final class SubsystemHealthStore {
     long coldLaneDiskReadCount() {
         synchronized (coldCacheLock) {
             return coldLaneDiskReadCount;
+        }
+    }
+
+    long indicatorsDiskWriteCount() {
+        synchronized (indicatorIoLock) {
+            return indicatorsDiskWriteCount;
+        }
+    }
+
+    long annotationsDiskWriteCount() {
+        synchronized (annotationIoLock) {
+            return annotationsDiskWriteCount;
         }
     }
 

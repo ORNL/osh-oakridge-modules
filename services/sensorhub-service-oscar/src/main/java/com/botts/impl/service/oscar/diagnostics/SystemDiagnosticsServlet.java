@@ -19,10 +19,12 @@ import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.ExportRequest;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.AcknowledgeResult;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.BatchAcknowledgeResult;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AnnotationScopeType;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.BackfillStatus;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceCategory;
 import com.botts.impl.service.oscar.security.OscarServletSecurity;
@@ -63,6 +65,7 @@ import java.util.Objects;
  *   <li>{@code GET /host/trends}: host SMART wear, thermal, UPS power quality, disk forecast, and engine vitals.</li>
  *   <li>{@code GET /advisors}: registered Layer 2 {@code EquipmentDiagnosticAdvisor} plugins.</li>
  *   <li>{@code POST /subsystems/{indicatorId}/acknowledge}: smart re-arming snooze/defer/dismiss/resolve/reopen ({@code operator}/{@code admin}).</li>
+ *   <li>{@code POST /subsystems/acknowledge-batch}: atomic bulk multi-select triage (up to 100 indicators) with per-target grouped service annotations ({@code operator}/{@code admin}).</li>
  *   <li>{@code POST /service-annotations}: log maintenance/calibration annotation ({@code operator}/{@code admin}).</li>
  *   <li>{@code POST /fleet-export/preview}, {@code POST /fleet-export/download}: allowlist-only voluntary
  *       privacy-preserving fleet reliability export with automated PII/IP redaction gate ({@code admin}).</li>
@@ -297,6 +300,41 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
         }
 
         try {
+            if ("/subsystems/acknowledge-batch".equals(sub)) {
+                if (!OscarServletSecurity.isOperatorOrAdmin(hub, req, user)) {
+                    sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Operator or Administrator role required");
+                    return;
+                }
+                JsonObject body = OscarServletSecurity.readBoundedJsonObject(req);
+                List<String> indicatorIds = getStringList(body, "indicatorIds");
+                AckAction action = AckAction.parse(getStringOrNull(body, "action"));
+                String note = getStringOrNull(body, "note");
+                boolean createAnn = getBoolean(body, "createServiceAnnotation", false);
+                ServiceCategory cat = ServiceCategory.parse(getStringOrNull(body, "serviceCategory"));
+
+                BatchAcknowledgeResult res = healthManager.acknowledgeIndicatorsBatch(
+                        indicatorIds, action, note, user, createAnn, cat);
+
+                List<Map<String, Object>> indicatorMaps = new ArrayList<>(res.updatedIndicators().size());
+                for (DiagnosticIndicator ind : res.updatedIndicators()) {
+                    indicatorMaps.add(ind.toMap());
+                }
+                List<Map<String, Object>> annotationMaps = new ArrayList<>(res.serviceAnnotations().size());
+                for (ServiceAnnotation ann : res.serviceAnnotations()) {
+                    annotationMaps.add(ann.toMap());
+                }
+
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("requestedCount", res.requestedCount());
+                out.put("updatedCount", indicatorMaps.size());
+                out.put("notFoundCount", res.notFoundIds().size());
+                out.put("indicators", indicatorMaps);
+                out.put("serviceAnnotations", annotationMaps);
+                out.put("notFoundIds", res.notFoundIds());
+                sendJson(resp, HttpServletResponse.SC_OK, out);
+                return;
+            }
+
             if (sub.startsWith("/subsystems/") && sub.endsWith("/acknowledge")) {
                 if (!OscarServletSecurity.isOperatorOrAdmin(hub, req, user)) {
                     sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Operator or Administrator role required");
