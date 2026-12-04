@@ -28,6 +28,10 @@ import com.botts.impl.service.oscar.diagnostics.health.PeerBaselineNormalizer.Di
 import com.botts.impl.service.oscar.diagnostics.health.PeerBaselineNormalizer.PeerBaselineResult;
 import com.botts.impl.service.oscar.diagnostics.health.PeerBaselineNormalizer.PeerEnvelopePoint;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthEvaluator.EvaluationResult;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.HandoffPackageResult;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.KnownTargetDirectory;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.PublicKeyInfo;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.SiteInfo;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckAction;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AckMetadata;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.AnnotationScopeType;
@@ -37,10 +41,12 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Cor
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DisconnectEvent;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.FaultTick;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.FleetMatrixRow;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.IndicatorState;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileUnitSummary;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceCategory;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Severity;
@@ -49,6 +55,7 @@ import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnost
 import com.botts.impl.service.oscar.diagnostics.health.rule.SubsystemAssessmentRegistry;
 import com.botts.impl.system.lane.LaneSystem;
 import com.botts.impl.system.lane.mobile.MobileDetectorSystem;
+import com.google.gson.JsonObject;
 import net.opengis.swe.v20.DataBlock;
 import org.sensorhub.api.ISensorHub;
 import org.sensorhub.api.data.DataEvent;
@@ -474,6 +481,7 @@ public final class SubsystemHealthManager {
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
     private final SubsystemHealthBackfillWorker backfillWorker;
+    private final MaintenanceHandoffService handoffService;
     private final Object evalMutationLock = new Object();
     private volatile ScheduledExecutorService scheduler;
     private volatile EvaluationResult latestEvaluation;
@@ -596,10 +604,15 @@ public final class SubsystemHealthManager {
                 : SubsystemHealthBackfillWorker.createDefaultArchiveSource(hub, oscarConfig, clock, this.logger);
         this.backfillWorker = new SubsystemHealthBackfillWorker(
                 this, this.store, this.diagConfig, effectiveSource, clock, this.logger);
+        this.handoffService = new MaintenanceHandoffService(this.store.rootDir(), this.clock, this.logger);
     }
 
     public SubsystemHealthStore getStore() {
         return store;
+    }
+
+    public MaintenanceHandoffService getHandoffService() {
+        return handoffService;
     }
 
     public SubsystemHealthBackfillWorker getBackfillWorker() {
@@ -2808,6 +2821,18 @@ public final class SubsystemHealthManager {
             Instant now,
             String nowIso
     ) {
+        applyAcknowledgeWithResolvedAt(target, action, sanitizedNote, byUser, now, nowIso, null);
+    }
+
+    static void applyAcknowledgeWithResolvedAt(
+            DiagnosticIndicator target,
+            AckAction action,
+            String sanitizedNote,
+            String byUser,
+            Instant now,
+            String nowIso,
+            String resolvedAtIso
+    ) {
         AckMetadata ack = target.ack != null ? target.ack : new AckMetadata();
         ack.action = action.name();
         ack.byUser = byUser;
@@ -2848,7 +2873,7 @@ public final class SubsystemHealthManager {
             case RESOLVE -> {
                 target.state = IndicatorState.RESOLVED.name();
                 ack.until = null;
-                target.resolvedAt = nowIso;
+                target.resolvedAt = (resolvedAtIso != null && !resolvedAtIso.isBlank()) ? resolvedAtIso : nowIso;
             }
             case REOPEN -> {
                 target.state = IndicatorState.ACTIVE.name();
@@ -2906,6 +2931,171 @@ public final class SubsystemHealthManager {
                 linkedIndicatorIds != null ? linkedIndicatorIds : List.of()
         );
         return store.addAnnotation(ann);
+    }
+
+    // =========================================================================
+    // Maintenance Handoff (Ed25519 Signed Export) & Closed-Loop Service Receipt
+    // =========================================================================
+    public PublicKeyInfo getHandoffPublicKeyInfo() throws IOException {
+        return handoffService.getPublicKeyInfo();
+    }
+
+    public Map<String, Object> getHandoffPublicKeyPayload() throws IOException {
+        PublicKeyInfo pk = handoffService.getPublicKeyInfo();
+        SiteInfo site = buildHandoffSiteInfo(this.latestEvaluation);
+        return pk.toMap(site);
+    }
+
+    public HandoffPackageResult buildMaintenanceHandoffPackage(
+            String format,
+            String statusesParam,
+            List<String> indicatorIds,
+            String operationalView,
+            boolean includeHistory
+    ) throws IOException {
+        EvaluationResult eval = ensureEvaluated();
+        SiteInfo site = buildHandoffSiteInfo(eval);
+        return handoffService.buildHandoffPackage(
+                format,
+                statusesParam,
+                indicatorIds,
+                operationalView,
+                includeHistory,
+                site,
+                eval.indicators(),
+                store.listAnnotations()
+        );
+    }
+
+    public Map<String, Object> importServiceReceipt(
+            JsonObject receiptJson,
+            boolean dryRun,
+            String importedBy
+    ) throws IOException {
+        KnownTargetDirectory knownTargets = buildKnownTargetDirectory();
+        return handoffService.importServiceReceipt(
+                receiptJson,
+                dryRun,
+                importedBy,
+                evalMutationLock,
+                store,
+                knownTargets,
+                () -> this.latestEvaluation = null
+        );
+    }
+
+    private SiteInfo buildHandoffSiteInfo(EvaluationResult eval) {
+        String nodeId = (oscarConfig != null && oscarConfig.nodeId != null && !oscarConfig.nodeId.isBlank())
+                ? oscarConfig.nodeId.trim()
+                : "default";
+        String deploymentName = (oscarConfig != null && oscarConfig.nodeName != null && !oscarConfig.nodeName.isBlank())
+                ? oscarConfig.nodeName.trim()
+                : (!"default".equals(nodeId) ? nodeId : "OSCAR Site");
+        String oscarVersion = MaintenanceHandoffService.resolveOscarVersion();
+
+        Set<String> laneUids = new LinkedHashSet<>(laneStates.keySet());
+        Set<String> openIssueLaneUids = new LinkedHashSet<>();
+
+        if (eval != null) {
+            if (eval.fleetMatrix() != null && eval.fleetMatrix().rows() != null) {
+                for (FleetMatrixRow row : eval.fleetMatrix().rows()) {
+                    if (row == null || row.targetUid() == null || row.targetUid().isBlank()) {
+                        continue;
+                    }
+                    boolean isMobile = row.equipmentFamily() != null
+                            && row.equipmentFamily().toUpperCase(Locale.ROOT).startsWith("MOBILE");
+                    if (!isMobile && SubsystemHealthEvaluator.isPerLaneSensorTarget(
+                            row.domain(), null, row.targetUid(), row.label())) {
+                        laneUids.add(row.targetUid());
+                    }
+                }
+            }
+            if (eval.indicators() != null) {
+                for (DiagnosticIndicator ind : eval.indicators()) {
+                    if (ind == null || ind.targetUid == null || ind.targetUid.isBlank()) {
+                        continue;
+                    }
+                    if (SubsystemHealthEvaluator.isPerLaneSensorTarget(
+                            ind.domain, ind.subsystemType, ind.targetUid, ind.targetLabel)) {
+                        laneUids.add(ind.targetUid);
+                        if (IndicatorState.ACTIVE.name().equals(ind.state)
+                                || IndicatorState.DEFERRED_MAINTENANCE.name().equals(ind.state)) {
+                            openIssueLaneUids.add(ind.targetUid);
+                        }
+                    }
+                }
+            }
+        }
+
+        int totalLanes = laneUids.size();
+        int onlineLanes = 0;
+        int degradedLanes = 0;
+        for (String uid : laneUids) {
+            LiveLaneRuntimeState st = laneStates.get(uid);
+            boolean rpmOnline = (st == null || st.rpmOnline);
+            if (rpmOnline) {
+                onlineLanes++;
+            }
+            boolean liveFault = (st != null && (!st.rpmOnline || !st.cameraOnline || st.tamperActive));
+            if (liveFault || openIssueLaneUids.contains(uid)) {
+                degradedLanes++;
+            }
+        }
+        return new SiteInfo(deploymentName, oscarVersion, nodeId, totalLanes, onlineLanes, degradedLanes);
+    }
+
+    private KnownTargetDirectory buildKnownTargetDirectory() {
+        KnownTargetDirectory dir = new KnownTargetDirectory();
+        for (LiveLaneRuntimeState st : laneStates.values()) {
+            if (st != null && st.laneUid != null && !st.laneUid.isBlank()) {
+                dir.register(st.laneUid, st.laneLabel, AnnotationScopeType.LANE);
+            }
+        }
+        for (LiveMobileHourAccumulator mob : liveMobileHours.values()) {
+            if (mob != null && mob.deviceUid != null && !mob.deviceUid.isBlank()) {
+                dir.register(mob.deviceUid, mob.label, AnnotationScopeType.MOBILE);
+            }
+        }
+        EvaluationResult snap = this.latestEvaluation;
+        if (snap != null) {
+            if (snap.fleetMatrix() != null && snap.fleetMatrix().rows() != null) {
+                for (FleetMatrixRow row : snap.fleetMatrix().rows()) {
+                    if (row != null && row.targetUid() != null) {
+                        AnnotationScopeType scope = (row.equipmentFamily() != null
+                                && row.equipmentFamily().toUpperCase(Locale.ROOT).startsWith("MOBILE"))
+                                ? AnnotationScopeType.MOBILE
+                                : AnnotationScopeType.LANE;
+                        dir.register(row.targetUid(), row.label(), scope);
+                    }
+                }
+            }
+            if (snap.mobileUnits() != null) {
+                for (MobileUnitSummary mu : snap.mobileUnits()) {
+                    if (mu != null && mu.deviceUid() != null) {
+                        dir.register(mu.deviceUid(), mu.label(), AnnotationScopeType.MOBILE);
+                    }
+                }
+            }
+        }
+        // Include recent hot-ring rollups so known lanes/mobile units resolve immediately after restart.
+        long endSec = clock.instant().getEpochSecond();
+        long startSec = endSec - (7L * 86_400L);
+        for (Map.Entry<String, List<LaneHourRollup>> e : store.queryLaneRollups(startSec, endSec, null).entrySet()) {
+            List<LaneHourRollup> list = e.getValue();
+            String label = (list != null && !list.isEmpty()) ? list.get(list.size() - 1).laneLabel : e.getKey();
+            dir.register(e.getKey(), label, AnnotationScopeType.LANE);
+        }
+        for (Map.Entry<String, List<MobileHourRollup>> e : store.queryMobileRollups(startSec, endSec, null).entrySet()) {
+            List<MobileHourRollup> list = e.getValue();
+            String label = (list != null && !list.isEmpty()) ? list.get(list.size() - 1).label : e.getKey();
+            dir.register(e.getKey(), label, AnnotationScopeType.MOBILE);
+        }
+        // Canonical host and network targets.
+        dir.register("host:server", "OSCAR Host Server", AnnotationScopeType.HOST);
+        dir.register("host:ups", "Host UPS", AnnotationScopeType.HOST);
+        dir.register("site:power", "Site Power", AnnotationScopeType.HOST);
+        dir.register("site:network", "Site Network", AnnotationScopeType.NETWORK);
+        return dir;
     }
 
     // =========================================================================

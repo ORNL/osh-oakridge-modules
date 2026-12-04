@@ -17,6 +17,9 @@ package com.botts.impl.service.oscar.diagnostics;
 
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.ExportPreview;
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.ExportRequest;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.HandoffPackageResult;
+import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.PublicKeyInfo;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.AcknowledgeResult;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.BatchAcknowledgeResult;
@@ -30,8 +33,11 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Ser
 import com.botts.impl.service.oscar.security.OscarServletSecurity;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
 import org.sensorhub.api.ISensorHub;
 import org.slf4j.Logger;
 
@@ -71,6 +77,9 @@ import java.util.Objects;
  *       privacy-preserving fleet reliability export with automated PII/IP redaction gate ({@code admin}).</li>
  *   <li>{@code POST /backfill}: controls the bounded newest-first historical rollup backfill worker
  *       ({@code start}, {@code pause}, {@code resume}, {@code rebuild}; {@code admin}).</li>
+ *   <li>{@code GET /handoff/public-key}: returns site Ed25519 Maintenance Handoff public key (JSON or PEM).</li>
+ *   <li>{@code GET /handoff/package}: exports Ed25519-signed Maintenance Handoff package ({@code json}, {@code csv}, or multi-frame {@code qr}).</li>
+ *   <li>{@code POST /handoff/import-receipt}: idempotently imports Closed-Loop Service Receipts ({@code org.oscar.service-receipt} v1 JSON or {@code OSCAR-SR:1:} QR; {@code operator}/{@code admin}).</li>
  * </ul>
  */
 public final class SystemDiagnosticsServlet extends HttpServlet {
@@ -283,6 +292,110 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             return;
         }
 
+        if ("/handoff/public-key".equals(sub)) {
+            if (healthManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
+                return;
+            }
+            String format = req.getParameter("format");
+            try {
+                if (format != null && "pem".equalsIgnoreCase(format.trim())) {
+                    PublicKeyInfo pk = healthManager.getHandoffPublicKeyInfo();
+                    byte[] pemBytes = pk.publicKeyPem().getBytes(StandardCharsets.US_ASCII);
+                    resp.setStatus(HttpServletResponse.SC_OK);
+                    resp.setContentType("application/x-pem-file; charset=US-ASCII");
+                    resp.setHeader("Content-Disposition",
+                            "attachment; filename=\"oscar-handoff-pubkey-" + pk.keyId() + ".pem\"");
+                    resp.setHeader("Cache-Control", "no-store");
+                    resp.setHeader("X-Content-Type-Options", "nosniff");
+                    resp.setHeader("X-OSCAR-Key-Id", pk.keyId());
+                    resp.setHeader("X-OSCAR-Key-SHA256", pk.keyFingerprintSha256());
+                    resp.setContentLength(pemBytes.length);
+                    resp.getOutputStream().write(pemBytes);
+                    return;
+                }
+                if (format != null && !format.isBlank() && !"json".equalsIgnoreCase(format.trim())) {
+                    sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST,
+                            "Unsupported public-key format: " + format.trim());
+                    return;
+                }
+                sendJson(resp, HttpServletResponse.SC_OK, healthManager.getHandoffPublicKeyPayload());
+                return;
+            } catch (IOException ioe) {
+                if (logger != null) {
+                    logger.warn("Diagnostics GET /handoff/public-key failed: {}", ioe.getMessage());
+                }
+                sendJsonError(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+                        "Unable to load maintenance handoff signing public key");
+                return;
+            }
+        }
+
+        if ("/handoff/package".equals(sub)) {
+            if (healthManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
+                return;
+            }
+            String format = req.getParameter("format");
+            String statuses = req.getParameter("statuses");
+            List<String> indicatorIds = parseCsvQueryParam(req, "indicatorIds");
+            String view = req.getParameter("view");
+            String includeHistoryRaw = req.getParameter("includeHistory");
+            boolean includeHistory = includeHistoryRaw == null || !"false".equalsIgnoreCase(includeHistoryRaw.trim());
+            String downloadRaw = req.getParameter("download");
+
+            try {
+                HandoffPackageResult pkg = healthManager.buildMaintenanceHandoffPackage(
+                        format, statuses, indicatorIds, view, includeHistory);
+                if ("csv".equals(pkg.format())) {
+                    byte[] csvBytes = pkg.csvContent().getBytes(StandardCharsets.UTF_8);
+                    boolean attach = downloadRaw == null || downloadRaw.isBlank()
+                            || "true".equalsIgnoreCase(downloadRaw.trim());
+                    resp.setStatus(HttpServletResponse.SC_OK);
+                    resp.setContentType("text/csv; charset=UTF-8");
+                    if (attach) {
+                        resp.setHeader("Content-Disposition",
+                                "attachment; filename=\"oscar-maintenance-handoff-" + pkg.handoffId() + ".csv\"");
+                    }
+                    resp.setHeader("Cache-Control", "no-store");
+                    resp.setHeader("X-Content-Type-Options", "nosniff");
+                    resp.setHeader("X-OSCAR-Handoff-Id", pkg.handoffId());
+                    resp.setHeader("X-OSCAR-Key-Id", pkg.keyId());
+                    resp.setHeader("X-OSCAR-Payload-SHA256", pkg.payloadSha256());
+                    resp.setContentLength(csvBytes.length);
+                    resp.getOutputStream().write(csvBytes);
+                    return;
+                }
+
+                byte[] jsonBytes = GSON.toJson(pkg.responsePayload()).getBytes(StandardCharsets.UTF_8);
+                resp.setStatus(HttpServletResponse.SC_OK);
+                resp.setContentType("application/json; charset=UTF-8");
+                if (downloadRaw != null && "true".equalsIgnoreCase(downloadRaw.trim())) {
+                    String suffix = "qr".equals(pkg.format()) ? "-qr.json" : ".json";
+                    resp.setHeader("Content-Disposition",
+                            "attachment; filename=\"oscar-maintenance-handoff-" + pkg.handoffId() + suffix + "\"");
+                }
+                resp.setHeader("Cache-Control", "no-store");
+                resp.setHeader("X-Content-Type-Options", "nosniff");
+                resp.setHeader("X-OSCAR-Handoff-Id", pkg.handoffId());
+                resp.setHeader("X-OSCAR-Key-Id", pkg.keyId());
+                resp.setHeader("X-OSCAR-Payload-SHA256", pkg.payloadSha256());
+                resp.setContentLength(jsonBytes.length);
+                resp.getOutputStream().write(jsonBytes);
+                return;
+            } catch (IllegalArgumentException badReq) {
+                sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, badReq.getMessage());
+                return;
+            } catch (IOException ioe) {
+                if (logger != null) {
+                    logger.warn("Diagnostics GET /handoff/package failed: {}", ioe.getMessage());
+                }
+                sendJsonError(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+                        "Unable to generate maintenance handoff package");
+                return;
+            }
+        }
+
         sendJsonError(resp, HttpServletResponse.SC_NOT_FOUND, "Unknown diagnostics endpoint: " + sub);
     }
 
@@ -435,6 +548,20 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
                 return;
             }
 
+            if ("/handoff/import-receipt".equals(sub)) {
+                if (!OscarServletSecurity.isOperatorOrAdmin(hub, req, user)) {
+                    sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Operator or Administrator role required");
+                    return;
+                }
+                JsonObject body = OscarServletSecurity.readBoundedJsonObject(
+                        req, MaintenanceHandoffService.MAX_IMPORT_REQUEST_BYTES);
+                boolean dryRun = resolveDryRunFlag(req, body);
+                JsonObject receiptObj = extractServiceReceiptJson(body);
+                Map<String, Object> result = healthManager.importServiceReceipt(receiptObj, dryRun, user);
+                sendJson(resp, HttpServletResponse.SC_OK, result);
+                return;
+            }
+
             sendJsonError(resp, HttpServletResponse.SC_NOT_FOUND, "Unknown diagnostics POST endpoint: " + sub);
         } catch (OscarServletSecurity.PayloadTooLargeException tooLarge) {
             sendJsonError(resp, OscarServletSecurity.SC_PAYLOAD_TOO_LARGE, tooLarge.getMessage());
@@ -517,6 +644,112 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             }
         }
         return list;
+    }
+
+    private static List<String> parseCsvQueryParam(HttpServletRequest req, String name) {
+        List<String> out = new ArrayList<>();
+        String[] values = null;
+        try {
+            values = req.getParameterValues(name);
+        } catch (RuntimeException ignored) {
+            // Minimal test proxies may leave getParameterValues unimplemented.
+        }
+        if (values != null && values.length > 0) {
+            for (String v : values) {
+                addCsvTokens(v, out);
+            }
+        } else {
+            addCsvTokens(req.getParameter(name), out);
+        }
+        return out;
+    }
+
+    private static void addCsvTokens(String raw, List<String> out) {
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        for (String part : raw.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                out.add(trimmed);
+            }
+        }
+    }
+
+    private static boolean resolveDryRunFlag(HttpServletRequest req, JsonObject body) {
+        if (body != null && body.has("dryRun") && !body.get("dryRun").isJsonNull()) {
+            JsonElement el = body.get("dryRun");
+            if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {
+                throw new IllegalArgumentException("dryRun must be a boolean");
+            }
+            return el.getAsBoolean();
+        }
+        String qp = req.getParameter("dryRun");
+        return qp != null && "true".equalsIgnoreCase(qp.trim());
+    }
+
+    private static JsonObject extractServiceReceiptJson(JsonObject body) {
+        if (body == null || body.entrySet().isEmpty()) {
+            throw new IllegalArgumentException("Service receipt request body is required");
+        }
+        boolean hasReceipt = body.has("receipt") && !body.get("receipt").isJsonNull();
+        boolean hasQrFrames = body.has("qrFrames") && !body.get("qrFrames").isJsonNull();
+        boolean hasQrTransport = body.has("qrTransport") && !body.get("qrTransport").isJsonNull();
+        int sourceCount = (hasReceipt ? 1 : 0) + (hasQrFrames ? 1 : 0) + (hasQrTransport ? 1 : 0);
+        if (sourceCount > 1) {
+            throw new IllegalArgumentException("Specify only one of receipt, qrFrames, or qrTransport");
+        }
+        if (hasReceipt) {
+            JsonElement el = body.get("receipt");
+            if (!el.isJsonObject()) {
+                throw new IllegalArgumentException("receipt must be a JSON object");
+            }
+            return el.getAsJsonObject();
+        }
+        if (hasQrFrames) {
+            JsonElement el = body.get("qrFrames");
+            if (!el.isJsonArray()) {
+                throw new IllegalArgumentException("qrFrames must be a JSON array of strings");
+            }
+            JsonArray arr = el.getAsJsonArray();
+            List<String> frames = new ArrayList<>(arr.size());
+            for (int i = 0; i < arr.size(); i++) {
+                JsonElement item = arr.get(i);
+                if (item == null || !item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("qrFrames[" + i + "] must be a string");
+                }
+                frames.add(item.getAsString());
+            }
+            return decodeReceiptQrToJsonObject(frames);
+        }
+        if (hasQrTransport) {
+            JsonElement el = body.get("qrTransport");
+            if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException("qrTransport must be a string");
+            }
+            List<String> frames = MaintenanceHandoffService.splitQrTransportLines(el.getAsString());
+            return decodeReceiptQrToJsonObject(frames);
+        }
+        if (body.has("schema") || body.has("receiptId") || body.has("entries")) {
+            return body;
+        }
+        throw new IllegalArgumentException(
+                "Request body must contain receipt, qrFrames, qrTransport, or an org.oscar.service-receipt JSON object");
+    }
+
+    private static JsonObject decodeReceiptQrToJsonObject(List<String> frames) {
+        byte[] decodedBytes = MaintenanceHandoffService.decodeQrFrames(
+                MaintenanceHandoffService.RECEIPT_QR_PREFIX, frames);
+        String jsonText = new String(decodedBytes, StandardCharsets.UTF_8);
+        try {
+            JsonElement parsed = JsonParser.parseString(jsonText);
+            if (parsed == null || !parsed.isJsonObject()) {
+                throw new IllegalArgumentException("Decoded service receipt QR payload must be a JSON object");
+            }
+            return parsed.getAsJsonObject();
+        } catch (JsonSyntaxException jse) {
+            throw new IllegalArgumentException("Decoded service receipt QR payload is malformed JSON: " + jse.getMessage(), jse);
+        }
     }
 
     private static void sendJson(HttpServletResponse resp, int statusCode, Object payload) throws IOException {
