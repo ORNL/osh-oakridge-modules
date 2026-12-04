@@ -2043,11 +2043,42 @@ public class SubsystemHealthDetectorsAndRearmTest {
                 diskHighInd.observedText.contains("disk utilization 87.5% (at or above 85% threshold)"));
         assertFalse("Must never print projected 0.0 days", diskHighInd.observedText.contains("0.0 days"));
 
-        List<HostHourRollup> growingDisk = new ArrayList<>();
-        for (int h = 48; h >= 0; h--) {
+        // Short 14-hour +1.3% Day-1 install/upgrade bump (< 72h span) must NOT emit premature disk-full projection
+        List<HostHourRollup> shortBumpDisk = new ArrayList<>();
+        for (int h = 14; h >= 0; h--) {
             HostHourRollup hr = new HostHourRollup();
             hr.bucketHourEpochSec = endHour - h * 3600L;
-            hr.diskUsedPct = 76.0 + ((48 - h) / 48.0) * 2.0; // +1%/day -> 78% now, ~7.0 days to 85%
+            hr.diskUsedPct = 52.0 + ((14 - h) / 14.0) * 1.3; // +1.3% over 14h
+            shortBumpDisk.add(hr);
+        }
+        HostHealthStatus shortBumpSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04 LTS", "NVMe", 10.0, 100.0, 0L, 0L, 42.0, 0.5,
+                null, null, false, 53.3, 266L, 500L, 45.0, 0L, 1000, 0L, 0L, 0L, 1.0, false, null);
+        assertNull("14-hour +1.3% bump must not linearly extrapolate a disk-full alert",
+                SubsystemHealthEvaluator.computeProjectedDaysTo85PctDisk(shortBumpDisk, shortBumpSnap));
+        EvaluationResult shortBumpRes = evaluate(Map.of(), Map.of(), shortBumpDisk, List.of(), List.of(),
+                Map.of(), shortBumpSnap, null, null);
+        assertNull("14-hour +1.3% bump must not fire DIAG-HOST-STORAGE-THERMAL",
+                findDtc(shortBumpRes, DtcCode.DIAG_HOST_STORAGE_THERMAL));
+
+        // Ancient install jump (>30 days ago) followed by flat trailing 30 days must NOT extrapolate a positive slope
+        List<HostHourRollup> ancientJumpDisk = new ArrayList<>();
+        for (int d = 45; d >= 0; d--) {
+            HostHourRollup hr = new HostHourRollup();
+            hr.bucketHourEpochSec = endHour - (d * 86_400L);
+            hr.diskUsedPct = (d > 35) ? 25.0 : 55.0; // one-time +30% install 36 days ago, completely flat for last 35 days
+            ancientJumpDisk.add(hr);
+        }
+        assertNull("Trailing 30-day window must ignore ancient one-time installs when recent disk usage is flat",
+                SubsystemHealthEvaluator.computeProjectedDaysTo85PctDisk(ancientJumpDisk, shortBumpSnap));
+
+        // 72-hour (3.0-day) steady growth trend linearly extrapolates to 85%
+        List<HostHourRollup> growingDisk = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            HostHourRollup hr = new HostHourRollup();
+            hr.bucketHourEpochSec = endHour - h * 3600L;
+            hr.diskUsedPct = 75.0 + ((72 - h) / 72.0) * 3.0; // +1%/day -> 78% now, ~7.0 days to 85%
             growingDisk.add(hr);
         }
         HostHealthStatus diskGrowSnap = new HostHealthStatus(
@@ -2060,6 +2091,511 @@ public class SubsystemHealthDetectorsAndRearmTest {
         assertNotNull(diskGrowInd);
         assertTrue("Growing disk below 85% must print ~projected days, got: " + diskGrowInd.observedText,
                 diskGrowInd.observedText.contains("disk utilization 78.0% (projected ~7.0 days to 85% threshold)"));
+    }
+
+    @Test
+    public void all19BuiltInDtcsEmitCanonicalScalarI18nMetricsAndFilterNonScalars() {
+        long endHour = NOW.getEpochSecond();
+
+        // 0. Direct sanitization unit check: keeps clean String/Number/Boolean, strips Lists/Maps/NaN/Infinity/internal keys
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("okStr", "g2, g4");
+        raw.put("okInt", 7);
+        raw.put("okLong", 42L);
+        raw.put("okDouble", 12.5);
+        raw.put("negZero", -0.0);
+        raw.put("okBool", true);
+        raw.put("nanVal", Double.NaN);
+        raw.put("infVal", Double.POSITIVE_INFINITY);
+        raw.put("listVal", List.of(1.0, 2.0));
+        raw.put("mapVal", Map.of("nested", 1));
+        raw.put("objVal", new Object());
+        raw.put("detail", "prose copy");
+        raw.put("channelDetail", "prose copy");
+        raw.put("shiftDetail", "prose copy");
+        raw.put("affectedChannels", "Detector(s) g2");
+        raw.put("nicDegraded", true);
+        raw.put("smartWear", true);
+        Map<String, Object> clean = SubsystemHealthEvaluator.sanitizeScalarMetrics(raw);
+        assertEquals(Set.of("okStr", "okInt", "okLong", "okDouble", "negZero", "okBool"), clean.keySet());
+        assertEquals(0.0, ((Number) clean.get("negZero")).doubleValue(), 0.0);
+
+        // 1. DIAG-WEATHER-RAINFALL (single-lane & multi-lane site-wide)
+        List<LaneHourRollup> rainSeries = new ArrayList<>();
+        List<LaneHourRollup> rainSeries2 = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-rain", "LaneRain", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            LaneHourRollup r2 = nominalLaneHour("lane-rain-2", "LaneRain2", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h == 4) {
+                r.gammaBgMean = 162.0; r.gammaChannelMeans = new double[]{40.5, 40.5, 40.5, 40.5};
+                r2.gammaBgMean = 162.0; r2.gammaChannelMeans = new double[]{40.5, 40.5, 40.5, 40.5};
+            } else if (h == 3) {
+                r.gammaBgMean = 148.0; r.gammaChannelMeans = new double[]{37.0, 37.0, 37.0, 37.0};
+                r2.gammaBgMean = 148.0; r2.gammaChannelMeans = new double[]{37.0, 37.0, 37.0, 37.0};
+            } else if (h == 2) {
+                r.gammaBgMean = 132.0; r.gammaChannelMeans = new double[]{33.0, 33.0, 33.0, 33.0};
+                r2.gammaBgMean = 132.0; r2.gammaChannelMeans = new double[]{33.0, 33.0, 33.0, 33.0};
+            } else if (h == 1) {
+                r.gammaBgMean = 123.0; r.gammaChannelMeans = new double[]{30.8, 30.8, 30.8, 30.8};
+                r2.gammaBgMean = 123.0; r2.gammaChannelMeans = new double[]{30.8, 30.8, 30.8, 30.8};
+            }
+            rainSeries.add(r);
+            rainSeries2.add(r2);
+        }
+        EvaluationResult rainRes = evaluate(Map.of("lane-rain", rainSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null);
+        DiagnosticIndicator rainInd = findDtc(rainRes, DtcCode.DIAG_WEATHER_RAINFALL);
+        assertNotNull(rainInd);
+        assertScalarMetrics(rainInd, "affectedLanesCount", "peakRisePct", "decayHours");
+        assertEquals(1, ((Number) rainInd.metrics.get("affectedLanesCount")).intValue());
+        assertEquals(35.0, ((Number) rainInd.metrics.get("peakRisePct")).doubleValue(), 0.2);
+        assertEquals(3.0, ((Number) rainInd.metrics.get("decayHours")).doubleValue(), 0.1);
+        assertNotNull(rainRes.activeWeatherNotice());
+        assertEquals(35.0, rainRes.activeWeatherNotice().peakRisePct(), 0.2);
+        assertEquals(3.0, rainRes.activeWeatherNotice().decayHours(), 0.1);
+
+        Map<String, List<LaneHourRollup>> siteRainLanes = new LinkedHashMap<>();
+        siteRainLanes.put("lane-rain", rainSeries);
+        siteRainLanes.put("lane-rain-2", rainSeries2);
+        DiagnosticIndicator siteRainInd = findDtc(
+                evaluate(siteRainLanes, Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_WEATHER_RAINFALL);
+        assertNotNull(siteRainInd);
+        assertEquals("site:weather", siteRainInd.targetUid);
+        assertNull("Site-wide DIAG-WEATHER-RAINFALL must never emit drilldownLinks.laneView",
+                siteRainInd.drilldownLinks != null ? siteRainInd.drilldownLinks.laneView() : null);
+
+        // 2. DIAG-GAMMA-DIURNAL
+        List<LaneHourRollup> diurnalSeries = new ArrayList<>();
+        for (int h = 144; h >= 0; h--) {
+            long ts = endHour - h * 3600L;
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            LaneHourRollup r = nominalLaneHour("lane-diurnal", "LaneDiurnal", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (hr >= 15 && hr <= 17) {
+                r.gammaBgMean = 160.0;
+                r.gammaChannelMeans = new double[]{30.0, 50.0, 30.0, 50.0};
+            }
+            diurnalSeries.add(r);
+        }
+        DiagnosticIndicator diurnalInd = findDtc(
+                evaluate(Map.of("lane-diurnal", diurnalSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_DIURNAL);
+        assertNotNull(diurnalInd);
+        assertScalarMetrics(diurnalInd, "maxSwingPct", "peerRatio", "flaggedDays", "windowDays", "peakWindowUtc", "affectedChannelIds");
+        assertEquals("g2, g4", diurnalInd.metrics.get("affectedChannelIds"));
+
+        // 3a. DIAG-GAMMA-DRIFT (short-term step + post-tamper)
+        List<LaneHourRollup> driftShort = new ArrayList<>();
+        for (int h = 120; h >= 0; h--) {
+            long ts = endHour - h * 3600L;
+            double g = (h <= 24) ? 156.0 : 120.0;
+            LaneHourRollup r = nominalLaneHour("lane-drift-s", "LaneDriftS", "RAPISCAN_RPM", ts, g, 1.4);
+            if (h == 26) r.tamperTransitionCount = 1;
+            driftShort.add(r);
+        }
+        DiagnosticIndicator driftShortInd = findDtc(
+                evaluate(Map.of("lane-drift-s", driftShort), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_DRIFT);
+        assertNotNull(driftShortInd);
+        assertScalarMetrics(driftShortInd, "shiftPct", "baselineMean", "recentMean", "postTamper",
+                "longTermSlowRamp", "peerNormalized", "cleanDays", "onsetUtc");
+        assertEquals(Boolean.FALSE, driftShortInd.metrics.get("longTermSlowRamp"));
+        assertTrue(((Number) driftShortInd.metrics.get("cleanDays")).intValue() >= 5);
+
+        // 3b. DIAG-GAMMA-DRIFT (long-term 60-day slow ramp; ensures fortnightlyMedians List is stripped)
+        List<LaneHourRollup> driftLong = new ArrayList<>();
+        for (int d = 60; d >= 0; d--) {
+            double g = 100.0 + ((60 - d) / 60.0) * 14.0; // steady +14% ramp across 60 days
+            for (int hr = 0; hr < 24; hr += 6) {
+                long ts = endHour - (d * 86_400L) - (hr * 3600L);
+                driftLong.add(nominalLaneHour("lane-drift-l", "LaneDriftL", "RAPISCAN_RPM", ts, g, 1.4));
+            }
+        }
+        driftLong.sort(java.util.Comparator.comparingLong(r -> r.bucketHourEpochSec));
+        DiagnosticIndicator driftLongInd = findDtc(
+                evaluate(Map.of("lane-drift-l", driftLong), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_DRIFT);
+        assertNotNull(driftLongInd);
+        assertScalarMetrics(driftLongInd, "shiftPct", "baselineMean", "recentMean", "postTamper",
+                "longTermSlowRamp", "peerNormalized", "cleanDays", "onsetUtc");
+        assertEquals(Boolean.TRUE, driftLongInd.metrics.get("longTermSlowRamp"));
+        assertFalse("Non-scalar fortnightlyMedians list must be stripped", driftLongInd.metrics.containsKey("fortnightlyMedians"));
+
+        // 4a & 4b. DIAG-GAMMA-ALIGNMENT (single channel + pillar pair)
+        List<LaneHourRollup> alignSingle = new ArrayList<>();
+        List<LaneHourRollup> alignPillar = new ArrayList<>();
+        for (int h = 20; h >= 1; h--) {
+            long ts = endHour - h * 3600L;
+            LaneHourRollup rs = nominalLaneHour("lane-align-s", "LaneAlignS", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            rs.gammaChannelMeans = new double[]{30.0, 45.0, 30.0, 30.0};
+            alignSingle.add(rs);
+            LaneHourRollup rp = nominalLaneHour("lane-align-p", "LaneAlignP", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            // Master (68) vs Slave (54) diverges 23% across all 20h, while each individual channel diverges only 10h (<12h)
+            rp.gammaChannelMeans = (h % 2 == 0)
+                    ? new double[]{35.0, 33.0, 28.0, 26.0}
+                    : new double[]{33.0, 35.0, 26.0, 28.0};
+            alignPillar.add(rp);
+        }
+        DiagnosticIndicator alignSInd = findDtc(
+                evaluate(Map.of("lane-align-s", alignSingle), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_ALIGNMENT);
+        assertNotNull(alignSInd);
+        assertScalarMetrics(alignSInd, "divergencePct", "divergentHours24h", "affectedChannel", "isPillarPair");
+        assertEquals("g2", alignSInd.metrics.get("affectedChannel"));
+        assertEquals(Boolean.FALSE, alignSInd.metrics.get("isPillarPair"));
+
+        DiagnosticIndicator alignPInd = findDtc(
+                evaluate(Map.of("lane-align-p", alignPillar), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_ALIGNMENT);
+        assertNotNull(alignPInd);
+        assertScalarMetrics(alignPInd, "divergencePct", "divergentHours24h", "affectedChannel", "isPillarPair");
+        assertEquals("Master vs Slave", alignPInd.metrics.get("affectedChannel"));
+        assertEquals(Boolean.TRUE, alignPInd.metrics.get("isPillarPair"));
+
+        // 5. DIAG-GAMMA-HV-SHORT
+        List<LaneHourRollup> hvSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-hv", "LaneHv", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h < 8) {
+                r.gammaFanoRatio = 7.2;
+                r.gammaChannelFano = new double[]{1.0, 1.0, 7.2, 1.0};
+                r.gammaChannelBidirectionalSpikes = new int[]{0, 0, 2, 0};
+                r.gammaLowCount = 1;
+            }
+            hvSeries.add(r);
+        }
+        DiagnosticIndicator hvInd = findDtc(
+                evaluate(Map.of("lane-hv", hvSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_HV_SHORT);
+        assertNotNull(hvInd);
+        assertScalarMetrics(hvInd, "badHours24h", "maxFano", "stuckOrDeadHours", "bidirectionalSpikes",
+                "repeatedGammaLow", "gammaLow7d", "gammaLow24h", "affectedChannel");
+        assertEquals("g3", hvInd.metrics.get("affectedChannel"));
+        assertEquals(Boolean.TRUE, hvInd.metrics.get("bidirectionalSpikes"));
+
+        // 6. DIAG-GAMMA-SUPPRESSION
+        List<LaneHourRollup> suppSeries = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-supp", "LaneSupp", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h < 5) {
+                r.bgSuppressionDipCount = 1;
+                r.subThresholdGammaAlarmCount = 1;
+            }
+            suppSeries.add(r);
+        }
+        DiagnosticIndicator suppInd = findDtc(
+                evaluate(Map.of("lane-supp", suppSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_SUPPRESSION);
+        assertNotNull(suppInd);
+        assertScalarMetrics(suppInd, "dipEvents7d", "subThresholdAlarms7d");
+
+        // 7. DIAG-GAMMA-HIGH-REPEAT
+        List<LaneHourRollup> ghSeries = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            long ts = endHour - h * 3600L;
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            LaneHourRollup r = nominalLaneHour("lane-gh", "LaneGh", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (hr == 10 && h <= 70) {
+                r.gammaHighCount = 3;
+                r.gammaHighQuickRecoveryCount = 3;
+            }
+            ghSeries.add(r);
+        }
+        DiagnosticIndicator ghInd = findDtc(
+                evaluate(Map.of("lane-gh", ghSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_GAMMA_HIGH_REPEAT);
+        assertNotNull(ghInd);
+        assertScalarMetrics(ghInd, "gh7d", "gh24h", "shiftClusterPct", "peakShiftWindowUtc");
+        assertEquals("08:00-16:00 UTC", ghInd.metrics.get("peakShiftWindowUtc"));
+
+        // 8. DIAG-NEUTRON-CORONA (single channel + morning condensation)
+        List<LaneHourRollup> coronaSeries = new ArrayList<>();
+        for (int h = 96; h >= 0; h--) {
+            long ts = endHour - h * 3600L;
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            LaneHourRollup r = nominalLaneHour("lane-corona", "LaneCorona", "RAPISCAN_RPM", ts, 120.0, (hr >= 5 && hr <= 7) ? 3.4 : 1.2);
+            if (h < 4) {
+                r.neutronChannelSpikes = new int[]{0, 0, 0, 3};
+                r.neutronChannelMax = new double[]{2.0, 2.0, 2.0, 15.0};
+            }
+            coronaSeries.add(r);
+        }
+        DiagnosticIndicator coronaInd = findDtc(
+                evaluate(Map.of("lane-corona", coronaSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_NEUTRON_CORONA);
+        assertNotNull(coronaInd);
+        assertScalarMetrics(coronaInd, "singleChannelSpikes", "coronaSpikes7d", "coronaChannel",
+                "morningCondensation", "morningCoronaDays", "morningCoronaRatio");
+        assertEquals("n4", coronaInd.metrics.get("coronaChannel"));
+        assertEquals(Boolean.TRUE, coronaInd.metrics.get("singleChannelSpikes"));
+        assertEquals(Boolean.TRUE, coronaInd.metrics.get("morningCondensation"));
+
+        // 9. DIAG-NEUTRON-DRIFT
+        List<LaneHourRollup> nDriftSeries = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            double n = (h <= 23) ? 2.4 : 1.4;
+            LaneHourRollup r = nominalLaneHour("lane-ndrift", "LaneNDrift", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, n);
+            if (h < 30) r.neutronFanoRatio = 4.4;
+            nDriftSeries.add(r);
+        }
+        DiagnosticIndicator nDriftInd = findDtc(
+                evaluate(Map.of("lane-ndrift", nDriftSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_NEUTRON_DRIFT);
+        assertNotNull(nDriftInd);
+        assertScalarMetrics(nDriftInd, "rateShift", "shiftPct", "baselineMean", "recentMean",
+                "abnormalFano", "abnormalFanoHours", "worstFano");
+        assertEquals(Boolean.TRUE, nDriftInd.metrics.get("rateShift"));
+        assertEquals(Boolean.TRUE, nDriftInd.metrics.get("abnormalFano"));
+
+        // 10. DIAG-RF-GAMMA-NEUTRON
+        List<LaneHourRollup> rfSeries = new ArrayList<>();
+        for (int h = 24; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-rf", "LaneRf", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h < 4) r.masterOnlyGammaInducedNeutronAlarms = 1;
+            rfSeries.add(r);
+        }
+        DiagnosticIndicator rfInd = findDtc(
+                evaluate(Map.of("lane-rf", rfSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_RF_GAMMA_NEUTRON);
+        assertNotNull(rfInd);
+        assertScalarMetrics(rfInd, "rfGammaNeutronCount7d");
+
+        // 11. DIAG-TAMPER-FLAP
+        List<LaneHourRollup> flapSeries = new ArrayList<>();
+        LaneHourRollup flapHr = nominalLaneHour("lane-flap", "LaneFlap", "RAPISCAN_RPM", endHour - 3600L, 120.0, 1.4);
+        flapHr.tamperTransitionCount = 8;
+        flapHr.tamperActiveSeconds = 40;
+        flapHr.tamperMedianDwellSec = 5.0;
+        flapSeries.add(flapHr);
+        DiagnosticIndicator flapInd = findDtc(
+                evaluate(Map.of("lane-flap", flapSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_TAMPER_FLAP);
+        assertNotNull(flapInd);
+        assertScalarMetrics(flapInd, "transitions24h", "medianDwellSec");
+
+        // 12. DIAG-POWER-LOSS-TAMPER (batteryDepletionLanes must be an Integer scalar, NOT a List!)
+        long powerMs = NOW.minusSeconds(10 * 3600L).toEpochMilli();
+        List<TamperEvent> powerTampers = List.of(
+                new TamperEvent(powerMs, "lane-p1", "LaneP1", 3600),
+                new TamperEvent(powerMs + 2000L, "lane-p2", "LaneP2", 3600)
+        );
+        List<DisconnectEvent> powerDiscs = List.of(
+                new DisconnectEvent(powerMs + 45L * 60_000L, "lane-p1", "LaneP1", 600)
+        );
+        List<LaneHourRollup> p1Series = new ArrayList<>();
+        for (int h = 12; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-p1", "LaneP1", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            if (h == 10) r.tamperActiveSeconds = 3600;
+            if (h == 3) r.rpmOfflineSeconds = 600;
+            p1Series.add(r);
+        }
+        DiagnosticIndicator powerInd = findDtc(
+                evaluate(Map.of("lane-p1", p1Series), Map.of(), List.of(), powerDiscs, powerTampers, Map.of(), null, null, null),
+                DtcCode.DIAG_POWER_LOSS_TAMPER);
+        assertNotNull(powerInd);
+        assertScalarMetrics(powerInd, "simultaneousTamperLanes", "batteryDepletionLanes",
+                "shortBatteryRuntime", "tamperToOfflineMinutes");
+        assertTrue("batteryDepletionLanes must be an Integer", powerInd.metrics.get("batteryDepletionLanes") instanceof Integer);
+        assertEquals(2, ((Number) powerInd.metrics.get("simultaneousTamperLanes")).intValue());
+        assertEquals(1, ((Number) powerInd.metrics.get("batteryDepletionLanes")).intValue());
+        assertEquals(Boolean.TRUE, powerInd.metrics.get("shortBatteryRuntime"));
+        assertEquals(45.0, ((Number) powerInd.metrics.get("tamperToOfflineMinutes")).doubleValue(), 0.2);
+
+        // 13. DIAG-OCC-SPEED-ANOMALY
+        List<LaneHourRollup> occSeries = new ArrayList<>();
+        for (int h = 48; h >= 0; h--) {
+            LaneHourRollup r = nominalLaneHour("lane-occ", "LaneOcc", "RAPISCAN_RPM", endHour - h * 3600L, 120.0, 1.4);
+            r.occupancyCount = 10;
+            r.speedSampleCount = 4;
+            r.speedMissingOrZero = 6;
+            r.speedModeKph = 22.0;
+            r.gammaAlarmCount = 1;
+            if (h < 24) r.ghostOccupancyLt1s = 2;
+            occSeries.add(r);
+        }
+        DiagnosticIndicator occInd = findDtc(
+                evaluate(Map.of("lane-occ", occSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_OCC_SPEED_ANOMALY);
+        assertNotNull(occInd);
+        assertScalarMetrics(occInd, "deadOccupancySensor", "stuckEveryOccAlarming", "ghostOccupancy",
+                "missingSpeed", "highModalSpeed", "highGammaAlarmRate", "ghostCount24h",
+                "missingSpeedPct", "modalSpeedKph", "gammaAlarmRatePct", "alarmRate24hPct", "occCount24h");
+
+        // 14. DIAG-CAM-OPTICS-OCR
+        List<LaneHourRollup> camSeries = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            long ts = endHour - h * 3600L;
+            int hr = Instant.ofEpochSecond(ts).atZone(ZoneOffset.UTC).getHour();
+            LaneHourRollup r = nominalLaneHour("lane-cam", "LaneCam", "RAPISCAN_RPM", ts, 120.0, 1.4);
+            if (h >= 24) {
+                r.ocrAttemptCount = 4;
+                r.ocrConfidenceP50 = 0.88;
+            } else {
+                r.ocrAttemptCount = 2;
+                r.ocrConfidenceP50 = 0.55;
+                if (h < 8) { r.cameraDisconnectCount = 1; r.cameraOfflineSeconds = 200; }
+                if (h < 6) { r.webrelayErrorCount = 1; }
+            }
+            if (hr == 2) r.nightLowLumaPct = 90.0;
+            camSeries.add(r);
+        }
+        DiagnosticIndicator camInd = findDtc(
+                evaluate(Map.of("lane-cam", camSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_CAM_OPTICS_OCR);
+        assertNotNull(camInd);
+        assertScalarMetrics(camInd, "rtspChurn", "nightLowLuma", "ocrConfidenceDrop", "webrelayErrors",
+                "cameraDrops24h", "cameraOfflineSec24h", "nightLowLumaDays", "ocrDropPct",
+                "ocrBaselineP50", "ocrRecentP50", "ocrAttempts", "webrelayErrorCount24h");
+
+        // 15. DIAG-CONFIG-OR-REBOOT
+        List<LaneHourRollup> cfgSeries = new ArrayList<>();
+        LaneHourRollup cfgHr = nominalLaneHour("lane-cfg", "LaneCfg", "RAPISCAN_RPM", endHour - 3600L, 120.0, 1.4);
+        cfgHr.detectorDisabledMaskChanged = 1;
+        cfgHr.latestDetectorMask = "1101";
+        cfgHr.setupConfigChangeCount = 2;
+        cfgHr.setupChangeSummary = "SG1 highBg 1200->1500";
+        cfgHr.unexpectedPowerCycleCount = 2;
+        cfgHr.controllerClockSkewMinutes = 25.0;
+        cfgSeries.add(cfgHr);
+        DiagnosticIndicator cfgInd = findDtc(
+                evaluate(Map.of("lane-cfg", cfgSeries), Map.of(), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_CONFIG_OR_REBOOT);
+        assertNotNull(cfgInd);
+        assertScalarMetrics(cfgInd, "detectorMaskDisabled", "setupConfigChanged", "unexpectedPowerCycles",
+                "clockSkew", "isolatedReboots7d", "latestDetectorMask", "clockSkewMin", "setupChangeCount");
+        assertEquals(2, ((Number) cfgInd.metrics.get("setupChangeCount")).intValue());
+
+        // 16. DIAG-MOBILE-STAB-BATT
+        List<MobileHourRollup> mobSeries = new ArrayList<>();
+        MobileHourRollup mOld = new MobileHourRollup();
+        mOld.bucketHourEpochSec = endHour - 15L * 86_400L;
+        mOld.deviceUid = "mob-1";
+        mOld.label = "RS350-Unit1";
+        mOld.deviceModel = "RS-350";
+        mOld.equipmentFamily = "MOBILE_RS350";
+        mOld.estimatedFullRuntimeMin = 600.0;
+        mOld.coldStartStabP95Sec = 90.0;
+        mOld.energyResolutionFwhmPct = 6.5;
+        mobSeries.add(mOld);
+
+        MobileHourRollup mNew = new MobileHourRollup();
+        mNew.bucketHourEpochSec = endHour - 3600L;
+        mNew.deviceUid = "mob-1";
+        mNew.label = "RS350-Unit1";
+        mNew.deviceModel = "RS-350";
+        mNew.equipmentFamily = "MOBILE_RS350";
+        mNew.estimatedFullRuntimeMin = 350.0;
+        mNew.coldStartStabP95Sec = 360.0;
+        mNew.stabilizationLockLossCount = 4;
+        mNew.k40PeakDriftPct = 3.2;
+        mNew.energyResolutionFwhmPct = 8.4;
+        mNew.rtcClockSkewMaxSec = 45.0;
+        mNew.gpsFixSamples = 40;
+        mNew.gpsFixLostSamples = 25;
+        mobSeries.add(mNew);
+
+        DiagnosticIndicator mobInd = findDtc(
+                evaluate(Map.of(), Map.of("mob-1", mobSeries), List.of(), List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_MOBILE_STAB_BATT);
+        assertNotNull(mobInd);
+        assertScalarMetrics(mobInd, "batteryDecay", "stabilizationIssue", "k40OrFwhmDrift", "rtcOrGpsIssue",
+                "runtimeMin", "runtimeDecayPct", "stabP95Sec", "lockLosses",
+                "k40DriftPct", "fwhmDeltaPp", "rtcSkewSec", "gpsLossPct");
+
+        // 17. DIAG-NET-CORRELATED-DROP
+        long burstMs = NOW.minusSeconds(1800).toEpochMilli();
+        List<DisconnectEvent> netDrops = List.of(
+                new DisconnectEvent(burstMs, "l1", "L1", 30),
+                new DisconnectEvent(burstMs + 300, "l2", "L2", 30),
+                new DisconnectEvent(burstMs + 600, "l3", "L3", 30)
+        );
+        HostHourRollup netPrior = new HostHourRollup();
+        netPrior.bucketHourEpochSec = endHour - 48L * 3600L;
+        netPrior.nicLinkSpeedMbps = 1000;
+        HostHourRollup netCur = new HostHourRollup();
+        netCur.bucketHourEpochSec = endHour - 3600L;
+        netCur.nicLinkSpeedMbps = 100;
+        netCur.nicRxTxErrorsDelta = 250L;
+        netCur.ntpMaxOffsetMs = 750.0;
+        netCur.uffSmbErrorCount = 7;
+        netCur.uffSmbLatencyP95Ms = 6200.0;
+        netCur.tunnelDisconnectCount = 8;
+        EvaluationResult netRes = evaluate(Map.of(), Map.of(), List.of(netPrior, netCur), netDrops, List.of(),
+                Map.of(), null, null, null);
+        DiagnosticIndicator netInd = findDtc(netRes, DtcCode.DIAG_NET_CORRELATED_DROP);
+        assertNotNull(netInd);
+        assertScalarMetrics(netInd, "correlatedBurst", "burstLanes", "nicIssue", "nicSpeedMbps", "nicErrors24h",
+                "ntpDrift", "ntpOffsetMs", "uffIssue", "uffErrors", "uffLatencyMs", "tunnelChurn", "tunnelDrops24h");
+        assertEquals(3, netRes.correlatedOutageGroups().get(0).toMap().get("affectedLaneCount"));
+        assertEquals(3, netRes.correlatedOutageGroups().get(0).toMap().get("windowSeconds"));
+
+        // 18. DIAG-HOST-STORAGE-THERMAL
+        HostHealthStatus hostSnap = new HostHealthStatus(
+                true, true, false, 900L, 10L, NOW.toString(), NOW.toString(),
+                "Ubuntu 24.04", "NVMe", 85.0, 12.0, 3L, 0L, 48.0, 0.5,
+                null, 64.0, true, 82.0, 410L, 500L, 84.0, 5L, 1000, 0L, 0L, 0L, 1.0, false, null);
+        List<HostHourRollup> hostSeries = new ArrayList<>();
+        for (int h = 72; h >= 0; h--) {
+            HostHourRollup hr = new HostHourRollup();
+            hr.bucketHourEpochSec = endHour - h * 3600L;
+            hr.diskUsedPct = 79.0 + ((72 - h) / 72.0) * 3.0; // +1%/day -> 82% now, ~3.0 days to 85%
+            if (h < 4) hr.cpuThermalThrottleDelta = 2;
+            hostSeries.add(hr);
+        }
+        GatewayTlsStatus tlsSnap = new GatewayTlsStatus(true, GatewayTlsCertInspector.STATUS_CRITICAL, 10L,
+                NOW.minusSeconds(86400).toString(), NOW.plusSeconds(10 * 86400L).toString(), "CN=oscar", "CN=oscar", true);
+        DiagnosticIndicator hostInd = findDtc(
+                evaluate(Map.of(), Map.of(), hostSeries, List.of(), List.of(), Map.of(), hostSnap, null, tlsSnap),
+                DtcCode.DIAG_HOST_STORAGE_THERMAL);
+        assertNotNull(hostInd);
+        assertScalarMetrics(hostInd, "nvmeIssue", "nvmeWearPct", "nvmeSparePct", "nvmeMediaErrors",
+                "thermalThrottle", "thermalThrottleHours24h", "diskPressure", "diskUsedPct", "diskDaysTo85",
+                "staleBackup", "backupAgeHours", "tlsExpiring", "tlsDaysRemaining");
+        assertNull("DIAG-HOST-STORAGE-THERMAL must have drilldownLinks.laneView == null",
+                hostInd.drilldownLinks != null ? hostInd.drilldownLinks.laneView() : null);
+
+        // 19. DIAG-UPS-POWER-QUALITY
+        List<HostHourRollup> upsSeries = new ArrayList<>();
+        HostHourRollup u1 = new HostHourRollup();
+        u1.bucketHourEpochSec = endHour - 20L * 86_400L;
+        u1.upsFullChargeRuntimeMin = 60.0;
+        u1.upsBrownoutCount = 6;
+        u1.upsOnBatteryEvents = 3;
+        upsSeries.add(u1);
+        HostHourRollup u2 = new HostHourRollup();
+        u2.bucketHourEpochSec = endHour - 3600L;
+        u2.upsFullChargeRuntimeMin = 30.0;
+        u2.upsOnBatteryEvents = 3;
+        u2.upsReplaceBattery = true;
+        upsSeries.add(u2);
+        DiagnosticIndicator upsInd = findDtc(
+                evaluate(Map.of(), Map.of(), upsSeries, List.of(), List.of(), Map.of(), null, null, null),
+                DtcCode.DIAG_UPS_POWER_QUALITY);
+        assertNotNull(upsInd);
+        assertScalarMetrics(upsInd, "replaceBattery", "brownoutBurst", "brownouts30d",
+                "outageBurst", "outages7d", "outages30d", "runtimeDecay", "upsRuntimeDecayPct");
+        assertNull("DIAG-UPS-POWER-QUALITY must have drilldownLinks.laneView == null",
+                upsInd.drilldownLinks != null ? upsInd.drilldownLinks.laneView() : null);
+        assertNull("DIAG-NET-CORRELATED-DROP must have drilldownLinks.laneView == null",
+                netInd.drilldownLinks != null ? netInd.drilldownLinks.laneView() : null);
+        assertNull("DIAG-POWER-LOSS-TAMPER must have drilldownLinks.laneView == null",
+                powerInd.drilldownLinks != null ? powerInd.drilldownLinks.laneView() : null);
+        assertNull("DIAG-MOBILE-STAB-BATT must have drilldownLinks.laneView == null",
+                mobInd.drilldownLinks != null ? mobInd.drilldownLinks.laneView() : null);
+        assertEquals("/lane-view?name=LaneDiurnal", diurnalInd.drilldownLinks.laneView());
+    }
+
+    private static void assertScalarMetrics(DiagnosticIndicator ind, String... requiredKeys) {
+        assertNotNull("Indicator metrics map must not be null for " + ind.dtcCode, ind.metrics);
+        for (Map.Entry<String, Object> e : ind.metrics.entrySet()) {
+            Object v = e.getValue();
+            assertTrue("Metric " + ind.dtcCode + "." + e.getKey() + " must be scalar primitive, was "
+                            + (v != null ? v.getClass().getName() : "null"),
+                    v instanceof String || v instanceof Number || v instanceof Boolean);
+        }
+        for (String key : requiredKeys) {
+            assertTrue("Missing required metric '" + key + "' on " + ind.dtcCode + " (present: " + ind.metrics.keySet() + ")",
+                    ind.metrics.containsKey(key));
+        }
     }
 
     private static EvaluationResult evaluate(

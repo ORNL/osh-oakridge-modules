@@ -679,6 +679,64 @@ public class CargoUffIntegrationTest {
         Files.write(dest, bos.toByteArray());
     }
 
+    @Test
+    public void adaptiveFreshnessTtlPacesLargeSharesAndExposesInitialIndexingFlag() throws Exception {
+        Path tempDir = tempFolder.getRoot().toPath();
+        Path uffStateDir = tempDir.resolve("extensions/uff-adaptive");
+        Path nasRoot = tempDir.resolve("nas-adaptive/2026/11/20/SCANNER-01");
+        Files.createDirectories(nasRoot);
+        String uuid = "11111111-2222-3333-4444-555555555555";
+        writeSampleUff2Sparse(nasRoot.resolve(uuid + ".uff"), uuid);
+
+        CargoUffManager manager = new CargoUffManager(
+                uffStateDir,
+                LoggerFactory.getLogger(CargoUffIntegrationTest.class),
+                () -> null
+        );
+        manager.updateConfig(
+                true, "local", "", "", tempDir.resolve("nas-adaptive").toString(),
+                "", "", null, false, 60, true
+        );
+        try {
+            // Fast / small shares keep the 15s floor
+            manager.setLastRefreshTimingForTest(System.currentTimeMillis(), 0L);
+            assertEquals(15_000L, manager.effectiveFreshnessTtlMs());
+            manager.setLastRefreshTimingForTest(System.currentTimeMillis(), 2_000L);
+            assertEquals(15_000L, manager.effectiveFreshnessTtlMs());
+
+            // Slow 55k-file SMB shares scale 4x (14s -> 56s, 25s -> 100s) and cap at 120s
+            manager.setLastRefreshTimingForTest(System.currentTimeMillis(), 14_000L);
+            assertEquals(56_000L, manager.effectiveFreshnessTtlMs());
+            manager.setLastRefreshTimingForTest(System.currentTimeMillis(), 25_000L);
+            assertEquals(100_000L, manager.effectiveFreshnessTtlMs());
+            manager.setLastRefreshTimingForTest(System.currentTimeMillis(), 40_000L);
+            assertEquals(120_000L, manager.effectiveFreshnessTtlMs());
+
+            // 30s after a 20s refresh (effective TTL = 80s), non-forced async refresh is suppressed
+            long thirtySecAgo = System.currentTimeMillis() - 30_000L;
+            manager.setLastRefreshTimingForTest(thirtySecAgo, 20_000L);
+            assertFalse("Refresh within 80s adaptive TTL must be skipped", manager.triggerAsyncRefresh(false));
+
+            // Status & search payloads preserve indexing/refreshInProgress and expose initialIndexing=false once indexed
+            Map<String, Object> pub = manager.getPublicActiveInfo();
+            assertEquals(Boolean.FALSE, pub.get("initialIndexing"));
+            assertTrue(pub.containsKey("indexing"));
+            assertTrue(pub.containsKey("refreshInProgress"));
+
+            Map<String, Object> admin = manager.getAdminStatus(true);
+            assertEquals(Boolean.TRUE, admin.get("indexing"));
+            assertEquals(Boolean.TRUE, admin.get("refreshInProgress"));
+            assertEquals("Indexed share undergoing incremental refresh is NOT initialIndexing",
+                    Boolean.FALSE, admin.get("initialIndexing"));
+
+            Map<String, Object> searchResp = manager.search(uuid, null, null, null, null, null, null);
+            assertEquals(Boolean.FALSE, searchResp.get("initialIndexing"));
+            assertTrue(searchResp.containsKey("indexing"));
+        } finally {
+            manager.shutdown();
+        }
+    }
+
     private static void putEntry(ZipOutputStream zos, String name, byte[] data) throws IOException {
         ZipEntry ze = new ZipEntry(name);
         zos.putNextEntry(ze);
