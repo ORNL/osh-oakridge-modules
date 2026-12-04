@@ -374,7 +374,7 @@ public final class BuiltinSubsystemAssessmentRules {
                         List.of(
                                 RuleParameterDescriptor.ofInt(
                                         "nicErrors24hThreshold", 100, 10, 100000, "packets",
-                                        "Host NIC RX/TX errors plus drops in 24h"),
+                                        "Host NIC hardware RX/TX errors in 24h (also paired with RX drops during correlated bursts)"),
                                 RuleParameterDescriptor.ofDouble(
                                         "ntpOffsetMsThreshold", 500.0, 50.0, 10000.0, "ms",
                                         "Maximum host NTP clock offset (ms) before flagging synchronization drift"),

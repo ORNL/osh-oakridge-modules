@@ -1657,7 +1657,9 @@ public final class SubsystemHealthBackfillWorker {
                         hb.hasGammaChannels = true;
                         double cm2 = cCnt > 1L ? Math.max(0.0, cVar * (cCnt - 1L)) : 0.0;
                         hb.gammaChAcc[c].merge(new OnlineWelfordAccumulator(cCnt, cMean, cm2, cMin, cMax));
-                        if (cCnt >= 6L && cMean > 5.0 && cMax > cMean * 1.5 && cMin < cMean * 0.5) {
+                        if (cCnt >= 6L && cMean > 5.0
+                                && cMax > SubsystemHealthEvaluator.gammaBidirectionalHighThreshold(cMean)
+                                && cMin < SubsystemHealthEvaluator.gammaBidirectionalLowThreshold(cMean)) {
                             biCandidate = true;
                         }
                     }
@@ -1732,14 +1734,14 @@ public final class SubsystemHealthBackfillWorker {
                     + "FROM g_raw WHERE j IS NOT NULL) "
                     + "SELECT datastream_id, hr, "
                     + "COUNT(*) FILTER (WHERE gross IS NOT NULL AND gross >= 0 AND bg_p50 > 10.0 AND gross <= bg_p50 * 0.90) AS dip_cnt, "
-                    + "LEAST(COUNT(*) FILTER (WHERE g1 IS NOT NULL AND g1_cnt >= 6 AND g1_mean > 5.0 AND g1 > g1_mean * 1.5), "
-                    + "      COUNT(*) FILTER (WHERE g1 IS NOT NULL AND g1_cnt >= 6 AND g1_mean > 5.0 AND g1 < g1_mean * 0.5)) AS g1_bi, "
-                    + "LEAST(COUNT(*) FILTER (WHERE g2 IS NOT NULL AND g2_cnt >= 6 AND g2_mean > 5.0 AND g2 > g2_mean * 1.5), "
-                    + "      COUNT(*) FILTER (WHERE g2 IS NOT NULL AND g2_cnt >= 6 AND g2_mean > 5.0 AND g2 < g2_mean * 0.5)) AS g2_bi, "
-                    + "LEAST(COUNT(*) FILTER (WHERE g3 IS NOT NULL AND g3_cnt >= 6 AND g3_mean > 5.0 AND g3 > g3_mean * 1.5), "
-                    + "      COUNT(*) FILTER (WHERE g3 IS NOT NULL AND g3_cnt >= 6 AND g3_mean > 5.0 AND g3 < g3_mean * 0.5)) AS g3_bi, "
-                    + "LEAST(COUNT(*) FILTER (WHERE g4 IS NOT NULL AND g4_cnt >= 6 AND g4_mean > 5.0 AND g4 > g4_mean * 1.5), "
-                    + "      COUNT(*) FILTER (WHERE g4 IS NOT NULL AND g4_cnt >= 6 AND g4_mean > 5.0 AND g4 < g4_mean * 0.5)) AS g4_bi "
+                    + "LEAST(COUNT(*) FILTER (WHERE g1 IS NOT NULL AND g1_cnt >= 6 AND g1_mean > 5.0 AND g1 > g1_mean + GREATEST(g1_mean * 0.5, 5.5 * sqrt(GREATEST(g1_mean, 0.0)))), "
+                    + "      COUNT(*) FILTER (WHERE g1 IS NOT NULL AND g1_cnt >= 6 AND g1_mean > 5.0 AND g1 < GREATEST(0.0, g1_mean - GREATEST(g1_mean * 0.5, 4.5 * sqrt(GREATEST(g1_mean, 0.0)))))) AS g1_bi, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g2 IS NOT NULL AND g2_cnt >= 6 AND g2_mean > 5.0 AND g2 > g2_mean + GREATEST(g2_mean * 0.5, 5.5 * sqrt(GREATEST(g2_mean, 0.0)))), "
+                    + "      COUNT(*) FILTER (WHERE g2 IS NOT NULL AND g2_cnt >= 6 AND g2_mean > 5.0 AND g2 < GREATEST(0.0, g2_mean - GREATEST(g2_mean * 0.5, 4.5 * sqrt(GREATEST(g2_mean, 0.0)))))) AS g2_bi, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g3 IS NOT NULL AND g3_cnt >= 6 AND g3_mean > 5.0 AND g3 > g3_mean + GREATEST(g3_mean * 0.5, 5.5 * sqrt(GREATEST(g3_mean, 0.0)))), "
+                    + "      COUNT(*) FILTER (WHERE g3 IS NOT NULL AND g3_cnt >= 6 AND g3_mean > 5.0 AND g3 < GREATEST(0.0, g3_mean - GREATEST(g3_mean * 0.5, 4.5 * sqrt(GREATEST(g3_mean, 0.0)))))) AS g3_bi, "
+                    + "LEAST(COUNT(*) FILTER (WHERE g4 IS NOT NULL AND g4_cnt >= 6 AND g4_mean > 5.0 AND g4 > g4_mean + GREATEST(g4_mean * 0.5, 5.5 * sqrt(GREATEST(g4_mean, 0.0)))), "
+                    + "      COUNT(*) FILTER (WHERE g4 IS NOT NULL AND g4_cnt >= 6 AND g4_mean > 5.0 AND g4 < GREATEST(0.0, g4_mean - GREATEST(g4_mean * 0.5, 4.5 * sqrt(GREATEST(g4_mean, 0.0)))))) AS g4_bi "
                     + "FROM g_bg "
                     + "WHERE st = 'BACKGROUND' OR (st NOT LIKE '%GAMMA HIGH%' AND st NOT LIKE '%GAMMA LOW%' AND st NOT LIKE '%ALARM%') "
                     + "GROUP BY datastream_id, hr";
@@ -1834,7 +1836,11 @@ public final class SubsystemHealthBackfillWorker {
                 + "j.neutronCount1 AS n1, j.neutronCount2 AS n2, j.neutronCount3 AS n3, j.neutronCount4 AS n4 "
                 + "FROM n_raw WHERE j IS NOT NULL), "
                 + "n_bg AS ("
-                + "SELECT *, (st = 'BACKGROUND' OR (st NOT LIKE '%NEUTRON HIGH%' AND st NOT LIKE '%ALARM%')) AS is_bg "
+                + "SELECT *, (st = 'BACKGROUND' OR (st NOT LIKE '%NEUTRON HIGH%' AND st NOT LIKE '%ALARM%')) AS is_bg, "
+                + "((GREATEST(0.0, n2) + GREATEST(0.0, n3) + GREATEST(0.0, n4)) / 3.0) AS sib1, "
+                + "((GREATEST(0.0, n1) + GREATEST(0.0, n3) + GREATEST(0.0, n4)) / 3.0) AS sib2, "
+                + "((GREATEST(0.0, n1) + GREATEST(0.0, n2) + GREATEST(0.0, n4)) / 3.0) AS sib3, "
+                + "((GREATEST(0.0, n1) + GREATEST(0.0, n2) + GREATEST(0.0, n3)) / 3.0) AS sib4 "
                 + "FROM n_parsed) "
                 + "SELECT datastream_id, hr, "
                 + "COUNT(*) AS total_rows, "
@@ -1852,22 +1858,22 @@ public final class SubsystemHealthBackfillWorker {
                 + "AVG(n1) FILTER (WHERE is_bg AND n1 IS NOT NULL AND n1 >= 0) AS n1_mean, "
                 + "MAX(n1) FILTER (WHERE is_bg AND n1 IS NOT NULL AND n1 >= 0) AS n1_max, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n1 IS NOT NULL AND n2 IS NOT NULL AND n3 IS NOT NULL AND n4 IS NOT NULL "
-                + "                 AND n1 >= GREATEST(5.0, ((GREATEST(0.0, n2) + GREATEST(0.0, n3) + GREATEST(0.0, n4)) / 3.0) * 5.0)) AS n1_spk, "
+                + "                 AND n1 >= GREATEST(8.0, sib1 * 5.0, sib1 + 7.0 * sqrt(GREATEST(sib1, 1.0)))) AS n1_spk, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n2 IS NOT NULL AND n2 >= 0) AS n2_cnt, "
                 + "AVG(n2) FILTER (WHERE is_bg AND n2 IS NOT NULL AND n2 >= 0) AS n2_mean, "
                 + "MAX(n2) FILTER (WHERE is_bg AND n2 IS NOT NULL AND n2 >= 0) AS n2_max, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n1 IS NOT NULL AND n2 IS NOT NULL AND n3 IS NOT NULL AND n4 IS NOT NULL "
-                + "                 AND n2 >= GREATEST(5.0, ((GREATEST(0.0, n1) + GREATEST(0.0, n3) + GREATEST(0.0, n4)) / 3.0) * 5.0)) AS n2_spk, "
+                + "                 AND n2 >= GREATEST(8.0, sib2 * 5.0, sib2 + 7.0 * sqrt(GREATEST(sib2, 1.0)))) AS n2_spk, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n3 IS NOT NULL AND n3 >= 0) AS n3_cnt, "
                 + "AVG(n3) FILTER (WHERE is_bg AND n3 IS NOT NULL AND n3 >= 0) AS n3_mean, "
                 + "MAX(n3) FILTER (WHERE is_bg AND n3 IS NOT NULL AND n3 >= 0) AS n3_max, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n1 IS NOT NULL AND n2 IS NOT NULL AND n3 IS NOT NULL AND n4 IS NOT NULL "
-                + "                 AND n3 >= GREATEST(5.0, ((GREATEST(0.0, n1) + GREATEST(0.0, n2) + GREATEST(0.0, n4)) / 3.0) * 5.0)) AS n3_spk, "
+                + "                 AND n3 >= GREATEST(8.0, sib3 * 5.0, sib3 + 7.0 * sqrt(GREATEST(sib3, 1.0)))) AS n3_spk, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n4 IS NOT NULL AND n4 >= 0) AS n4_cnt, "
                 + "AVG(n4) FILTER (WHERE is_bg AND n4 IS NOT NULL AND n4 >= 0) AS n4_mean, "
                 + "MAX(n4) FILTER (WHERE is_bg AND n4 IS NOT NULL AND n4 >= 0) AS n4_max, "
                 + "COUNT(*) FILTER (WHERE is_bg AND n1 IS NOT NULL AND n2 IS NOT NULL AND n3 IS NOT NULL AND n4 IS NOT NULL "
-                + "                 AND n4 >= GREATEST(5.0, ((GREATEST(0.0, n1) + GREATEST(0.0, n2) + GREATEST(0.0, n3)) / 3.0) * 5.0)) AS n4_spk "
+                + "                 AND n4 >= GREATEST(8.0, sib4 * 5.0, sib4 + 7.0 * sqrt(GREATEST(sib4, 1.0)))) AS n4_spk "
                 + "FROM n_bg GROUP BY datastream_id, hr ORDER BY datastream_id, hr";
 
         Set<Long> rfCandidateDsIds = new LinkedHashSet<>();
@@ -2835,9 +2841,22 @@ public final class SubsystemHealthBackfillWorker {
                             for (int c = 0; c < 4; c++) {
                                 Double ch = jsonDoubleNullable(obj, "gammaCount" + (c + 1),
                                         jsonDoubleNullable(obj, "gammaCountPerInterval" + (c + 1), null));
-                                if (ch != null && ch >= 0.0) {
+                                if (ch != null && Double.isFinite(ch) && ch >= 0.0) {
                                     hb.hasGammaChannels = true;
+                                    double prevMean = hb.gammaChAcc[c].mean();
+                                    long prevCnt = hb.gammaChAcc[c].count();
                                     hb.gammaChAcc[c].accept(ch);
+                                    if (prevCnt >= 5L && prevMean > 5.0) {
+                                        double highThresh = SubsystemHealthEvaluator.gammaBidirectionalHighThreshold(prevMean);
+                                        double lowThresh = SubsystemHealthEvaluator.gammaBidirectionalLowThreshold(prevMean);
+                                        if (ch > highThresh) hb.gammaChHighSpikeSeen[c] = true;
+                                        if (ch < lowThresh) hb.gammaChLowSpikeSeen[c] = true;
+                                        if (hb.gammaChHighSpikeSeen[c] && hb.gammaChLowSpikeSeen[c]) {
+                                            hb.gammaChBidirectionalSpikes[c]++;
+                                            hb.gammaChHighSpikeSeen[c] = false;
+                                            hb.gammaChLowSpikeSeen[c] = false;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2871,7 +2890,9 @@ public final class SubsystemHealthBackfillWorker {
                                 hb.hasNeutronChannels = true;
                                 for (int c = 0; c < 4; c++) {
                                     double sibAvg = (ch[(c + 1) % 4] + ch[(c + 2) % 4] + ch[(c + 3) % 4]) / 3.0;
-                                    if (ch[c] >= Math.max(5.0, sibAvg * 5.0)) hb.neutronChSpikes[c]++;
+                                    if (ch[c] >= SubsystemHealthEvaluator.neutronSingleChannelSpikeThreshold(sibAvg)) {
+                                        hb.neutronChSpikes[c]++;
+                                    }
                                 }
                             }
                         }
@@ -3231,6 +3252,8 @@ public final class SubsystemHealthBackfillWorker {
         double gammaP95WeightedSum;
         final OnlineWelfordAccumulator[] gammaChAcc = new OnlineWelfordAccumulator[4];
         final int[] gammaChBidirectionalSpikes = new int[4];
+        final boolean[] gammaChHighSpikeSeen = new boolean[4];
+        final boolean[] gammaChLowSpikeSeen = new boolean[4];
         boolean hasGammaChannels;
 
         final OnlineWelfordAccumulator neutronAcc = new OnlineWelfordAccumulator();

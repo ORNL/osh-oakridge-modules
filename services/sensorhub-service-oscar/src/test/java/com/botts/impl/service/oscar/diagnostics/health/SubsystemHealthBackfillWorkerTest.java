@@ -1256,6 +1256,120 @@ public class SubsystemHealthBackfillWorkerTest {
         assertTrue("Genuine monotonic mid-day counter reset (8->1->2) MUST still fire DIAG-CONFIG-OR-REBOOT", genuineRebootFired);
     }
 
+    @Test
+    public void poissonCalibratedGammaExcursionAndNeutronCoronaThresholdsMatchAcrossLiveAndDuckDbBackfill() throws Exception {
+        Instant now = Instant.parse("2026-12-03T18:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        Path pqRoot = tempFolder.newFolder("poisson-cal-pq").toPath();
+        Path stateDir = tempFolder.newFolder("poisson-cal-state").toPath();
+        Path liveStateDir = tempFolder.newFolder("poisson-cal-live-state").toPath();
+        Path missing = tempFolder.getRoot().toPath().resolve("absent-poisson-cal");
+
+        String healthyUid = "urn:osh:system:lane:lane-poisson-ok";
+        String faultUid = "urn:osh:system:lane:lane-poisson-fault";
+        Map<Long, StreamDescriptor> streams = new LinkedHashMap<>();
+        streams.put(9101L, new StreamDescriptor(9101L, "gammaCounts", TargetType.LANE_RPM,
+                healthyUid, "LanePoissonOk", "RAPISCAN_RPM", "Rapiscan", "", ""));
+        streams.put(9102L, new StreamDescriptor(9102L, "neutronCounts", TargetType.LANE_RPM,
+                healthyUid, "LanePoissonOk", "RAPISCAN_RPM", "Rapiscan", "", ""));
+        streams.put(9201L, new StreamDescriptor(9201L, "gammaCounts", TargetType.LANE_RPM,
+                faultUid, "LanePoissonFault", "RAPISCAN_RPM", "Rapiscan", "", ""));
+        streams.put(9202L, new StreamDescriptor(9202L, "neutronCounts", TargetType.LANE_RPM,
+                faultUid, "LanePoissonFault", "RAPISCAN_RPM", "Rapiscan", "", ""));
+
+        Instant hr = Instant.parse("2026-12-03T16:00:00Z");
+        Map<String, List<RawObsRow>> rowsByMonth = new LinkedHashMap<>();
+
+        // Healthy ~26 cps gamma lane that touches 41 cps (> 1.5x) and 11 cps (< 0.5x) — within 5.5σ / 4.5σ!
+        // Plus healthy ~0.5 nps neutron lane that touches 5, 6, and 7 counts on n2 (< 8 floor).
+        for (int s = 0; s < 30; s++) {
+            Instant t = hr.plusSeconds(s * 10L);
+            int g3Healthy = (s == 10 || s == 20) ? 41 : ((s == 12 || s == 22) ? 11 : 26);
+            addRow(rowsByMonth, 9101L, t, gammaJson(t, "Background", 78 + g3Healthy, 26, 26, g3Healthy, 26));
+            int n2Healthy = (s == 10) ? 5 : ((s == 15) ? 6 : ((s == 20) ? 7 : 1));
+            addRow(rowsByMonth, 9102L, t, neutronJson(t, "Background", 1 + n2Healthy, 0, n2Healthy, 1, 0));
+
+            // Faulty lane: gamma swings to 62 (> 54.04) and 2 (< 3.05); neutron hits 9 (>= 8.0) on n2
+            int g3Fault = (s == 10 || s == 20) ? 62 : ((s == 12 || s == 22) ? 2 : 26);
+            addRow(rowsByMonth, 9201L, t, gammaJson(t, "Background", 78 + g3Fault, 26, 26, g3Fault, 26));
+            int n2Fault = (s == 10 || s == 15 || s == 20) ? 9 : 1;
+            addRow(rowsByMonth, 9202L, t, neutronJson(t, "Background", 1 + n2Fault, 0, n2Fault, 1, 0));
+        }
+
+        SubsystemDiagnosticsConfig cfg = new SubsystemDiagnosticsConfig();
+        cfg.backfillInitialDelaySeconds = 0;
+        cfg.backfillInterBatchPauseMs = 0;
+        SubsystemHealthManager backfillMgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfg, stateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                new DirectoryParquetArchiveSource(streams, writeParquetFilesByMonth(pqRoot, rowsByMonth))
+        );
+        BackfillStatus done = backfillMgr.getBackfillWorker().runPassSynchronously(false);
+        assertEquals(BackfillState.COMPLETED.name(), done.state);
+
+        LaneHourRollup okBackfill = backfillMgr.getStore().queryLaneRollups(
+                hr.getEpochSecond() - 3600L, hr.getEpochSecond() + 3600L, healthyUid).get(healthyUid).get(0);
+        LaneHourRollup faultBackfill = backfillMgr.getStore().queryLaneRollups(
+                hr.getEpochSecond() - 3600L, hr.getEpochSecond() + 3600L, faultUid).get(faultUid).get(0);
+
+        int okGammaBi = okBackfill.gammaChannelBidirectionalSpikes != null ? okBackfill.gammaChannelBidirectionalSpikes[2] : 0;
+        int okNeutronSpk = okBackfill.neutronChannelSpikes != null ? okBackfill.neutronChannelSpikes[1] : 0;
+        assertEquals("DuckDB backfill must record 0 bidirectional spikes for 26 cps +/-15 cps Poisson tail", 0, okGammaBi);
+        assertEquals("DuckDB backfill must record 0 neutron corona spikes for counts 5..7 (< 8 floor)", 0, okNeutronSpk);
+        assertTrue("DuckDB backfill must record >=2 bidirectional spikes for true HV swings (62/2 cps)",
+                faultBackfill.gammaChannelBidirectionalSpikes != null && faultBackfill.gammaChannelBidirectionalSpikes[2] >= 2);
+        assertEquals("DuckDB backfill must record 3 neutron corona spikes for counts >= 8",
+                3, faultBackfill.neutronChannelSpikes != null ? faultBackfill.neutronChannelSpikes[1] : 0);
+
+        // Verify live SubsystemHealthManager ingestion matches the exact same Poisson thresholds
+        SubsystemHealthManager liveMgr = new SubsystemHealthManager(
+                null, new OSCARServiceConfig(), cfg, liveStateDir,
+                new HostHealthStatusInspector(missing, clock),
+                new UpsStatusInspector(missing, clock),
+                new GatewayTlsCertInspector(missing, clock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                clock,
+                LoggerFactory.getLogger(SubsystemHealthBackfillWorkerTest.class),
+                null
+        );
+        for (int s = 0; s < 30; s++) {
+            Instant t = hr.plusSeconds(s * 10L);
+            int g3Healthy = (s == 10 || s == 20) ? 41 : ((s == 12 || s == 22) ? 11 : 26);
+            liveMgr.recordGammaSample(healthyUid, "LanePoissonOk", "RAPISCAN_RPM", "", t, "Background",
+                    78 + g3Healthy, new double[]{26, 26, g3Healthy, 26});
+            int n2Healthy = (s == 10) ? 5 : ((s == 15) ? 6 : ((s == 20) ? 7 : 1));
+            liveMgr.recordNeutronSample(healthyUid, "LanePoissonOk", "RAPISCAN_RPM", "", t, "Background",
+                    1 + n2Healthy, new double[]{0, n2Healthy, 1, 0});
+
+            int g3Fault = (s == 10 || s == 20) ? 62 : ((s == 12 || s == 22) ? 2 : 26);
+            liveMgr.recordGammaSample(faultUid, "LanePoissonFault", "RAPISCAN_RPM", "", t, "Background",
+                    78 + g3Fault, new double[]{26, 26, g3Fault, 26});
+            int n2Fault = (s == 10 || s == 15 || s == 20) ? 9 : 1;
+            liveMgr.recordNeutronSample(faultUid, "LanePoissonFault", "RAPISCAN_RPM", "", t, "Background",
+                    1 + n2Fault, new double[]{0, n2Fault, 1, 0});
+        }
+        liveMgr.evaluateNow();
+
+        LaneHourRollup okLive = liveMgr.getStore().queryLaneRollups(
+                hr.getEpochSecond() - 3600L, hr.getEpochSecond() + 3600L, healthyUid).get(healthyUid).get(0);
+        LaneHourRollup faultLive = liveMgr.getStore().queryLaneRollups(
+                hr.getEpochSecond() - 3600L, hr.getEpochSecond() + 3600L, faultUid).get(faultUid).get(0);
+
+        int okLiveGammaBi = okLive.gammaChannelBidirectionalSpikes != null ? okLive.gammaChannelBidirectionalSpikes[2] : 0;
+        int okLiveNeutronSpk = okLive.neutronChannelSpikes != null ? okLive.neutronChannelSpikes[1] : 0;
+        assertEquals("Live ingestion must record 0 bidirectional spikes for 26 cps +/-15 cps Poisson tail", 0, okLiveGammaBi);
+        assertEquals("Live ingestion must record 0 neutron corona spikes for counts 5..7 (< 8 floor)", 0, okLiveNeutronSpk);
+        assertTrue("Live ingestion must record >=2 bidirectional spikes for true HV swings (62/2 cps)",
+                faultLive.gammaChannelBidirectionalSpikes != null && faultLive.gammaChannelBidirectionalSpikes[2] >= 2);
+        assertEquals("Live ingestion must record 3 neutron corona spikes for counts >= 8",
+                3, faultLive.neutronChannelSpikes != null ? faultLive.neutronChannelSpikes[1] : 0);
+    }
+
     // =========================================================================
     // Test Helpers (Real DuckDB Parquet V2 Writer & Servlet Stubs)
     // =========================================================================
