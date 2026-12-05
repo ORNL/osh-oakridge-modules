@@ -245,6 +245,10 @@ public final class OperatorAssessmentManager {
             if (BackfillState.RUNNING.name().equals(this.backfillStatus.state)) {
                 this.backfillStatus.state = BackfillState.IDLE.name();
             }
+            if (this.backfillStatus.totalMonthsDiscovered >= 0
+                    && this.backfillStatus.processedMonths > this.backfillStatus.totalMonthsDiscovered) {
+                this.backfillStatus.processedMonths = this.backfillStatus.totalMonthsDiscovered;
+            }
             if (persisted.completedMonths != null) {
                 this.completedBackfillMonths.addAll(persisted.completedMonths);
             }
@@ -1351,6 +1355,7 @@ public final class OperatorAssessmentManager {
                     backfillStatus.state = BackfillState.COMPLETED.name();
                     backfillStatus.completedAt = clock.instant().toString();
                     backfillStatus.totalMonthsDiscovered = 0;
+                    backfillStatus.processedMonths = 0;
                     backfillStatus.currentMonth = null;
                     if (java.nio.file.Files.isDirectory(store.rootDir())) {
                         persistBackfillStateBestEffort();
@@ -1391,7 +1396,16 @@ public final class OperatorAssessmentManager {
             }
 
             synchronized (backfillLock) {
+                int alreadyCompleted = 0;
+                if (!rebuild) {
+                    for (YearMonth ym : months) {
+                        if (ym.isBefore(currentYm) && completedBackfillMonths.contains(ym.toString())) {
+                            alreadyCompleted++;
+                        }
+                    }
+                }
                 backfillStatus.totalMonthsDiscovered = months.size();
+                backfillStatus.processedMonths = alreadyCompleted;
                 persistBackfillStateBestEffort();
             }
 
@@ -1491,7 +1505,7 @@ public final class OperatorAssessmentManager {
 
                 synchronized (backfillLock) {
                     backfillStatus.processedRecords += monthRecordCount;
-                    backfillStatus.processedMonths++;
+                    backfillStatus.processedMonths = Math.min(months.size(), backfillStatus.processedMonths + 1);
                     if (ym.isBefore(currentYm)) {
                         completedBackfillMonths.add(monthKey);
                     }
