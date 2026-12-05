@@ -3023,6 +3023,7 @@ public final class VehicleIncidentAggregator {
     }
 
     private static final long[] BOUNDED_OCR_CHUNK_DAYS = {30L, 90L, 365L};
+    private static final long[] BOUNDED_FILTERED_OCR_CHUNK_DAYS = {30L, 90L, 365L, 1095L};
     private static final int MAX_FALLBACK_OCR_CHUNKS_WHEN_COUNT_UNAVAILABLE = 12;
 
     private static ObsFilter.Builder buildOcrTimeRangeFilterBuilder(
@@ -3168,6 +3169,184 @@ public final class VehicleIncidentAggregator {
                     collectMatchingOcrFromStore(
                             obsStore,
                             tailFilter,
+                            spec,
+                            ocrStreamToLaneByKey,
+                            ocrByObsId,
+                            ocrLaneByObsId,
+                            ocrMatchedObsIds
+                    );
+                    break;
+                }
+            }
+
+            chunkEnd = remainingEnd;
+            chunkIndex++;
+        }
+    }
+
+    private static boolean matchesOcrObsForSpec(
+            IObsData obs,
+            VehicleIncidentSpec spec,
+            Set<String> alreadyMatchedObsIds
+    ) {
+        if (obs == null || obs.getResult() == null) {
+            return false;
+        }
+        try {
+            VehicleOcrResult ocr = VehicleOcrResult.toVehicleOcrResult(obs.getResult());
+            String occObsId = nonNull(ocr.getOccupancyObsId()).trim();
+            if (occObsId.isEmpty()) {
+                return false;
+            }
+            if (alreadyMatchedObsIds != null && alreadyMatchedObsIds.contains(occObsId)) {
+                return false;
+            }
+            String candNorm = !ocr.getNormalizedValue().isBlank()
+                    ? normalizeVehicleId(ocr.getNormalizedValue())
+                    : normalizeVehicleId(ocr.getValue());
+            return spec.matchMode().matches(candNorm, spec.normalizedVehicleId());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Bounded existence probe ({@code limit=1}) for a filtered OCR match in {@code [rangeStart, rangeEnd]}.
+     * Uses CQL2 pushdown without a Java {@code valuePredicate} first so tiered Parquet/PostGIS stores
+     * stay on their fast bounded-merge + OCR catalog-pruning path; only falls back to a {@code limit=1}
+     * value-predicate probe if CQL pushdown was inapplicable (e.g., 1-character prefix/substring) or the
+     * backing store ignored the CQL filter (e.g., H2 {@code MVObsStoreImpl}).
+     */
+    private static boolean hasMatchingOcrInRange(
+            IObsStore obsStore,
+            Set<BigId> ocrStreamIds,
+            Instant rangeStart,
+            Instant rangeEnd,
+            VehicleIncidentSpec spec,
+            Set<String> alreadyMatchedObsIds
+    ) {
+        if (obsStore == null || ocrStreamIds == null || ocrStreamIds.isEmpty()
+                || rangeStart == null || rangeEnd == null || rangeEnd.isBefore(rangeStart)) {
+            return false;
+        }
+        ObsFilter.Builder probeBuilder = buildOcrTimeRangeFilterBuilder(ocrStreamIds, rangeStart, rangeEnd);
+        applyOcrCqlPushdown(probeBuilder, spec);
+        ObsFilter cqlProbeFilter = probeBuilder.withLimit(1L).build();
+        if (cqlProbeFilter.getCQLFilter() != null) {
+            try (var probe = obsStore.select(cqlProbeFilter)) {
+                var first = probe.findFirst();
+                if (first.isEmpty()) {
+                    return false;
+                }
+                if (matchesOcrObsForSpec(first.get(), spec, alreadyMatchedObsIds)) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        ObsFilter predicateProbeFilter = buildOcrTimeRangeFilterBuilder(ocrStreamIds, rangeStart, rangeEnd)
+                .withValuePredicate(obs -> matchesOcrObsForSpec(obs, spec, alreadyMatchedObsIds))
+                .withLimit(1L)
+                .build();
+        try (var probe = obsStore.select(predicateProbeFilter)) {
+            return probe.findFirst().isPresent();
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    /**
+     * Bounded backward cold OCR scan for filtered match modes ({@code STARTS_WITH}, {@code CONTAINS},
+     * and hot-satisfied {@code EQUALS}) when {@code cappedLimit > 0}. Avoids streaming multi-year
+     * cold Parquet shards once {@code cappedLimit} newer matches are already collected, while running
+     * at most one {@code limit=1} CQL probe on exact-boundary ties so {@code truncated} remains exact.
+     */
+    private static void scanBoundedFilteredOcrRangeBackward(
+            IObsStore obsStore,
+            Set<BigId> ocrStreamIds,
+            Instant rangeStart,
+            Instant rangeEnd,
+            int cappedLimit,
+            VehicleIncidentSpec spec,
+            Map<String, String> ocrStreamToLaneByKey,
+            Map<String, OcrMatchSummary> ocrByObsId,
+            Map<String, String> ocrLaneByObsId,
+            Set<String> ocrMatchedObsIds,
+            AtomicBoolean ocrRangeTruncated
+    ) {
+        if (rangeStart == null || rangeEnd == null || rangeEnd.isBefore(rangeStart) || ocrStreamIds.isEmpty()) {
+            return;
+        }
+        if (ocrMatchedObsIds.size() > cappedLimit) {
+            return;
+        }
+        if (ocrMatchedObsIds.size() == cappedLimit) {
+            if (hasMatchingOcrInRange(obsStore, ocrStreamIds, rangeStart, rangeEnd, spec, ocrMatchedObsIds)
+                    && ocrRangeTruncated != null) {
+                ocrRangeTruncated.set(true);
+            }
+            return;
+        }
+
+        Instant chunkEnd = rangeEnd;
+        int chunkIndex = 0;
+        while (!chunkEnd.isBefore(rangeStart)) {
+            long chunkDays = chunkIndex < BOUNDED_FILTERED_OCR_CHUNK_DAYS.length
+                    ? BOUNDED_FILTERED_OCR_CHUNK_DAYS[chunkIndex]
+                    : 1095L;
+            Instant proposedStart = subtractSecondsClamped(chunkEnd, chunkDays * 86_400L);
+            Instant chunkStart = proposedStart.isBefore(rangeStart) ? rangeStart : proposedStart;
+            if (chunkStart.equals(chunkEnd) && chunkStart.isAfter(rangeStart)) {
+                chunkStart = rangeStart;
+            }
+
+            int matchedBefore = ocrMatchedObsIds.size();
+            ObsFilter.Builder chunkFilterBuilder = buildOcrTimeRangeFilterBuilder(ocrStreamIds, chunkStart, chunkEnd);
+            applyOcrCqlPushdown(chunkFilterBuilder, spec);
+            collectMatchingOcrFromStore(
+                    obsStore,
+                    chunkFilterBuilder.build(),
+                    spec,
+                    ocrStreamToLaneByKey,
+                    ocrByObsId,
+                    ocrLaneByObsId,
+                    ocrMatchedObsIds
+            );
+
+            if (!chunkStart.isAfter(rangeStart)) {
+                break;
+            }
+
+            Instant remainingEnd = chunkStart.minusMillis(1L);
+            if (remainingEnd.isBefore(rangeStart)) {
+                break;
+            }
+
+            if (ocrMatchedObsIds.size() > cappedLimit) {
+                break;
+            }
+            if (ocrMatchedObsIds.size() == cappedLimit) {
+                if (hasMatchingOcrInRange(obsStore, ocrStreamIds, rangeStart, remainingEnd, spec, ocrMatchedObsIds)
+                        && ocrRangeTruncated != null) {
+                    ocrRangeTruncated.set(true);
+                }
+                break;
+            }
+
+            if (ocrMatchedObsIds.size() == matchedBefore) {
+                Long remainingCount = tryCountOcrObservationsInRange(
+                        obsStore, ocrStreamIds, rangeStart, remainingEnd);
+                if (remainingCount != null && remainingCount <= 0L) {
+                    break;
+                }
+                if (remainingCount == null && chunkIndex + 1 >= MAX_FALLBACK_OCR_CHUNKS_WHEN_COUNT_UNAVAILABLE) {
+                    ObsFilter.Builder tailFilterBuilder = buildOcrTimeRangeFilterBuilder(
+                            ocrStreamIds, rangeStart, remainingEnd);
+                    applyOcrCqlPushdown(tailFilterBuilder, spec);
+                    collectMatchingOcrFromStore(
+                            obsStore,
+                            tailFilterBuilder.build(),
                             spec,
                             ocrStreamToLaneByKey,
                             ocrByObsId,
@@ -3392,10 +3571,16 @@ public final class VehicleIncidentAggregator {
             if (needsPreHotScan) {
                 Instant effectivePreStart = (start == null || start.isBefore(Instant.EPOCH)) ? Instant.EPOCH : start;
                 boolean boundedWildcard = spec.matchMode() == MatchMode.IS_NOT_EMPTY && cappedLimit > 0;
+                boolean boundedPrefixOrContains = (spec.matchMode() == MatchMode.STARTS_WITH
+                        || spec.matchMode() == MatchMode.CONTAINS) && cappedLimit > 0;
+                boolean hotSatisfiedEquals = spec.matchMode() == MatchMode.EQUALS
+                        && cappedLimit > 0
+                        && ocrMatchedObsIds.size() >= cappedLimit;
+                boolean boundedFiltered = boundedPrefixOrContains || hotSatisfiedEquals;
                 Instant effectivePreEnd;
                 if (widenedEnd != null && widenedEnd.isBefore(slotHotStart)) {
                     effectivePreEnd = widenedEnd;
-                } else if (boundedWildcard && slotHotStart.isAfter(Instant.EPOCH)) {
+                } else if ((boundedWildcard || boundedFiltered) && slotHotStart.isAfter(Instant.EPOCH)) {
                     effectivePreEnd = slotHotStart.minusMillis(1L);
                 } else {
                     effectivePreEnd = slotHotStart;
@@ -3414,6 +3599,20 @@ public final class VehicleIncidentAggregator {
                                 ocrLaneByObsId,
                                 ocrMatchedObsIds,
                                 skippedPreHotOcrCount,
+                                ocrPreHotTruncated
+                        );
+                    } else if (boundedFiltered) {
+                        scanBoundedFilteredOcrRangeBackward(
+                                obsStore,
+                                ocrStreamToLane.keySet(),
+                                effectivePreStart,
+                                effectivePreEnd,
+                                cappedLimit,
+                                spec,
+                                ocrStreamToLaneByKey,
+                                ocrByObsId,
+                                ocrLaneByObsId,
+                                ocrMatchedObsIds,
                                 ocrPreHotTruncated
                         );
                     } else {
@@ -3455,6 +3654,27 @@ public final class VehicleIncidentAggregator {
                         ocrLaneByObsId,
                         ocrMatchedObsIds,
                         skippedPreHotOcrCount,
+                        ocrPreHotTruncated
+                );
+            }
+            return;
+        }
+
+        if ((spec.matchMode() == MatchMode.STARTS_WITH || spec.matchMode() == MatchMode.CONTAINS) && cappedLimit > 0) {
+            Instant fallbackStart = (start == null || start.isBefore(Instant.EPOCH)) ? Instant.EPOCH : start;
+            Instant fallbackEnd = widenedEnd != null ? clampSqlEnd(widenedEnd) : warmupEnd;
+            if (!fallbackEnd.isBefore(fallbackStart)) {
+                scanBoundedFilteredOcrRangeBackward(
+                        obsStore,
+                        ocrStreamToLane.keySet(),
+                        fallbackStart,
+                        fallbackEnd,
+                        cappedLimit,
+                        spec,
+                        ocrStreamToLaneByKey,
+                        ocrByObsId,
+                        ocrLaneByObsId,
+                        ocrMatchedObsIds,
                         ocrPreHotTruncated
                 );
             }

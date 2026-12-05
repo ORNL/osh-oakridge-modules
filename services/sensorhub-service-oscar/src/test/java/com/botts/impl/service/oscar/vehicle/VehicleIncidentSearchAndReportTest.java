@@ -1531,8 +1531,13 @@ public class VehicleIncidentSearchAndReportTest {
                 oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
                 startsWithSpec, Instant.EPOCH, now.plusSeconds(60), 200);
         assertEquals(3, allTimeStartsWith.passes().size());
-        assertEquals(1, coldSelectFilters.size());
-        assertNotNull(coldSelectFilters.get(0).getCQLFilter());
+        assertFalse("Bounded pre-hot STARTS_WITH scan must execute chunked CQL2 queries", coldSelectFilters.isEmpty());
+        assertTrue("Bounded pre-hot STARTS_WITH scan must short-circuit once no older records remain",
+                coldSelectFilters.size() <= 4);
+        for (var f : coldSelectFilters) {
+            assertNotNull("Every bounded STARTS_WITH chunk must carry CQL2 pushdown", f.getCQLFilter());
+            assertTrue(f.getCQLFilter().toString().contains("MSCU77"));
+        }
 
         coldSelectFilters.clear();
         var containsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
@@ -1541,8 +1546,13 @@ public class VehicleIncidentSearchAndReportTest {
                 oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
                 containsSpec, Instant.EPOCH, now.plusSeconds(60), 200);
         assertEquals(3, allTimeContains.passes().size());
-        assertEquals(1, coldSelectFilters.size());
-        assertNotNull(coldSelectFilters.get(0).getCQLFilter());
+        assertFalse("Bounded pre-hot CONTAINS scan must execute chunked CQL2 queries", coldSelectFilters.isEmpty());
+        assertTrue("Bounded pre-hot CONTAINS scan must short-circuit once no older records remain",
+                coldSelectFilters.size() <= 4);
+        for (var f : coldSelectFilters) {
+            assertNotNull("Every bounded CONTAINS chunk must carry CQL2 pushdown", f.getCQLFilter());
+            assertTrue(f.getCQLFilter().toString().contains("776655"));
+        }
 
         coldSelectFilters.clear();
         var oneCharEqualsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
@@ -2724,6 +2734,432 @@ public class VehicleIncidentSearchAndReportTest {
             assertTrue("Cache-unavailable fallback must also skip Year-1 chunks once limit=5 is met",
                     f.getResultTime().getMin().isAfter(yearOneCutoff));
         }
+    }
+
+    @Test
+    public void startsWithAndContainsWithHotCacheExceedingLimitSkipColdOcrSelectCompletely() throws Exception {
+        var sml = new SMLHelper();
+        RADHelper rad = new RADHelper();
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+        DataComponent ocrStruct = rad.createVehicleOcrRecord();
+
+        String laneUid = "urn:osh:system:lane:bounded-filtered-hot-lane";
+        BigId laneSysId = db.getSystemDescStore().add(new SystemWrapper(
+                sml.createPhysicalSystem().uniqueID(laneUid).name("Bounded Filtered Hot Lane").build())).getInternalID();
+        BigId occDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("occupancy")
+                .withRecordDescription(occStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        BigId ocrDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("vehicleOcr")
+                .withRecordDescription(ocrStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+
+        // 20 pre-hot OOLU passes strictly before the 30-day hot cache window (45..64 days ago)
+        for (int i = 0; i < 20; i++) {
+            addSimpleOccupancyAndOcr(
+                    occDs, ocrDs, ocrStruct, 7000 + i,
+                    now.minus(java.time.Duration.ofDays(45L + i)),
+                    String.format("OOLU%07d", 100 + i));
+        }
+        // 4 recent hot-window OOLU passes (4, 3, 2, 1 days ago) — strictly > limit=2
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7101, now.minus(java.time.Duration.ofDays(4)), "OOLU0000001");
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7102, now.minus(java.time.Duration.ofDays(3)), "OOLU0000002");
+        String hotOlderNewest = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7103, now.minus(java.time.Duration.ofDays(2)), "OOLU0000003");
+        String hotNewest = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7104, now.minus(java.time.Duration.ofDays(1)), "OOLU0000004");
+
+        // Also seed 3 hot + 5 pre-hot exact-match passes (offset timestamps so H2 series keys stay distinct)
+        for (int i = 0; i < 5; i++) {
+            addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7200 + i,
+                    now.minus(java.time.Duration.ofDays(50L + i)).plusSeconds(300), "EQQU7777777");
+        }
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7210, now.minus(java.time.Duration.ofDays(5)).plusSeconds(300), "EQQU7777777");
+        String eqHot2 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7211, now.minus(java.time.Duration.ofDays(2)).plusSeconds(300), "EQQU7777777");
+        String eqHot1 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 7212, now.minus(java.time.Duration.ofDays(1)).plusSeconds(300), "EQQU7777777");
+
+        List<org.sensorhub.api.datastore.obs.ObsFilter> coldSelectFilters = new ArrayList<>();
+        org.sensorhub.api.datastore.obs.IObsStore realObsStore = db.getObservationStore();
+        org.sensorhub.api.datastore.obs.IObsStore instrumentedObsStore =
+                (org.sensorhub.api.datastore.obs.IObsStore) java.lang.reflect.Proxy.newProxyInstance(
+                        org.sensorhub.api.datastore.obs.IObsStore.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.datastore.obs.IObsStore.class},
+                        (proxy, method, args) -> {
+                            if ("select".equals(method.getName())
+                                    && args != null && args.length == 1
+                                    && args[0] instanceof org.sensorhub.api.datastore.obs.ObsFilter f
+                                    && f.getInternalIDs() == null) {
+                                coldSelectFilters.add(f);
+                            }
+                            return method.invoke(realObsStore, args);
+                        });
+        IObsSystemDatabase instrumentedDb = (IObsSystemDatabase) java.lang.reflect.Proxy.newProxyInstance(
+                IObsSystemDatabase.class.getClassLoader(),
+                new Class<?>[]{IObsSystemDatabase.class},
+                (proxy, method, args) -> "getObservationStore".equals(method.getName())
+                        ? instrumentedObsStore
+                        : method.invoke(db, args));
+
+        // 1. STARTS_WITH with 4 hot matches > limit=2 -> ZERO pre-hot obsStore.select() calls
+        var startsWithSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "OOLU", "OOLU", VehicleIncidentAggregator.MatchMode.STARTS_WITH, "", false, List.of());
+        var swSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
+                startsWithSpec, Instant.EPOCH, now.plusSeconds(60), 2);
+        assertEquals("STARTS_WITH must run 0 cold obsStore.select() calls when hot cache holds > limit matches",
+                0, coldSelectFilters.size());
+        assertEquals(2, swSel.passes().size());
+        assertTrue("preTruncatedCount must be > 0 so truncated=true", swSel.preTruncatedCount() > 0);
+        List<String> swIds = swSel.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue("Returned 2 passes must be the 2 newest hot OOLU passes",
+                swIds.containsAll(List.of(hotOlderNewest, hotNewest)));
+
+        // 2. CONTAINS with 4 hot matches > limit=2 -> ZERO pre-hot obsStore.select() calls
+        var containsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "000000", "000000", VehicleIncidentAggregator.MatchMode.CONTAINS, "", false, List.of());
+        var containsSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
+                containsSpec, Instant.EPOCH, now.plusSeconds(60), 2);
+        assertEquals("CONTAINS must run 0 cold obsStore.select() calls when hot cache holds > limit matches",
+                0, coldSelectFilters.size());
+        assertEquals(2, containsSel.passes().size());
+        assertTrue("preTruncatedCount must be > 0 so truncated=true", containsSel.preTruncatedCount() > 0);
+        List<String> containsIds = containsSel.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue("Returned 2 passes must be the 2 newest hot matches",
+                containsIds.containsAll(List.of(hotOlderNewest, hotNewest)));
+
+        // 3. EQUALS with 3 hot matches > limit=2 -> ZERO pre-hot obsStore.select() calls
+        var equalsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "EQQU7777777", "EQQU7777777", VehicleIncidentAggregator.MatchMode.EQUALS, "", false, List.of());
+        var eqSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
+                equalsSpec, Instant.EPOCH, now.plusSeconds(60), 2);
+        assertEquals("EQUALS must run 0 cold obsStore.select() calls when hot cache holds > limit matches",
+                0, coldSelectFilters.size());
+        assertEquals(2, eqSel.passes().size());
+        assertTrue("preTruncatedCount must be > 0 so truncated=true", eqSel.preTruncatedCount() > 0);
+        List<String> eqIds = eqSel.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue(eqIds.containsAll(List.of(eqHot2, eqHot1)));
+
+        // 4. Verify end-to-end HTTP responses report truncated=true and newest 2 passes in chronological order
+        HttpClient client = HttpClient.newHttpClient();
+        for (String query : List.of("vehicleId=OOLU&matchMode=startsWith&limit=2", "vehicleId=000000&matchMode=contains&limit=2")) {
+            HttpResponse<String> httpResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create(bucketEndpoint + "/adjudication/vehicle-search?" + query))
+                    .header("Authorization", basicAuth())
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, httpResp.statusCode());
+            JsonObject json = JsonParser.parseString(httpResp.body()).getAsJsonObject();
+            assertTrue("Expected truncated=true for " + query, json.get("truncated").getAsBoolean());
+            JsonArray passes = json.getAsJsonArray("passes");
+            assertEquals(2, passes.size());
+            assertEquals(hotOlderNewest, passes.get(0).getAsJsonObject().get("occupancyObsId").getAsString());
+            assertEquals(hotNewest, passes.get(1).getAsJsonObject().get("occupancyObsId").getAsString());
+        }
+    }
+
+    @Test
+    public void startsWithWithHotCacheExactlyMatchingLimitRunsLimitOneProbeForTruncation() throws Exception {
+        var sml = new SMLHelper();
+        RADHelper rad = new RADHelper();
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+        DataComponent ocrStruct = rad.createVehicleOcrRecord();
+
+        String laneUid = "urn:osh:system:lane:exact-limit-probe-lane";
+        BigId laneSysId = db.getSystemDescStore().add(new SystemWrapper(
+                sml.createPhysicalSystem().uniqueID(laneUid).name("Exact Limit Probe Lane").build())).getInternalID();
+        BigId occDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("occupancy")
+                .withRecordDescription(occStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        BigId ocrDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("vehicleOcr")
+                .withRecordDescription(ocrStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+
+        // Seed exactly 2 hot PRBU passes (== limit=2) and 5 pre-hot NON-matching MSCU passes
+        String hot1 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 8001, now.minus(java.time.Duration.ofDays(2)), "PRBU0000001");
+        String hot2 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 8002, now.minus(java.time.Duration.ofDays(1)), "PRBU0000002");
+        for (int i = 0; i < 5; i++) {
+            addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 8010 + i,
+                    now.minus(java.time.Duration.ofDays(45L + i)), String.format("MSCU%07d", i + 1));
+        }
+
+        // 1. CQL-aware store (modeling OscarTieredObsStore / PostGIS): single limit=1 probe -> truncated=false
+        List<org.sensorhub.api.datastore.obs.ObsFilter> cqlProbeFiltersNoMatch = new ArrayList<>();
+        IObsSystemDatabase cqlAwareDbNoMatch = wrapDbWithCqlAwareOcrSelect(db, cqlProbeFiltersNoMatch);
+        var startsWithPrbu = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "PRBU", "PRBU", VehicleIncidentAggregator.MatchMode.STARTS_WITH, "", false, List.of());
+
+        var noOlderSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, cqlAwareDbNoMatch, "primary-gate-node", "Primary Gate",
+                startsWithPrbu, Instant.EPOCH, now.plusSeconds(60), 2);
+        assertEquals("Exactly one limit=1 CQL probe must run when hot matches == limit",
+                1, cqlProbeFiltersNoMatch.size());
+        assertEquals(1L, cqlProbeFiltersNoMatch.get(0).getLimit());
+        assertNotNull("Probe filter must carry CQL pushdown", cqlProbeFiltersNoMatch.get(0).getCQLFilter());
+        assertEquals(2, noOlderSel.passes().size());
+        assertEquals("No older PRBU match exists -> preTruncatedCount must be 0 (truncated=false)",
+                0, noOlderSel.preTruncatedCount());
+
+        // Verify HTTP endpoint against real H2 (even though H2 ignores CQL and pre-hot MSCU rows exist!) -> truncated=false
+        HttpClient client = HttpClient.newHttpClient();
+        HttpResponse<String> httpNoOlder = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(bucketEndpoint + "/adjudication/vehicle-search?vehicleId=PRBU&matchMode=startsWith&limit=2"))
+                .header("Authorization", basicAuth())
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, httpNoOlder.statusCode());
+        JsonObject jsonNoOlder = JsonParser.parseString(httpNoOlder.body()).getAsJsonObject();
+        assertFalse("Must report truncated=false when no older matching PRBU pass exists",
+                jsonNoOlder.get("truncated").getAsBoolean());
+        assertEquals(2, jsonNoOlder.getAsJsonArray("passes").size());
+
+        // 2. Now add 1 older matching PRBU pass (60 days ago) -> single limit=1 CQL probe sets truncated=true
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 8099, now.minus(java.time.Duration.ofDays(60)), "PRBU0000099");
+
+        List<org.sensorhub.api.datastore.obs.ObsFilter> cqlProbeFiltersWithMatch = new ArrayList<>();
+        IObsSystemDatabase cqlAwareDbWithMatch = wrapDbWithCqlAwareOcrSelect(db, cqlProbeFiltersWithMatch);
+        var withOlderSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, cqlAwareDbWithMatch, "primary-gate-node", "Primary Gate",
+                startsWithPrbu, Instant.EPOCH, now.plusSeconds(60), 2);
+        assertEquals("Exactly one limit=1 CQL probe must run when hot matches == limit and older match exists",
+                1, cqlProbeFiltersWithMatch.size());
+        assertEquals(1L, cqlProbeFiltersWithMatch.get(0).getLimit());
+        assertNotNull("Probe filter must carry CQL pushdown", cqlProbeFiltersWithMatch.get(0).getCQLFilter());
+        assertEquals(2, withOlderSel.passes().size());
+        assertTrue("Older PRBU match exists -> preTruncatedCount must be >= 1 (truncated=true)",
+                withOlderSel.preTruncatedCount() >= 1);
+
+        // Verify HTTP endpoint against real H2 now reports truncated=true and returns the 2 newest PRBU passes
+        HttpResponse<String> httpWithOlder = client.send(HttpRequest.newBuilder()
+                .uri(URI.create(bucketEndpoint + "/adjudication/vehicle-search?vehicleId=PRBU&matchMode=startsWith&limit=2"))
+                .header("Authorization", basicAuth())
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, httpWithOlder.statusCode());
+        JsonObject jsonWithOlder = JsonParser.parseString(httpWithOlder.body()).getAsJsonObject();
+        assertTrue("Must report truncated=true once an older PRBU match exists",
+                jsonWithOlder.get("truncated").getAsBoolean());
+        JsonArray passes = jsonWithOlder.getAsJsonArray("passes");
+        assertEquals(2, passes.size());
+        assertEquals(hot1, passes.get(0).getAsJsonObject().get("occupancyObsId").getAsString());
+        assertEquals(hot2, passes.get(1).getAsJsonObject().get("occupancyObsId").getAsString());
+    }
+
+    @Test
+    public void startsWithWithInsufficientHotMatchesWalksBackwardChunksWithCqlAndStopsEarly() throws Exception {
+        var sml = new SMLHelper();
+        RADHelper rad = new RADHelper();
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+        DataComponent ocrStruct = rad.createVehicleOcrRecord();
+
+        String laneUid = "urn:osh:system:lane:chunked-filtered-ocr-lane";
+        BigId laneSysId = db.getSystemDescStore().add(new SystemWrapper(
+                sml.createPhysicalSystem().uniqueID(laneUid).name("Chunked Filtered OCR Lane").build())).getInternalID();
+        BigId occDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("occupancy")
+                .withRecordDescription(occStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        BigId ocrDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("vehicleOcr")
+                .withRecordDescription(ocrStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+
+        // 2 hot CHKU passes (< 30d)
+        String hot1 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9001, now.minus(java.time.Duration.ofDays(1)), "CHKU0000001");
+        String hot2 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9002, now.minus(java.time.Duration.ofDays(2)), "CHKU0000002");
+
+        // 4 mid CHKU passes across Chunk 0 (30..60d) and Chunk 1 (60..150d) + non-matching noise
+        String mid1 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9003, now.minus(java.time.Duration.ofDays(40)), "CHKU0000003");
+        String mid2 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9004, now.minus(java.time.Duration.ofDays(48)), "CHKU0000004");
+        String mid3 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9005, now.minus(java.time.Duration.ofDays(80)), "CHKU0000005");
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9006, now.minus(java.time.Duration.ofDays(105)), "CHKU0000006");
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9007, now.minus(java.time.Duration.ofDays(42)), "ZZZZ9999999");
+
+        // 6 older multi-year CHKU passes (400..1150 days ago) — must NEVER be scanned once limit=5 is met
+        for (int i = 0; i < 6; i++) {
+            addSimpleOccupancyAndOcr(
+                    occDs, ocrDs, ocrStruct, 9100 + i,
+                    now.minus(java.time.Duration.ofDays(400L + i * 150L)),
+                    String.format("CHKU%07d", 100 + i));
+        }
+
+        List<org.sensorhub.api.datastore.obs.ObsFilter> coldSelectFilters = new ArrayList<>();
+        IObsSystemDatabase instrumentedDb = wrapDbWithCqlAwareOcrSelect(db, coldSelectFilters);
+
+        var startsWithSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "CHKU", "CHKU", VehicleIncidentAggregator.MatchMode.STARTS_WITH, "", false, List.of());
+
+        // 1. limit=5: 2 hot + 2 in Chunk 0 + 2 in Chunk 1 = 6 > 5 -> stops after 2 chunks without scanning older years
+        var localSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
+                startsWithSpec, Instant.EPOCH, now.plusSeconds(60), 5);
+        assertEquals("Backward scan must stop after Chunk 0 (30d) and Chunk 1 (90d) once > 5 matches are found",
+                2, coldSelectFilters.size());
+        Instant yearOneCutoff = now.minus(java.time.Duration.ofDays(200));
+        for (var f : coldSelectFilters) {
+            assertNotNull("Every backward chunk filter must apply CQL pushdown", f.getCQLFilter());
+            assertTrue("Older multi-year chunks must never be scanned once limit=5 is met: min="
+                    + f.getResultTime().getMin(),
+                    f.getResultTime().getMin().isAfter(yearOneCutoff));
+        }
+        assertEquals(5, localSel.passes().size());
+        assertTrue("preTruncatedCount must be >= 1 so truncated=true", localSel.preTruncatedCount() >= 1);
+        List<String> returnedIds = localSel.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue("Returned 5 passes must be the 5 newest (hot1, hot2, mid1, mid2, mid3)",
+                returnedIds.containsAll(List.of(hot1, hot2, mid1, mid2, mid3)));
+
+        // 2. Exact boundary tie after Chunk 0 (limit=4: 2 hot + 2 in Chunk 0 == 4) -> Chunk 0 + single limit=1 probe only
+        coldSelectFilters.clear();
+        var tieSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, instrumentedDb, "primary-gate-node", "Primary Gate",
+                startsWithSpec, Instant.EPOCH, now.plusSeconds(60), 4);
+        assertEquals("Exact tie after Chunk 0 must run Chunk 0 scan + 1 limit=1 probe (2 calls total)",
+                2, coldSelectFilters.size());
+        assertTrue("First call is Chunk 0 scan", coldSelectFilters.get(0).getResultTime().getMin().isAfter(yearOneCutoff));
+        assertNotNull(coldSelectFilters.get(0).getCQLFilter());
+        assertEquals("Second call must be a limit=1 probe on remaining older range",
+                1L, coldSelectFilters.get(1).getLimit());
+        assertNotNull(coldSelectFilters.get(1).getCQLFilter());
+        assertEquals(4, tieSel.passes().size());
+        assertTrue("Probe finds older CHKU match -> preTruncatedCount >= 1 (truncated=true)",
+                tieSel.preTruncatedCount() >= 1);
+
+        // 3. Cache-unavailable fallback path (selectEntries throws on warmup) also bounds STARTS_WITH backward chunks
+        List<org.sensorhub.api.datastore.obs.ObsFilter> fallbackSelectFilters = new ArrayList<>();
+        org.sensorhub.api.datastore.obs.IObsStore realObsStore = db.getObservationStore();
+        org.sensorhub.api.datastore.obs.IObsStore failingWarmupObsStore =
+                (org.sensorhub.api.datastore.obs.IObsStore) java.lang.reflect.Proxy.newProxyInstance(
+                        org.sensorhub.api.datastore.obs.IObsStore.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.datastore.obs.IObsStore.class},
+                        (proxy, method, args) -> {
+                            String name = method.getName();
+                            if ("selectEntries".equals(name)
+                                    && args != null && args.length >= 1
+                                    && args[0] instanceof org.sensorhub.api.datastore.obs.ObsFilter f
+                                    && f.getInternalIDs() == null) {
+                                throw new IllegalStateException("Simulated OCR hot-cache warmup failure");
+                            }
+                            if ("select".equals(name)
+                                    && args != null && args.length == 1
+                                    && args[0] instanceof org.sensorhub.api.datastore.obs.ObsFilter f
+                                    && f.getInternalIDs() == null) {
+                                fallbackSelectFilters.add(f);
+                            }
+                            return method.invoke(realObsStore, args);
+                        });
+        IObsSystemDatabase failingWarmupDb = (IObsSystemDatabase) java.lang.reflect.Proxy.newProxyInstance(
+                IObsSystemDatabase.class.getClassLoader(),
+                new Class<?>[]{IObsSystemDatabase.class},
+                (proxy, method, args) -> "getObservationStore".equals(method.getName())
+                        ? failingWarmupObsStore
+                        : method.invoke(db, args));
+        var fallbackSel = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, failingWarmupDb, "primary-gate-node", "Primary Gate",
+                startsWithSpec, Instant.EPOCH, now.plusSeconds(60), 5);
+        assertEquals(5, fallbackSel.passes().size());
+        assertTrue(fallbackSel.preTruncatedCount() >= 1);
+        assertFalse(fallbackSelectFilters.isEmpty());
+        for (var f : fallbackSelectFilters) {
+            assertNotNull("Cache-unavailable fallback chunks must carry CQL pushdown", f.getCQLFilter());
+            assertTrue("Cache-unavailable fallback must also skip older multi-year chunks once limit=5 is met",
+                    f.getResultTime().getMin().isAfter(yearOneCutoff));
+        }
+    }
+
+    private static IObsSystemDatabase wrapDbWithCqlAwareOcrSelect(
+            IObsSystemDatabase baseDb,
+            List<org.sensorhub.api.datastore.obs.ObsFilter> recordedColdSelects
+    ) {
+        org.sensorhub.api.datastore.obs.IObsStore realObsStore = baseDb.getObservationStore();
+        org.sensorhub.api.datastore.obs.IObsStore cqlObsStore =
+                (org.sensorhub.api.datastore.obs.IObsStore) java.lang.reflect.Proxy.newProxyInstance(
+                        org.sensorhub.api.datastore.obs.IObsStore.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.datastore.obs.IObsStore.class},
+                        (proxy, method, args) -> {
+                            if ("select".equals(method.getName())
+                                    && args != null && args.length == 1
+                                    && args[0] instanceof org.sensorhub.api.datastore.obs.ObsFilter f
+                                    && f.getInternalIDs() == null) {
+                                recordedColdSelects.add(f);
+                                if (f.getCQLFilter() != null) {
+                                    // Emulate PostGIS/Parquet CQL pushdown before applying filter.getLimit()
+                                    org.geotools.api.filter.Filter cqlFilter = f.getCQLFilter();
+                                    org.sensorhub.api.datastore.obs.ObsFilter unbounded =
+                                            org.sensorhub.api.datastore.obs.ObsFilter.Builder.from(f)
+                                                    .withLimit(Long.MAX_VALUE)
+                                                    .build();
+                                    java.util.stream.Stream<org.sensorhub.api.data.IObsData> raw = realObsStore.select(unbounded);
+                                    java.util.stream.Stream<org.sensorhub.api.data.IObsData> filtered = raw.filter(obs -> {
+                                        if (obs == null || obs.getResult() == null) {
+                                            return false;
+                                        }
+                                        try {
+                                            VehicleOcrResult ocr = VehicleOcrResult.toVehicleOcrResult(obs.getResult());
+                                            String norm = VehicleIncidentAggregator.normalizeVehicleId(
+                                                    ocr.getNormalizedValue() != null && !ocr.getNormalizedValue().isBlank()
+                                                            ? ocr.getNormalizedValue()
+                                                            : ocr.getValue());
+                                            if (cqlFilter instanceof org.geotools.api.filter.PropertyIsLike like) {
+                                                String pattern = like.getLiteral();
+                                                if (pattern == null) {
+                                                    return false;
+                                                }
+                                                if (pattern.startsWith("%") && pattern.endsWith("%") && pattern.length() >= 2) {
+                                                    return norm.contains(pattern.substring(1, pattern.length() - 1));
+                                                }
+                                                if (pattern.endsWith("%")) {
+                                                    return norm.startsWith(pattern.substring(0, pattern.length() - 1));
+                                                }
+                                                return norm.equals(pattern);
+                                            }
+                                            if (cqlFilter instanceof org.geotools.api.filter.PropertyIsEqualTo eq) {
+                                                Object lit = eq.getExpression2() != null ? eq.getExpression2().evaluate(null) : null;
+                                                return lit != null && norm.equals(lit.toString());
+                                            }
+                                            return true;
+                                        } catch (Exception ignored) {
+                                            return false;
+                                        }
+                                    });
+                                    return f.getLimit() < Long.MAX_VALUE ? filtered.limit(f.getLimit()) : filtered;
+                                }
+                            }
+                            return method.invoke(realObsStore, args);
+                        });
+        return (IObsSystemDatabase) java.lang.reflect.Proxy.newProxyInstance(
+                IObsSystemDatabase.class.getClassLoader(),
+                new Class<?>[]{IObsSystemDatabase.class},
+                (proxy, method, args) -> "getObservationStore".equals(method.getName())
+                        ? cqlObsStore
+                        : method.invoke(baseDb, args));
     }
 
     private static IObsSystemDatabase stubCommandStatusOnlyDb(

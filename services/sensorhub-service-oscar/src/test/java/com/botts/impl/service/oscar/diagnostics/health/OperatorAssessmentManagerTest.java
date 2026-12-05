@@ -746,6 +746,126 @@ public class OperatorAssessmentManagerTest {
         }
     }
 
+    @Test
+    public void incrementalBackfillNeverExceedsTotalMonthsDiscoveredAcrossRepeatedRuns() throws Exception {
+        SensorHub realHub = new SensorHub();
+        realHub.start();
+        Path dbFile = tempFolder.newFile("incremental-backfill.dat").toPath();
+        MVObsSystemDatabase db = new MVObsSystemDatabase();
+        try {
+            MVObsSystemDatabaseConfig dbCfg = new MVObsSystemDatabaseConfig();
+            dbCfg.databaseNum = 34;
+            dbCfg.storagePath = dbFile.toString();
+            db.setParentHub(realHub);
+            db.init(dbCfg);
+            db.start();
+
+            Path stateDir = tempFolder.newFolder("incremental-backfill-state").toPath();
+            Clock clock = Clock.fixed(Instant.parse("2026-12-15T12:00:00Z"), ZoneOffset.UTC);
+
+            // Empty database with no adjudication streams resets processedMonths to 0 alongside totalMonthsDiscovered=0
+            OperatorAssessmentManager emptyMgr = new OperatorAssessmentManager(
+                    realHub, siteConfig("inc-site", "Incremental Site"), stateDir, clock,
+                    LoggerFactory.getLogger(OperatorAssessmentManagerTest.class));
+            var emptyStatus = emptyMgr.runBackfillSynchronously(false);
+            assertEquals(BackfillState.COMPLETED.name(), emptyStatus.state);
+            assertEquals(0, emptyStatus.totalMonthsDiscovered);
+            assertEquals(0, emptyStatus.processedMonths);
+
+            String laneUid = "urn:osh:system:lane-inc-1";
+            var sml = new SMLHelper();
+            var sysDesc = sml.createPhysicalSystem().uniqueID(laneUid).name("LaneInc").build();
+            BigId sysId = db.getSystemDescStore().add(new SystemWrapper(sysDesc)).getInternalID();
+
+            @SuppressWarnings({"rawtypes", "unchecked"})
+            DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+            BigId dsId = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                    .withSystem(new FeatureId(sysId, laneUid))
+                    .withName("occupancy")
+                    .withRecordDescription(occStruct)
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .build()).getInternalID();
+
+            LaneSystem lane = new LaneSystem() {
+                @Override public String getUniqueIdentifier() { return laneUid; }
+                @Override public String getName() { return "LaneInc"; }
+            };
+            lane.setParentHub(realHub);
+            AdjudicationControl ctrl = new AdjudicationControl(lane) {};
+
+            BigId cmdStreamId = db.getCommandStore().getCommandStreams().add(new CommandStreamInfo.Builder()
+                    .withSystem(new FeatureId(sysId, laneUid))
+                    .withName(AdjudicationControl.NAME)
+                    .withRecordDescription(ctrl.getCommandDescription())
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .withResultDescription(ctrl.getResultDescription())
+                    .withResultEncoding(new TextEncodingImpl())
+                    .build()).getInternalID();
+
+            // Seed multi-month history: 3 closed prior months (Sep, Oct, Nov 2026) + open current month (Dec 2026)
+            List<Instant> eventTimes = List.of(
+                    Instant.parse("2026-09-10T10:00:00Z"),
+                    Instant.parse("2026-10-12T10:00:00Z"),
+                    Instant.parse("2026-11-15T10:00:00Z"),
+                    Instant.parse("2026-12-10T10:00:00Z")
+            );
+            long idSeq = 1L;
+            for (Instant tOccEnd : eventTimes) {
+                Occupancy occ = new Occupancy.Builder()
+                        .samplingTime(tOccEnd.getEpochSecond() - 5.0)
+                        .occupancyCount((int) idSeq)
+                        .startTime(tOccEnd.getEpochSecond() - 5.0)
+                        .endTime(tOccEnd.getEpochSecond())
+                        .gammaAlarm(true)
+                        .neutronAlarm(false)
+                        .build();
+                BigId obsKey = db.getObservationStore().add(new ObsData.Builder()
+                        .withDataStream(dsId)
+                        .withPhenomenonTime(tOccEnd.minusSeconds(5))
+                        .withResult(Occupancy.fromOccupancy(occ))
+                        .build());
+                String encObsId = realHub.getIdEncoders().getObsIdEncoder().encodeID(obsKey);
+                addHistoricalCompletedStatus(db, ctrl, cmdStreamId, idSeq++, "op_inc", tOccEnd.plusSeconds(15),
+                        6, SecondaryInspectionStatus.NONE, "Routine clearance", encObsId, "INC-TRK-" + idSeq);
+            }
+
+            OperatorAssessmentManager mgr = new OperatorAssessmentManager(
+                    realHub, siteConfig("inc-site", "Incremental Site"), stateDir, clock,
+                    LoggerFactory.getLogger(OperatorAssessmentManagerTest.class));
+
+            // Run 1 (initial incremental backfill): 4 months discovered, 4 processed (3 closed + 1 current)
+            var run1 = mgr.runBackfillSynchronously(false);
+            assertEquals(BackfillState.COMPLETED.name(), run1.state);
+            assertEquals(4, run1.totalMonthsDiscovered);
+            assertTrue("processedMonths must never exceed totalMonthsDiscovered after run 1",
+                    run1.processedMonths <= run1.totalMonthsDiscovered);
+            assertEquals(4, run1.processedMonths);
+
+            // Run 2 (subsequent incremental backfill): skips 3 closed months, re-processes current month;
+            // processedMonths must remain 4 == totalMonthsDiscovered (never drift to 5/4)
+            var run2 = mgr.runBackfillSynchronously(false);
+            assertEquals(BackfillState.COMPLETED.name(), run2.state);
+            assertEquals(4, run2.totalMonthsDiscovered);
+            assertTrue("processedMonths must never exceed totalMonthsDiscovered after run 2",
+                    run2.processedMonths <= run2.totalMonthsDiscovered);
+            assertEquals(4, run2.processedMonths);
+
+            // Run 3 after reloading persisted backfill state from disk (restart simulation)
+            OperatorAssessmentManager reloaded = new OperatorAssessmentManager(
+                    realHub, siteConfig("inc-site", "Incremental Site"), stateDir, clock,
+                    LoggerFactory.getLogger(OperatorAssessmentManagerTest.class));
+            var run3 = reloaded.runBackfillSynchronously(false);
+            assertEquals(BackfillState.COMPLETED.name(), run3.state);
+            assertEquals(4, run3.totalMonthsDiscovered);
+            assertTrue("processedMonths must never exceed totalMonthsDiscovered after restart run 3",
+                    run3.processedMonths <= run3.totalMonthsDiscovered);
+            assertEquals(4, run3.processedMonths);
+        } finally {
+            db.stop();
+            realHub.stop();
+        }
+    }
+
     private static void addHistoricalCompletedStatus(
             MVObsSystemDatabase db,
             AdjudicationControl ctrl,
