@@ -846,9 +846,12 @@ public final class SubsystemHealthManager {
         this.scheduler = exec;
 
         long periodMin = Math.min(diagConfig.effectiveFlushIntervalMinutes(), diagConfig.effectiveEvaluationIntervalMinutes());
-        exec.scheduleWithFixedDelay(this::safePeriodicTick, 1L, Math.max(1L, periodMin), TimeUnit.MINUTES);
-        safePeriodicTick();
+        exec.scheduleWithFixedDelay(this::safePeriodicTick, 0L, Math.max(1L, periodMin), TimeUnit.MINUTES);
         backfillWorker.startAutoIfEnabled();
+    }
+
+    EvaluationResult latestEvaluation() {
+        return latestEvaluation;
     }
 
     public void requestStop() {

@@ -36,7 +36,10 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.lang.reflect.Field;
@@ -102,10 +105,13 @@ public final class SubsystemHealthStore {
     public static final String INDICATORS_FILE_NAME = "indicators.v1.json";
     public static final String ANNOTATIONS_FILE_NAME = "annotations.v1.json";
     public static final String BACKFILL_STATE_FILE_NAME = "backfill-state.v1.json";
+    public static final String SEASONAL_CACHE_FILE_NAME = "seasonal-summary-cache.v1.json.gz";
     public static final String SHARD_EXT = ".ndjson.gz";
     public static final int MAX_ANNOTATIONS = 5_000;
     public static final int MAX_INDICATORS = 2_000;
     public static final long MAX_STATE_FILE_BYTES = 8L * 1024L * 1024L;
+    public static final long MAX_SEASONAL_CACHE_FILE_BYTES = 16L * 1024L * 1024L;
+    private static final long MAX_SEASONAL_CACHE_DECOMPRESSED_BYTES = 64L * 1024L * 1024L;
     public static final int DEFAULT_SEASONAL_MAX_MONTHS = 120;
     static final int MAX_CACHED_COLD_LANE_MONTHS = 4;
     static final int MAX_CACHED_SEASONAL_MONTHS = 240;
@@ -150,6 +156,25 @@ public final class SubsystemHealthStore {
             long lastModifiedMillis,
             Map<String, LaneMonthSeasonalSummary> byLaneUid
     ) {}
+
+    private record SeasonalMonthLookupResult(
+            Map<String, LaneMonthSeasonalSummary> summaries,
+            boolean cacheMutated
+    ) {}
+
+    private static final class PersistedSeasonalCacheFile {
+        int schemaVersion = STATE_SCHEMA_VERSION;
+        String updatedAt;
+        List<PersistedSeasonalCacheEntry> entries = new ArrayList<>();
+    }
+
+    private static final class PersistedSeasonalCacheEntry {
+        String monthKey;
+        String zoneId;
+        long fileSize;
+        long lastModifiedMillis;
+        Map<String, LaneMonthSeasonalSummary> byLaneUid;
+    }
 
     private static Set<String> collectFieldsByType(Class<?> clazz, boolean floatingOnly) {
         Set<String> names = new HashSet<>();
@@ -200,6 +225,7 @@ public final class SubsystemHealthStore {
     private final Path indicatorsFile;
     private final Path annotationsFile;
     private final Path backfillStateFile;
+    private final Path seasonalCacheFile;
     private final int hotRingDays;
     private final Clock clock;
     private final Logger logger;
@@ -207,6 +233,7 @@ public final class SubsystemHealthStore {
     private final Object shardIoLock = new Object();
     private final Object indicatorIoLock = new Object();
     private final Object annotationIoLock = new Object();
+    private final Object seasonalCacheIoLock = new Object();
     private final Object coldCacheLock = new Object();
     private final Map<String, CachedColdLaneMonth> coldLaneMonthCache =
             new LinkedHashMap<>(8, 0.75f, true) {
@@ -225,6 +252,7 @@ public final class SubsystemHealthStore {
             };
     private long coldLaneDiskReadCount = 0L;
     private long seasonalMonthDiskReadCount = 0L;
+    private long seasonalCacheDiskWriteCount = 0L;
     private long indicatorsDiskWriteCount = 0L;
     private long annotationsDiskWriteCount = 0L;
 
@@ -258,10 +286,12 @@ public final class SubsystemHealthStore {
         this.indicatorsFile = rootDir.resolve(INDICATORS_FILE_NAME);
         this.annotationsFile = rootDir.resolve(ANNOTATIONS_FILE_NAME);
         this.backfillStateFile = rootDir.resolve(BACKFILL_STATE_FILE_NAME);
+        this.seasonalCacheFile = rootDir.resolve(SEASONAL_CACHE_FILE_NAME);
 
         if (Files.isDirectory(rootDir, LinkOption.NOFOLLOW_LINKS)) {
             cleanupAbandonedPartials();
             loadHotStateFromDisk();
+            loadSeasonalCacheFromDisk();
         }
     }
 
@@ -291,6 +321,10 @@ public final class SubsystemHealthStore {
 
     public Path backfillStateFile() {
         return backfillStateFile;
+    }
+
+    public Path seasonalCacheFile() {
+        return seasonalCacheFile;
     }
 
     public int hotRingDays() {
@@ -410,6 +444,113 @@ public final class SubsystemHealthStore {
         } catch (Exception e) {
             logger.warn("Ignoring unreadable subsystem health annotations file {}: {}", annotationsFile, e.getMessage());
         }
+    }
+
+    private void loadSeasonalCacheFromDisk() {
+        if (Files.isSymbolicLink(seasonalCacheFile)
+                || !Files.isRegularFile(seasonalCacheFile, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try {
+            long compressedSize = Files.size(seasonalCacheFile);
+            if (compressedSize <= 0L || compressedSize > MAX_SEASONAL_CACHE_FILE_BYTES) {
+                logger.warn("Ignoring seasonal summary cache {} with invalid size {} bytes",
+                        seasonalCacheFile, compressedSize);
+                return;
+            }
+            PersistedSeasonalCacheFile parsed;
+            try (InputStream fileIn = Files.newInputStream(seasonalCacheFile, LinkOption.NOFOLLOW_LINKS);
+                 InputStream gzIn = new GZIPInputStream(new BufferedInputStream(fileIn, 32_768));
+                 InputStream boundedIn = new BoundedInputStream(gzIn, MAX_SEASONAL_CACHE_DECOMPRESSED_BYTES);
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(boundedIn, StandardCharsets.UTF_8))) {
+                parsed = GSON.fromJson(reader, PersistedSeasonalCacheFile.class);
+            }
+            if (parsed == null || parsed.schemaVersion != STATE_SCHEMA_VERSION || parsed.entries == null) {
+                return;
+            }
+            int total = parsed.entries.size();
+            int startIdx = Math.max(0, total - MAX_CACHED_SEASONAL_MONTHS);
+            synchronized (seasonalCacheLock) {
+                seasonalMonthCache.clear();
+                for (int i = startIdx; i < total; i++) {
+                    PersistedSeasonalCacheEntry entry = parsed.entries.get(i);
+                    if (entry == null
+                            || entry.monthKey == null || !SHARD_KEY_PATTERN.matcher(entry.monthKey).matches()
+                            || entry.zoneId == null || entry.zoneId.isBlank() || entry.zoneId.length() > 128
+                            || entry.fileSize < 0L || entry.lastModifiedMillis < 0L
+                            || entry.byLaneUid == null) {
+                        continue;
+                    }
+                    Map<String, LaneMonthSeasonalSummary> sanitized = sanitizeCachedMonthSummaries(
+                            entry.monthKey, entry.byLaneUid);
+                    if (sanitized == null) {
+                        continue;
+                    }
+                    seasonalMonthCache.put(
+                            new SeasonalMonthCacheKey(entry.monthKey, entry.zoneId),
+                            new CachedSeasonalMonth(entry.fileSize, entry.lastModifiedMillis, sanitized)
+                    );
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("Ignoring unreadable seasonal summary cache {}: {}", seasonalCacheFile, e.getMessage());
+        }
+    }
+
+    private static Map<String, LaneMonthSeasonalSummary> sanitizeCachedMonthSummaries(
+            String expectedMonthKey,
+            Map<String, LaneMonthSeasonalSummary> raw
+    ) {
+        if (raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, LaneMonthSeasonalSummary> out = new LinkedHashMap<>(raw.size());
+        for (Map.Entry<String, LaneMonthSeasonalSummary> e : raw.entrySet()) {
+            String laneUid = e.getKey();
+            LaneMonthSeasonalSummary s = e.getValue();
+            if (laneUid == null || laneUid.isBlank() || s == null) {
+                return null;
+            }
+            if (!expectedMonthKey.equals(s.monthKey()) || !laneUid.equals(s.laneUid())) {
+                return null;
+            }
+            if (s.year() < 1970 || s.year() > 9999 || s.monthOfYear() < 1 || s.monthOfYear() > 12) {
+                return null;
+            }
+            if (s.cleanHourCount() < 0 || s.quietHourCount() < 0
+                    || s.peakHourCount() < 0 || s.neutronHourCount() < 0) {
+                return null;
+            }
+            if (!isNullOrFinite(s.gammaBgMedian())
+                    || !isNullOrFinite(s.quietGammaBgMedian())
+                    || !isNullOrFinite(s.quietGammaFanoMedian())
+                    || !isNullOrFinite(s.peakGammaBgMedian())
+                    || !isNullOrFinite(s.peakGammaFanoMedian())
+                    || !isNullOrFinite(s.peakToQuietDeltaPct())
+                    || !isNullOrFinite(s.gammaFanoMedian())
+                    || !isNullOrFinite(s.worstChannelFanoMedian())
+                    || !isNullOrFinite(s.neutronBgMedian())
+                    || !isNullOrFinite(s.neutronFanoMedian())) {
+                return null;
+            }
+            double[] ch = s.gammaChannelMedians();
+            if (ch != null) {
+                if (ch.length != 4) {
+                    return null;
+                }
+                for (double v : ch) {
+                    if (!Double.isFinite(v)) {
+                        return null;
+                    }
+                }
+            }
+            out.put(laneUid, s);
+        }
+        return java.util.Collections.unmodifiableMap(out);
+    }
+
+    private static boolean isNullOrFinite(Double v) {
+        return v == null || Double.isFinite(v);
     }
 
     public void upsertLaneRollup(LaneHourRollup rollup) {
@@ -1147,15 +1288,17 @@ public final class SubsystemHealthStore {
      *
      * <p>Streams closed monthly {@code .ndjson.gz} shards one month at a time without hydrating multi-year
      * raw {@link LaneHourRollup} lists into heap, caching each closed month keyed by
-     * {@code (monthKey, zoneId, fileMtimeMs, fileSizeBytes)} and computing the current open UTC month
-     * (and any dirty unflushed month) live from hot RAM + its current shard.
+     * {@code (monthKey, zoneId, fileMtimeMs, fileSizeBytes)} (and atomically persisting closed-month
+     * summaries to {@code seasonal-summary-cache.v1.json.gz} across restarts), while computing the
+     * current open UTC month (and any dirty unflushed month) live from hot RAM + its current shard.
      */
     public Map<String, List<LaneMonthSeasonalSummary>> queryLaneMonthlySeasonalSummaries(int maxMonths, ZoneId zone) {
         int limit = Math.max(1, Math.min(240, maxMonths <= 0 ? DEFAULT_SEASONAL_MAX_MONTHS : maxMonths));
         ZoneId effectiveZone = zone != null ? zone : ZoneId.systemDefault();
         String currentUtcMonth = monthKey(clock.instant().getEpochSecond());
 
-        java.util.TreeSet<String> discoveredMonths = new java.util.TreeSet<>();
+        java.util.TreeSet<String> onDiskMonths = new java.util.TreeSet<>();
+        boolean listedDiskDir = false;
         if (Files.isDirectory(lanesRollupDir, LinkOption.NOFOLLOW_LINKS)) {
             try (Stream<Path> files = Files.list(lanesRollupDir)) {
                 files.forEach(p -> {
@@ -1166,14 +1309,27 @@ public final class SubsystemHealthStore {
                     if (name.endsWith(SHARD_EXT)) {
                         String key = name.substring(0, name.length() - SHARD_EXT.length());
                         if (SHARD_KEY_PATTERN.matcher(key).matches()) {
-                            discoveredMonths.add(key);
+                            onDiskMonths.add(key);
                         }
                     }
                 });
+                listedDiskDir = true;
             } catch (IOException ignored) {
+            }
+        } else if (!Files.exists(lanesRollupDir, LinkOption.NOFOLLOW_LINKS)) {
+            listedDiskDir = true;
+        }
+
+        boolean cacheChanged = false;
+        if (listedDiskDir) {
+            synchronized (seasonalCacheLock) {
+                if (seasonalMonthCache.keySet().removeIf(k -> !onDiskMonths.contains(k.monthKey()))) {
+                    cacheChanged = true;
+                }
             }
         }
 
+        java.util.TreeSet<String> discoveredMonths = new java.util.TreeSet<>(onDiskMonths);
         Set<String> dirtySnapshot;
         lock.readLock().lock();
         try {
@@ -1188,6 +1344,9 @@ public final class SubsystemHealthStore {
         }
 
         if (discoveredMonths.isEmpty()) {
+            if (cacheChanged) {
+                persistSeasonalCacheBestEffort();
+            }
             return Map.of();
         }
 
@@ -1199,12 +1358,23 @@ public final class SubsystemHealthStore {
         Map<String, List<LaneMonthSeasonalSummary>> byLane = new LinkedHashMap<>();
         for (String monthKey : orderedMonths) {
             boolean isLiveOrDirty = monthKey.compareTo(currentUtcMonth) >= 0 || dirtySnapshot.contains(monthKey);
-            Map<String, LaneMonthSeasonalSummary> monthSummaries = isLiveOrDirty
-                    ? computeLiveLaneMonthSeasonalSummaries(monthKey, effectiveZone)
-                    : readOrCacheClosedLaneMonthSeasonalSummaries(monthKey, effectiveZone);
+            Map<String, LaneMonthSeasonalSummary> monthSummaries;
+            if (isLiveOrDirty) {
+                monthSummaries = computeLiveLaneMonthSeasonalSummaries(monthKey, effectiveZone);
+            } else {
+                SeasonalMonthLookupResult lookup = readOrCacheClosedLaneMonthSeasonalSummaries(monthKey, effectiveZone);
+                monthSummaries = lookup.summaries();
+                if (lookup.cacheMutated()) {
+                    cacheChanged = true;
+                }
+            }
             for (Map.Entry<String, LaneMonthSeasonalSummary> e : monthSummaries.entrySet()) {
                 byLane.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(e.getValue());
             }
+        }
+
+        if (cacheChanged) {
+            persistSeasonalCacheBestEffort();
         }
 
         Map<String, List<LaneMonthSeasonalSummary>> frozen = new LinkedHashMap<>(byLane.size());
@@ -1214,28 +1384,29 @@ public final class SubsystemHealthStore {
         return java.util.Collections.unmodifiableMap(frozen);
     }
 
-    private Map<String, LaneMonthSeasonalSummary> readOrCacheClosedLaneMonthSeasonalSummaries(
+    private SeasonalMonthLookupResult readOrCacheClosedLaneMonthSeasonalSummaries(
             String monthKey,
             ZoneId zone
     ) {
         if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
-            return Map.of();
+            return new SeasonalMonthLookupResult(Map.of(), false);
         }
         Path shardFile = lanesRollupDir.resolve(monthKey + SHARD_EXT);
         BasicFileAttributes attrs = readRegularFileAttributes(shardFile);
         SeasonalMonthCacheKey cacheKey = new SeasonalMonthCacheKey(monthKey, zone.getId());
         if (attrs == null) {
+            boolean removed;
             synchronized (seasonalCacheLock) {
-                seasonalMonthCache.remove(cacheKey);
+                removed = seasonalMonthCache.remove(cacheKey) != null;
             }
-            return Map.of();
+            return new SeasonalMonthLookupResult(Map.of(), removed);
         }
         long size = attrs.size();
         long mtime = attrs.lastModifiedTime().toMillis();
         synchronized (seasonalCacheLock) {
             CachedSeasonalMonth cached = seasonalMonthCache.get(cacheKey);
             if (cached != null && cached.fileSize() == size && cached.lastModifiedMillis() == mtime) {
-                return cached.byLaneUid();
+                return new SeasonalMonthLookupResult(cached.byLaneUid(), false);
             }
         }
 
@@ -1254,7 +1425,37 @@ public final class SubsystemHealthStore {
             seasonalMonthDiskReadCount++;
             seasonalMonthCache.put(cacheKey, new CachedSeasonalMonth(size, mtime, summaries));
         }
-        return summaries;
+        return new SeasonalMonthLookupResult(summaries, true);
+    }
+
+    private void persistSeasonalCacheBestEffort() {
+        synchronized (seasonalCacheIoLock) {
+            PersistedSeasonalCacheFile payload = new PersistedSeasonalCacheFile();
+            payload.schemaVersion = STATE_SCHEMA_VERSION;
+            payload.updatedAt = clock.instant().toString();
+            synchronized (seasonalCacheLock) {
+                for (Map.Entry<SeasonalMonthCacheKey, CachedSeasonalMonth> e : seasonalMonthCache.entrySet()) {
+                    SeasonalMonthCacheKey k = e.getKey();
+                    CachedSeasonalMonth v = e.getValue();
+                    if (k == null || v == null) {
+                        continue;
+                    }
+                    PersistedSeasonalCacheEntry entry = new PersistedSeasonalCacheEntry();
+                    entry.monthKey = k.monthKey();
+                    entry.zoneId = k.zoneId();
+                    entry.fileSize = v.fileSize();
+                    entry.lastModifiedMillis = v.lastModifiedMillis();
+                    entry.byLaneUid = v.byLaneUid();
+                    payload.entries.add(entry);
+                }
+            }
+            try {
+                writeGzipJsonAtomically(seasonalCacheFile, payload, MAX_SEASONAL_CACHE_FILE_BYTES);
+                seasonalCacheDiskWriteCount++;
+            } catch (IOException e) {
+                logger.warn("Unable to persist seasonal summary cache {}: {}", seasonalCacheFile, e.getMessage());
+            }
+        }
     }
 
     private Map<String, LaneMonthSeasonalSummary> computeLiveLaneMonthSeasonalSummaries(
@@ -1531,6 +1732,12 @@ public final class SubsystemHealthStore {
     long seasonalMonthDiskReadCount() {
         synchronized (seasonalCacheLock) {
             return seasonalMonthDiskReadCount;
+        }
+    }
+
+    long seasonalCacheDiskWriteCount() {
+        synchronized (seasonalCacheIoLock) {
+            return seasonalCacheDiskWriteCount;
         }
     }
 
@@ -1826,6 +2033,76 @@ public final class SubsystemHealthStore {
                 Files.deleteIfExists(temp);
             } catch (IOException ignored) {
             }
+        }
+    }
+
+    private void writeGzipJsonAtomically(Path target, Object payload, long maxCompressedBytes) throws IOException {
+        Files.createDirectories(target.getParent());
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(32_768);
+        try (var gzOut = new GZIPOutputStream(baos);
+             var writer = new BufferedWriter(new OutputStreamWriter(gzOut, StandardCharsets.UTF_8))) {
+            GSON.toJson(payload, writer);
+            writer.flush();
+            gzOut.finish();
+        }
+        byte[] bytes = baos.toByteArray();
+        if (bytes.length > maxCompressedBytes) {
+            throw new IOException("Compressed payload size " + bytes.length
+                    + " exceeds cap of " + maxCompressedBytes + " bytes");
+        }
+        Path temp = target.getParent().resolve(target.getFileName().toString() + ".partial-" + UUID.randomUUID());
+        try {
+            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                setOwnerReadWritePermissions(temp);
+                ByteBuffer buf = ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) {
+                    channel.write(buf);
+                }
+                channel.force(true);
+            }
+            moveAtomically(temp, target);
+            setOwnerReadWritePermissions(target);
+        } finally {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static final class BoundedInputStream extends FilterInputStream {
+        private long remaining;
+
+        BoundedInputStream(InputStream in, long maxBytes) {
+            super(in);
+            this.remaining = maxBytes;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b != -1) {
+                if (remaining <= 0L) {
+                    throw new IOException("Decompressed stream exceeds maximum allowed size");
+                }
+                remaining--;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len <= 0) {
+                return 0;
+            }
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                if (n > remaining) {
+                    throw new IOException("Decompressed stream exceeds maximum allowed size");
+                }
+                remaining -= n;
+            }
+            return n;
         }
     }
 
