@@ -183,7 +183,7 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertEquals("nosniff", rulesResp.headers.get("X-Content-Type-Options"));
         JsonObject rulesJson = JsonParser.parseString(rulesResp.bodyUtf8()).getAsJsonObject();
         assertTrue(rulesJson.has("generatedAt"));
-        assertTrue(rulesJson.getAsJsonArray("rules").size() >= 19);
+        assertTrue(rulesJson.getAsJsonArray("rules").size() >= 20);
         JsonObject firstRule = rulesJson.getAsJsonArray("rules").get(0).getAsJsonObject();
         assertTrue(firstRule.has("ruleId"));
         assertTrue(firstRule.has("version"));
@@ -410,8 +410,8 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertTrue(snap.containsKey("rules"));
         @SuppressWarnings("unchecked")
         Map<String, Object> rulesSummary = (Map<String, Object>) snap.get("rules");
-        assertEquals(19, rulesSummary.get("totalRegistered"));
-        assertEquals(19, rulesSummary.get("enabledCount"));
+        assertEquals(20, rulesSummary.get("totalRegistered"));
+        assertEquals(20, rulesSummary.get("enabledCount"));
         assertEquals(Boolean.TRUE, rulesSummary.get("parameterOverridesValid"));
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> active = (List<Map<String, Object>>) snap.get("activeIndicators");

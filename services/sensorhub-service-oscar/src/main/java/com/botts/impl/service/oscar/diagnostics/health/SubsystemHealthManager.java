@@ -45,6 +45,7 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Fle
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.IndicatorState;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneMonthSeasonalSummary;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileUnitSummary;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
@@ -52,6 +53,8 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Ser
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Severity;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.TamperEvent;
 import com.botts.impl.service.oscar.diagnostics.health.advisor.EquipmentDiagnosticAdvisorRegistry;
+import com.botts.impl.service.oscar.diagnostics.health.rule.AssessmentContext;
+import com.botts.impl.service.oscar.diagnostics.health.rule.BuiltinSubsystemAssessmentRules;
 import com.botts.impl.service.oscar.diagnostics.health.rule.SubsystemAssessmentRegistry;
 import com.botts.impl.system.lane.LaneSystem;
 import com.botts.impl.system.lane.mobile.MobileDetectorSystem;
@@ -79,6 +82,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -473,6 +477,7 @@ public final class SubsystemHealthManager {
     private final SubsystemAssessmentRegistry defaultRuleRegistry;
     private volatile ActiveDiagnosticsExtensionState activeExtensionState;
     private final Clock clock;
+    private volatile ZoneId seasonalTimeZone = ZoneId.systemDefault();
     private final Logger logger;
 
     private final Map<String, LiveLaneRuntimeState> laneStates = new ConcurrentHashMap<>();
@@ -659,6 +664,15 @@ public final class SubsystemHealthManager {
 
     public SubsystemDiagnosticsConfig getEffectiveDiagnosticsConfig() {
         return effectiveConfig(activeExtensionState);
+    }
+
+    public ZoneId getSeasonalTimeZone() {
+        ZoneId z = seasonalTimeZone;
+        return z != null ? z : ZoneId.systemDefault();
+    }
+
+    void setSeasonalTimeZone(ZoneId zone) {
+        this.seasonalTimeZone = zone != null ? zone : ZoneId.systemDefault();
     }
 
     /**
@@ -925,6 +939,10 @@ public final class SubsystemHealthManager {
                 tampers = new ArrayList<>(recentTampers);
             }
 
+            ZoneId seasonalZone = getSeasonalTimeZone();
+            Map<String, List<LaneMonthSeasonalSummary>> seasonalSummaries =
+                    store.queryLaneMonthlySeasonalSummaries(SubsystemHealthStore.DEFAULT_SEASONAL_MAX_MONTHS, seasonalZone);
+
             ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
             EvaluationResult eval = SubsystemHealthEvaluator.evaluate(
                     lanes,
@@ -939,7 +957,9 @@ public final class SubsystemHealthManager {
                     ext.advisorRegistry(),
                     ext.ruleRegistry(),
                     effectiveConfig(ext),
-                    now
+                    now,
+                    seasonalSummaries,
+                    seasonalZone
             );
             store.saveIndicators(eval.indicators());
             this.latestEvaluation = eval;
@@ -2555,22 +2575,74 @@ public final class SubsystemHealthManager {
         long endSec = now.getEpochSecond();
         long startSec = endSec - ((long) days * 86_400L);
 
+        ZoneId seasonalZone = getSeasonalTimeZone();
+        Map<String, List<LaneMonthSeasonalSummary>> seasonalByLane =
+                store.queryLaneMonthlySeasonalSummaries(SubsystemHealthStore.DEFAULT_SEASONAL_MAX_MONTHS, seasonalZone);
+
         Map<String, List<LaneHourRollup>> allLanes = store.queryLaneRollups(startSec, endSec, null);
-        String resolvedUid = resolveLaneUid(laneUidOrLabel, allLanes);
+        String resolvedUid = resolveLaneUid(laneUidOrLabel, allLanes, seasonalByLane);
         if (resolvedUid == null) {
             return null;
         }
         List<LaneHourRollup> laneSeries = allLanes.getOrDefault(resolvedUid, List.of());
+        List<LaneMonthSeasonalSummary> laneSeasonalList = seasonalByLane.getOrDefault(resolvedUid, List.of());
+        LaneMonthSeasonalSummary latestSeasonal = !laneSeasonalList.isEmpty()
+                ? laneSeasonalList.get(laneSeasonalList.size() - 1) : null;
         LiveLaneRuntimeState st = laneStates.get(resolvedUid);
         String laneLabel = !laneSeries.isEmpty() && laneSeries.get(laneSeries.size() - 1).laneLabel != null
                 ? laneSeries.get(laneSeries.size() - 1).laneLabel
-                : (st != null ? st.laneLabel : resolvedUid);
+                : (latestSeasonal != null && latestSeasonal.laneLabel() != null && !latestSeasonal.laneLabel().isBlank()
+                ? latestSeasonal.laneLabel()
+                : (st != null ? st.laneLabel : resolvedUid));
         String family = !laneSeries.isEmpty() && laneSeries.get(laneSeries.size() - 1).equipmentFamily != null
                 ? laneSeries.get(laneSeries.size() - 1).equipmentFamily
-                : (st != null ? st.equipmentFamily : "GENERIC_RPM");
+                : (latestSeasonal != null && latestSeasonal.equipmentFamily() != null && !latestSeasonal.equipmentFamily().isBlank()
+                ? latestSeasonal.equipmentFamily()
+                : (st != null ? st.equipmentFamily : "GENERIC_RPM"));
 
+        ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
+        SubsystemDiagnosticsConfig effCfg = effectiveConfig(ext);
         PeerBaselineResult peer = PeerBaselineNormalizer.computePeerBaseline(
-                allLanes, diagConfig.effectivePeerNormalizationMinLanes());
+                allLanes, effCfg.effectivePeerNormalizationMinLanes());
+
+        Map<String, Map<String, Object>> parsedOverrides = effCfg.parseRuleParameterOverrides();
+        int minMonthsForSeasonal = AssessmentContext.resolveInt(
+                parsedOverrides,
+                BuiltinSubsystemAssessmentRules.RULE_GAMMA_SEASONAL,
+                "minMonthsForSeasonal",
+                SeasonalAnalysisEngine.DEFAULT_MIN_MONTHS_FOR_SEASONAL,
+                6,
+                12
+        );
+        double yoyFanoAbsoluteFloor = AssessmentContext.resolveDouble(
+                parsedOverrides,
+                BuiltinSubsystemAssessmentRules.RULE_GAMMA_SEASONAL,
+                "yoyFanoAbsoluteFloor",
+                SeasonalAnalysisEngine.DEFAULT_YOY_FANO_ABSOLUTE_FLOOR,
+                1.20,
+                5.0
+        );
+        double yoyFanoDeltaThreshold = AssessmentContext.resolveDouble(
+                parsedOverrides,
+                BuiltinSubsystemAssessmentRules.RULE_GAMMA_SEASONAL,
+                "yoyFanoDeltaThreshold",
+                SeasonalAnalysisEngine.DEFAULT_YOY_FANO_DELTA_THRESHOLD,
+                0.15,
+                2.0
+        );
+        SeasonalAnalysisEngine.SiteSeasonalPeerContext seasonalPeerCtx =
+                SeasonalAnalysisEngine.computeSitePeerContext(
+                        seasonalByLane, effCfg.effectivePeerNormalizationMinLanes());
+        SeasonalAnalysisEngine.LaneSeasonalAnalysis seasonalAnalysis =
+                SeasonalAnalysisEngine.analyzeLane(
+                        resolvedUid,
+                        seasonalByLane,
+                        seasonalPeerCtx,
+                        minMonthsForSeasonal,
+                        yoyFanoAbsoluteFloor,
+                        yoyFanoDeltaThreshold,
+                        seasonalZone
+                );
 
         List<Map<String, Object>> seriesMaps = new ArrayList<>(laneSeries.size());
         List<Map<String, Object>> ticks = new ArrayList<>();
@@ -2618,6 +2690,7 @@ public final class SubsystemHealthManager {
         payload.put("laneSeries", seriesMaps);
         payload.put("sitePeerRibbon", peerRibbon);
         payload.put("diurnalMatrix", diurnal.toMap());
+        payload.put("seasonalAnalysis", seasonalAnalysis.toMap());
         payload.put("faultBarcodeTicks", ticks);
         payload.put("serviceAnnotations", laneAnnotations);
         payload.put("indicators", laneIndicators);
@@ -3432,6 +3505,7 @@ public final class SubsystemHealthManager {
                 long laneStartSec = endSec - (180L * 86_400L);
                 long startSec = endSec - (30L * 86_400L);
                 ActiveDiagnosticsExtensionState ext = this.activeExtensionState;
+                ZoneId seasonalZone = getSeasonalTimeZone();
                 return SubsystemHealthEvaluator.evaluate(
                         store.queryLaneRollups(laneStartSec, endSec, null),
                         store.queryMobileRollups(startSec, endSec, null),
@@ -3445,7 +3519,9 @@ public final class SubsystemHealthManager {
                         ext.advisorRegistry(),
                         ext.ruleRegistry(),
                         effectiveConfig(ext),
-                        now
+                        now,
+                        store.queryLaneMonthlySeasonalSummaries(SubsystemHealthStore.DEFAULT_SEASONAL_MAX_MONTHS, seasonalZone),
+                        seasonalZone
                 );
             }
         }
@@ -3544,15 +3620,27 @@ public final class SubsystemHealthManager {
         });
     }
 
-    private String resolveLaneUid(String raw, Map<String, List<LaneHourRollup>> rollups) {
+    private String resolveLaneUid(
+            String raw,
+            Map<String, List<LaneHourRollup>> rollups,
+            Map<String, List<LaneMonthSeasonalSummary>> seasonalByLane
+    ) {
         if (raw == null || raw.isBlank()) return null;
         String q = raw.trim();
-        if (rollups.containsKey(q) || laneStates.containsKey(q)) {
+        if (rollups.containsKey(q) || laneStates.containsKey(q)
+                || (seasonalByLane != null && seasonalByLane.containsKey(q))) {
             return q;
         }
         for (Map.Entry<String, List<LaneHourRollup>> e : rollups.entrySet()) {
             if (!e.getValue().isEmpty() && q.equalsIgnoreCase(e.getValue().get(0).laneLabel)) {
                 return e.getKey();
+            }
+        }
+        if (seasonalByLane != null) {
+            for (Map.Entry<String, List<LaneMonthSeasonalSummary>> e : seasonalByLane.entrySet()) {
+                if (!e.getValue().isEmpty() && q.equalsIgnoreCase(e.getValue().get(e.getValue().size() - 1).laneLabel())) {
+                    return e.getKey();
+                }
             }
         }
         for (LiveLaneRuntimeState st : laneStates.values()) {

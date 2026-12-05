@@ -344,7 +344,9 @@ public final class DiagnosticsExtensionManager {
             if (retired != null) {
                 retired.close();
             }
-            logger.info("Reset predictive diagnostics extension to shipped built-in defaults (19 rules, 6 advisors)");
+            logger.info("Reset predictive diagnostics extension to shipped built-in defaults ({} rules, {} advisors)",
+                    SubsystemAssessmentRegistry.BUILTIN_RULE_IDS.size(),
+                    EquipmentDiagnosticAdvisorRegistry.BUILTIN_ADVISOR_IDS.size());
             return getStatus();
         }
     }

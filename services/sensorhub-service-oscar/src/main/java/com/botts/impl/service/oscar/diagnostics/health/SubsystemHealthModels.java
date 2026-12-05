@@ -133,7 +133,7 @@ public final class SubsystemHealthModels {
     }
 
     /**
-     * Complete catalog of 19 OSCAR v4.1.0 Predictive Subsystem Health Diagnostic Trouble Codes (DTCs).
+     * Complete catalog of 20 OSCAR v4.1+ Predictive Subsystem Health Diagnostic Trouble Codes (DTCs).
      */
     public enum DtcCode {
         DIAG_GAMMA_DIURNAL("DIAG-GAMMA-DIURNAL", DiagnosticDomain.SENSORS, Severity.MAINTENANCE, SubsystemType.GAMMA),
@@ -154,7 +154,8 @@ public final class SubsystemHealthModels {
         DIAG_NET_CORRELATED_DROP("DIAG-NET-CORRELATED-DROP", DiagnosticDomain.NETWORK, Severity.MAINTENANCE, SubsystemType.NETWORK),
         DIAG_HOST_STORAGE_THERMAL("DIAG-HOST-STORAGE-THERMAL", DiagnosticDomain.HOST, Severity.MAINTENANCE, SubsystemType.STORAGE),
         DIAG_UPS_POWER_QUALITY("DIAG-UPS-POWER-QUALITY", DiagnosticDomain.HOST, Severity.MAINTENANCE, SubsystemType.UPS),
-        DIAG_CONFIG_OR_REBOOT("DIAG-CONFIG-OR-REBOOT", DiagnosticDomain.SENSORS, Severity.ADVISORY, SubsystemType.GAMMA);
+        DIAG_CONFIG_OR_REBOOT("DIAG-CONFIG-OR-REBOOT", DiagnosticDomain.SENSORS, Severity.ADVISORY, SubsystemType.GAMMA),
+        DIAG_GAMMA_SEASONAL("DIAG-GAMMA-SEASONAL", DiagnosticDomain.SENSORS, Severity.ADVISORY, SubsystemType.GAMMA);
 
         private final String code;
         private final DiagnosticDomain domain;
@@ -354,6 +355,98 @@ public final class SubsystemHealthModels {
             map.put("cameraOfflineSeconds", cameraOfflineSeconds);
             map.put("ocrConfidenceP50", ocrConfidenceP50 != null ? round3(ocrConfidenceP50) : null);
             return map;
+        }
+    }
+
+    /**
+     * Lightweight, immutable monthly seasonal summary (~200 bytes/entry per lane-month) cached per
+     * closed {@code YYYY-MM.ndjson.gz} shard so 10-year (120-month) multi-year seasonal and
+     * Year-over-Year stability diagnostics run in {@code O(1)} RAM without loading raw hourly rollups.
+     */
+    public record LaneMonthSeasonalSummary(
+            String monthKey,
+            int year,
+            int monthOfYear,
+            String laneUid,
+            String laneLabel,
+            String equipmentFamily,
+            String driverModel,
+            String operationalView,
+            int cleanHourCount,
+            Double gammaBgMedian,
+            double[] gammaChannelMedians,
+            int quietHourCount,
+            Double quietGammaBgMedian,
+            Double quietGammaFanoMedian,
+            int peakHourCount,
+            Double peakGammaBgMedian,
+            Double peakGammaFanoMedian,
+            Double peakToQuietDeltaPct,
+            Double gammaFanoMedian,
+            Double worstChannelFanoMedian,
+            Integer worstChannelIndex,
+            int neutronHourCount,
+            Double neutronBgMedian,
+            Double neutronFanoMedian
+    ) {
+        public LaneMonthSeasonalSummary {
+            gammaChannelMedians = gammaChannelMedians != null ? gammaChannelMedians.clone() : null;
+        }
+
+        public LaneMonthSeasonalSummary(
+                String monthKey,
+                int year,
+                int monthOfYear,
+                String laneUid,
+                String laneLabel,
+                int cleanHourCount,
+                Double gammaBgMedian,
+                double[] gammaChannelMedians,
+                int quietHourCount,
+                Double quietGammaBgMedian,
+                Double quietGammaFanoMedian,
+                int peakHourCount,
+                Double peakGammaBgMedian,
+                Double peakGammaFanoMedian,
+                Double peakToQuietDeltaPct,
+                Double gammaFanoMedian,
+                Double worstChannelFanoMedian,
+                Integer worstChannelIndex,
+                int neutronHourCount,
+                Double neutronBgMedian,
+                Double neutronFanoMedian
+        ) {
+            this(
+                    monthKey,
+                    year,
+                    monthOfYear,
+                    laneUid,
+                    laneLabel,
+                    "GENERIC_RPM",
+                    null,
+                    null,
+                    cleanHourCount,
+                    gammaBgMedian,
+                    gammaChannelMedians,
+                    quietHourCount,
+                    quietGammaBgMedian,
+                    quietGammaFanoMedian,
+                    peakHourCount,
+                    peakGammaBgMedian,
+                    peakGammaFanoMedian,
+                    peakToQuietDeltaPct,
+                    gammaFanoMedian,
+                    worstChannelFanoMedian,
+                    worstChannelIndex,
+                    neutronHourCount,
+                    neutronBgMedian,
+                    neutronFanoMedian
+            );
+        }
+
+        @Override
+        public double[] gammaChannelMedians() {
+            return gammaChannelMedians != null ? gammaChannelMedians.clone() : null;
         }
     }
 
