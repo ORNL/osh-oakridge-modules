@@ -290,6 +290,7 @@ public final class SubsystemHealthModels {
         public int speedSampleCount;
         public int speedMissingOrZero;
         public int speedArtifactGt100Count;
+        public int speedAbove8KphCount;
         public Double speedModeKph;
 
         // Tamper & backup-battery survival during AC outage
@@ -447,6 +448,75 @@ public final class SubsystemHealthModels {
         @Override
         public double[] gammaChannelMedians() {
             return gammaChannelMedians != null ? gammaChannelMedians.clone() : null;
+        }
+    }
+
+    /**
+     * Compact, immutable monthly operational analytics summary persisted per closed
+     * {@code YYYY-MM.ndjson.gz} shard inside {@code operational-analytics-cache.v1.json.gz} so
+     * 10-year (120-month) throughput, alarm, SLA uptime, 24x7 shift heatmap, and speed compliance
+     * analytics run in sub-100ms and {@code O(1)} heap memory without hydrating raw hourly shards.
+     */
+    public record LaneMonthOperationalSummary(
+            String monthKey,
+            String laneUid,
+            String laneLabel,
+            String equipmentFamily,
+            int hourCount,
+            int occupancyCount,
+            int gammaAlarmCount,
+            int neutronAlarmCount,
+            int gammaAndNeutronAlarmCount,
+            int ghostOccupancyLt1s,
+            int gammaHighCount,
+            int gammaLowCount,
+            int neutronHighCount,
+            int tamperTransitionCount,
+            long rpmOfflineSeconds,
+            long cameraOfflineSeconds,
+            int rpmDisconnectCount,
+            int cameraDisconnectCount,
+            int speedSampleCount,
+            int speedMissingOrZero,
+            int speedArtifactGt100Count,
+            int speedAbove8KphCount,
+            int speedModalAbove8KphSampleCount,
+            int speedLegacyFallbackAbove8KphCount,
+            int speedExactBucketCount,
+            int speedLegacyFallbackBucketCount,
+            Map<Integer, Integer> speedModeHistogram,
+            int[] dowHourOccupancies,
+            int[] dowHourAlarms
+    ) {
+        public LaneMonthOperationalSummary {
+            if (speedModeHistogram != null && !speedModeHistogram.isEmpty()) {
+                Map<Integer, Integer> copy = new LinkedHashMap<>();
+                for (Map.Entry<Integer, Integer> e : speedModeHistogram.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null
+                            && e.getKey() >= 1 && e.getKey() <= 100 && e.getValue() > 0) {
+                        copy.put(e.getKey(), e.getValue());
+                    }
+                }
+                speedModeHistogram = Collections.unmodifiableMap(copy);
+            } else {
+                speedModeHistogram = Map.of();
+            }
+            dowHourOccupancies = dowHourOccupancies != null && dowHourOccupancies.length == 168
+                    ? dowHourOccupancies.clone()
+                    : new int[168];
+            dowHourAlarms = dowHourAlarms != null && dowHourAlarms.length == 168
+                    ? dowHourAlarms.clone()
+                    : new int[168];
+        }
+
+        @Override
+        public int[] dowHourOccupancies() {
+            return dowHourOccupancies.clone();
+        }
+
+        @Override
+        public int[] dowHourAlarms() {
+            return dowHourAlarms.clone();
         }
     }
 

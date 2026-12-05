@@ -15,11 +15,13 @@
 
 package com.botts.impl.service.oscar.diagnostics;
 
+import com.botts.impl.service.oscar.diagnostics.health.FleetBenchmarkAggregator;
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.ExportPreview;
 import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.ExportRequest;
 import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService;
 import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.HandoffPackageResult;
 import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.PublicKeyInfo;
+import com.botts.impl.service.oscar.diagnostics.health.OperationalAnalyticsEngine;
 import com.botts.impl.service.oscar.diagnostics.health.OperatorAssessmentManager;
 import com.botts.impl.service.oscar.diagnostics.health.OperatorAssessmentModels.OperatorBackfillStatus;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager;
@@ -190,6 +192,40 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             }
             sendJson(resp, HttpServletResponse.SC_OK, healthManager.getNationalSummaryPayload());
             return;
+        }
+
+        // /operational-analytics allows interactive OSCAR users AND svc-fed-* federation service accounts.
+        if ("/operational-analytics".equals(sub)) {
+            if (!OscarServletSecurity.hasAnyRole(hub, req, user, OscarServletSecurity.ROLES_ANY_OSCAR_USER)) {
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Valid OSCAR user or federation role required");
+                return;
+            }
+            if (healthManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
+                return;
+            }
+            try {
+                Instant end = parseOptionalInstantParam(req.getParameter("end"), true);
+                Instant start = parseOptionalInstantParam(req.getParameter("start"), false);
+                int windowDays = OperationalAnalyticsEngine.clampWindowDays(
+                        parseIntParam(req.getParameter("windowDays"), OperationalAnalyticsEngine.DEFAULT_WINDOW_DAYS));
+                String granularity = req.getParameter("granularity");
+                List<String> laneList = new ArrayList<>();
+                laneList.addAll(parseCsvQueryParam(req, "laneUID"));
+                laneList.addAll(parseCsvQueryParam(req, "laneUIDs"));
+                Set<String> laneFilter = new LinkedHashSet<>();
+                for (String uid : laneList) {
+                    if (uid != null && !uid.isBlank() && !"NONE".equalsIgnoreCase(uid.trim())) {
+                        laneFilter.add(uid.trim());
+                    }
+                }
+                sendJson(resp, HttpServletResponse.SC_OK,
+                        healthManager.getOperationalAnalyticsPayload(start, end, windowDays, granularity, laneFilter));
+                return;
+            } catch (IllegalArgumentException | java.time.format.DateTimeParseException badReq) {
+                sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, badReq.getMessage());
+                return;
+            }
         }
 
         // /operator-assessment requires local admin OR authenticated federation service account (svc-fed-*).
@@ -366,6 +402,15 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             return;
         }
 
+        if ("/service-annotations/verifications".equals(sub)) {
+            if (healthManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
+                return;
+            }
+            sendJson(resp, HttpServletResponse.SC_OK, healthManager.getServiceAnnotationVerificationsPayload());
+            return;
+        }
+
         if ("/handoff/public-key".equals(sub)) {
             if (healthManager == null) {
                 sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
@@ -509,6 +554,38 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
                 sendJson(resp, HttpServletResponse.SC_OK, st.toMap());
             } catch (OscarServletSecurity.PayloadTooLargeException tooLarge) {
                 sendJsonError(resp, OscarServletSecurity.SC_PAYLOAD_TOO_LARGE, tooLarge.getMessage());
+            } catch (IllegalArgumentException badReq) {
+                sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, badReq.getMessage());
+            }
+            return;
+        }
+
+        if ("/fleet-benchmark/aggregate".equals(sub)) {
+            if (!OscarServletSecurity.isAdmin(hub, req, user)) {
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Administrator role required");
+                return;
+            }
+            if (!verifyCsrfHeaderOrSameOrigin(req, resp)) {
+                return;
+            }
+            try {
+                JsonObject body = OscarServletSecurity.readBoundedJsonObject(
+                        req, FleetBenchmarkAggregator.MAX_REQUEST_BYTES);
+                if (body == null || !body.has("exports") || !body.get("exports").isJsonArray()) {
+                    sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, "Request body must contain an 'exports' JSON array");
+                    return;
+                }
+                Map<String, Object> benchmark = FleetBenchmarkAggregator.aggregate(
+                        body.getAsJsonArray("exports"), Instant.now());
+                sendJson(resp, HttpServletResponse.SC_OK, benchmark);
+            } catch (OscarServletSecurity.PayloadTooLargeException tooLarge) {
+                sendJsonError(resp, OscarServletSecurity.SC_PAYLOAD_TOO_LARGE, tooLarge.getMessage());
+            } catch (FleetBenchmarkAggregator.PrivacyGateRejectedException privacyErr) {
+                Map<String, Object> err = new LinkedHashMap<>();
+                err.put("error", privacyErr.getMessage());
+                err.put("rejectedExportIndex", privacyErr.exportIndex());
+                err.put("privacyChecklist", privacyErr.privacyChecklist().toMap());
+                sendJson(resp, 422, err);
             } catch (IllegalArgumentException badReq) {
                 sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, badReq.getMessage());
             }

@@ -26,6 +26,7 @@ import com.botts.impl.service.oscar.reports.types.AdjudicationDetailsReport;
 import com.botts.impl.service.oscar.reports.types.AdjudicationReport;
 import com.botts.impl.service.oscar.reports.types.EventReport;
 import com.botts.impl.service.oscar.reports.types.LaneReport;
+import com.botts.impl.service.oscar.reports.types.OperationalAnalyticsReport;
 import com.botts.impl.service.oscar.reports.types.OperatorAssessmentReport;
 import com.botts.impl.service.oscar.reports.types.RDSReport;
 import com.botts.impl.service.oscar.reports.types.Report;
@@ -303,6 +304,8 @@ public class RequestReportControl extends AbstractControlInterface<OSCARSystem> 
             return out -> new SubsystemHealthReport(out, start, end, laneUIDs, format, module);
         } else if (type == ReportCmdType.OPERATOR_ASSESSMENT) {
             return out -> new OperatorAssessmentReport(out, start, end, laneUIDs, format, module);
+        } else if (type == ReportCmdType.OPERATIONAL_ANALYTICS) {
+            return out -> new OperationalAnalyticsReport(out, start, end, laneUIDs, format, module);
         }
         return null;
     }

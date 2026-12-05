@@ -298,6 +298,7 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertTrue(csv.contains("DIAG-GAMMA-DIURNAL"));
         assertTrue(csv.contains("LANE_SUMMARY"));
         assertTrue(csv.contains("SERVICE_ANNOTATION"));
+        assertTrue(csv.contains("POST_MAINTENANCE_VERIFICATION"));
 
         // 3. JSON
         ByteArrayOutputStream jsonOut = new ByteArrayOutputStream();
@@ -306,8 +307,9 @@ public class SubsystemHealthApiReportAndPrivacyTest {
         assertEquals("SUBSYSTEM_HEALTH", reportJson.get("reportType").getAsString());
         assertTrue(reportJson.getAsJsonArray("indicators").size() >= 1);
         assertTrue(reportJson.getAsJsonArray("laneSummaries").size() >= 1);
+        assertTrue(reportJson.has("postMaintenanceVerifications"));
 
-        // 4. XLSX (valid OpenXML zip with 5 worksheets)
+        // 4. XLSX (valid OpenXML zip with 6 worksheets including Post-Maintenance Verification)
         ByteArrayOutputStream xlsxOut = new ByteArrayOutputStream();
         new SubsystemHealthReport(xlsxOut, start, now, null, ReportFormat.XLSX, null, mgr).generate();
         int sheetCount = 0;
@@ -319,7 +321,7 @@ public class SubsystemHealthApiReportAndPrivacyTest {
                 }
             }
         }
-        assertEquals(5, sheetCount);
+        assertEquals(6, sheetCount);
     }
 
     @Test

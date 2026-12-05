@@ -40,7 +40,12 @@ public enum ReportCmdType {
     OPERATOR_ASSESSMENT_PDF,
     OPERATOR_ASSESSMENT_CSV,
     OPERATOR_ASSESSMENT_JSON,
-    OPERATOR_ASSESSMENT_XLSX;
+    OPERATOR_ASSESSMENT_XLSX,
+    OPERATIONAL_ANALYTICS,
+    OPERATIONAL_ANALYTICS_PDF,
+    OPERATIONAL_ANALYTICS_CSV,
+    OPERATIONAL_ANALYTICS_JSON,
+    OPERATIONAL_ANALYTICS_XLSX;
 
     public boolean isAdjudicationDetails() {
         return baseType() == ADJUDICATION_DETAILS;
@@ -56,6 +61,10 @@ public enum ReportCmdType {
 
     public boolean isOperatorAssessment() {
         return baseType() == OPERATOR_ASSESSMENT;
+    }
+
+    public boolean isOperationalAnalytics() {
+        return baseType() == OPERATIONAL_ANALYTICS;
     }
 
     public ReportCmdType baseType() {
@@ -84,6 +93,11 @@ public enum ReportCmdType {
                  OPERATOR_ASSESSMENT_CSV,
                  OPERATOR_ASSESSMENT_JSON,
                  OPERATOR_ASSESSMENT_XLSX -> OPERATOR_ASSESSMENT;
+            case OPERATIONAL_ANALYTICS,
+                 OPERATIONAL_ANALYTICS_PDF,
+                 OPERATIONAL_ANALYTICS_CSV,
+                 OPERATIONAL_ANALYTICS_JSON,
+                 OPERATIONAL_ANALYTICS_XLSX -> OPERATIONAL_ANALYTICS;
         };
     }
 
