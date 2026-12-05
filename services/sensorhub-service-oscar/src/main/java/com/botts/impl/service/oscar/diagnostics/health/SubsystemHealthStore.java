@@ -19,6 +19,7 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Bac
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneMonthOperationalSummary;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneMonthSeasonalSummary;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
@@ -106,15 +107,19 @@ public final class SubsystemHealthStore {
     public static final String ANNOTATIONS_FILE_NAME = "annotations.v1.json";
     public static final String BACKFILL_STATE_FILE_NAME = "backfill-state.v1.json";
     public static final String SEASONAL_CACHE_FILE_NAME = "seasonal-summary-cache.v1.json.gz";
+    public static final String OPERATIONAL_CACHE_FILE_NAME = "operational-analytics-cache.v1.json.gz";
     public static final String SHARD_EXT = ".ndjson.gz";
     public static final int MAX_ANNOTATIONS = 5_000;
     public static final int MAX_INDICATORS = 2_000;
     public static final long MAX_STATE_FILE_BYTES = 8L * 1024L * 1024L;
     public static final long MAX_SEASONAL_CACHE_FILE_BYTES = 16L * 1024L * 1024L;
     private static final long MAX_SEASONAL_CACHE_DECOMPRESSED_BYTES = 64L * 1024L * 1024L;
+    public static final long MAX_OPERATIONAL_CACHE_FILE_BYTES = 16L * 1024L * 1024L;
+    private static final long MAX_OPERATIONAL_CACHE_DECOMPRESSED_BYTES = 64L * 1024L * 1024L;
     public static final int DEFAULT_SEASONAL_MAX_MONTHS = 120;
     static final int MAX_CACHED_COLD_LANE_MONTHS = 4;
     static final int MAX_CACHED_SEASONAL_MONTHS = 240;
+    static final int MAX_CACHED_OPERATIONAL_MONTHS = 240;
 
     private static final DateTimeFormatter SHARD_MONTH_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM", Locale.ROOT).withZone(ZoneOffset.UTC);
@@ -176,6 +181,30 @@ public final class SubsystemHealthStore {
         Map<String, LaneMonthSeasonalSummary> byLaneUid;
     }
 
+    private record CachedOperationalMonth(
+            long fileSize,
+            long lastModifiedMillis,
+            Map<String, LaneMonthOperationalSummary> byLaneUid
+    ) {}
+
+    private record OperationalMonthLookupResult(
+            Map<String, LaneMonthOperationalSummary> summaries,
+            boolean cacheMutated
+    ) {}
+
+    private static final class PersistedOperationalCacheFile {
+        int schemaVersion = STATE_SCHEMA_VERSION;
+        String updatedAt;
+        List<PersistedOperationalCacheEntry> entries = new ArrayList<>();
+    }
+
+    private static final class PersistedOperationalCacheEntry {
+        String monthKey;
+        long fileSize;
+        long lastModifiedMillis;
+        Map<String, LaneMonthOperationalSummary> byLaneUid;
+    }
+
     private static Set<String> collectFieldsByType(Class<?> clazz, boolean floatingOnly) {
         Set<String> names = new HashSet<>();
         for (Field f : clazz.getDeclaredFields()) {
@@ -226,6 +255,7 @@ public final class SubsystemHealthStore {
     private final Path annotationsFile;
     private final Path backfillStateFile;
     private final Path seasonalCacheFile;
+    private final Path operationalCacheFile;
     private final int hotRingDays;
     private final Clock clock;
     private final Logger logger;
@@ -234,6 +264,7 @@ public final class SubsystemHealthStore {
     private final Object indicatorIoLock = new Object();
     private final Object annotationIoLock = new Object();
     private final Object seasonalCacheIoLock = new Object();
+    private final Object operationalCacheIoLock = new Object();
     private final Object coldCacheLock = new Object();
     private final Map<String, CachedColdLaneMonth> coldLaneMonthCache =
             new LinkedHashMap<>(8, 0.75f, true) {
@@ -250,9 +281,19 @@ public final class SubsystemHealthStore {
                     return size() > MAX_CACHED_SEASONAL_MONTHS;
                 }
             };
+    private final Object operationalCacheLock = new Object();
+    private final Map<String, CachedOperationalMonth> operationalMonthCache =
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedOperationalMonth> eldest) {
+                    return size() > MAX_CACHED_OPERATIONAL_MONTHS;
+                }
+            };
     private long coldLaneDiskReadCount = 0L;
     private long seasonalMonthDiskReadCount = 0L;
     private long seasonalCacheDiskWriteCount = 0L;
+    private long operationalMonthDiskReadCount = 0L;
+    private long operationalCacheDiskWriteCount = 0L;
     private long indicatorsDiskWriteCount = 0L;
     private long annotationsDiskWriteCount = 0L;
 
@@ -287,11 +328,13 @@ public final class SubsystemHealthStore {
         this.annotationsFile = rootDir.resolve(ANNOTATIONS_FILE_NAME);
         this.backfillStateFile = rootDir.resolve(BACKFILL_STATE_FILE_NAME);
         this.seasonalCacheFile = rootDir.resolve(SEASONAL_CACHE_FILE_NAME);
+        this.operationalCacheFile = rootDir.resolve(OPERATIONAL_CACHE_FILE_NAME);
 
         if (Files.isDirectory(rootDir, LinkOption.NOFOLLOW_LINKS)) {
             cleanupAbandonedPartials();
             loadHotStateFromDisk();
             loadSeasonalCacheFromDisk();
+            loadOperationalCacheFromDisk();
         }
     }
 
@@ -325,6 +368,10 @@ public final class SubsystemHealthStore {
 
     public Path seasonalCacheFile() {
         return seasonalCacheFile;
+    }
+
+    public Path operationalCacheFile() {
+        return operationalCacheFile;
     }
 
     public int hotRingDays() {
@@ -551,6 +598,115 @@ public final class SubsystemHealthStore {
 
     private static boolean isNullOrFinite(Double v) {
         return v == null || Double.isFinite(v);
+    }
+
+    private void loadOperationalCacheFromDisk() {
+        if (Files.isSymbolicLink(operationalCacheFile)
+                || !Files.isRegularFile(operationalCacheFile, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try {
+            long compressedSize = Files.size(operationalCacheFile);
+            if (compressedSize <= 0L || compressedSize > MAX_OPERATIONAL_CACHE_FILE_BYTES) {
+                logger.warn("Ignoring operational analytics cache {} with invalid size {} bytes",
+                        operationalCacheFile, compressedSize);
+                return;
+            }
+            PersistedOperationalCacheFile parsed;
+            try (InputStream fileIn = Files.newInputStream(operationalCacheFile, LinkOption.NOFOLLOW_LINKS);
+                 InputStream gzIn = new GZIPInputStream(new BufferedInputStream(fileIn, 32_768));
+                 InputStream boundedIn = new BoundedInputStream(gzIn, MAX_OPERATIONAL_CACHE_DECOMPRESSED_BYTES);
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(boundedIn, StandardCharsets.UTF_8))) {
+                parsed = GSON.fromJson(reader, PersistedOperationalCacheFile.class);
+            }
+            if (parsed == null || parsed.schemaVersion != STATE_SCHEMA_VERSION || parsed.entries == null) {
+                return;
+            }
+            int total = parsed.entries.size();
+            int startIdx = Math.max(0, total - MAX_CACHED_OPERATIONAL_MONTHS);
+            synchronized (operationalCacheLock) {
+                operationalMonthCache.clear();
+                for (int i = startIdx; i < total; i++) {
+                    PersistedOperationalCacheEntry entry = parsed.entries.get(i);
+                    if (entry == null
+                            || entry.monthKey == null || !SHARD_KEY_PATTERN.matcher(entry.monthKey).matches()
+                            || entry.fileSize < 0L || entry.lastModifiedMillis < 0L
+                            || entry.byLaneUid == null) {
+                        continue;
+                    }
+                    Map<String, LaneMonthOperationalSummary> sanitized = sanitizeCachedOperationalMonthSummaries(
+                            entry.monthKey, entry.byLaneUid);
+                    if (sanitized == null) {
+                        continue;
+                    }
+                    operationalMonthCache.put(
+                            entry.monthKey,
+                            new CachedOperationalMonth(entry.fileSize, entry.lastModifiedMillis, sanitized)
+                    );
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("Ignoring unreadable operational analytics cache {}: {}", operationalCacheFile, e.getMessage());
+        }
+    }
+
+    private static Map<String, LaneMonthOperationalSummary> sanitizeCachedOperationalMonthSummaries(
+            String expectedMonthKey,
+            Map<String, LaneMonthOperationalSummary> raw
+    ) {
+        if (raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, LaneMonthOperationalSummary> out = new LinkedHashMap<>(raw.size());
+        for (Map.Entry<String, LaneMonthOperationalSummary> e : raw.entrySet()) {
+            String laneUid = e.getKey();
+            LaneMonthOperationalSummary s = e.getValue();
+            if (laneUid == null || laneUid.isBlank() || s == null) {
+                return null;
+            }
+            if (!expectedMonthKey.equals(s.monthKey()) || !laneUid.equals(s.laneUid())) {
+                return null;
+            }
+            if (s.hourCount() < 0 || s.occupancyCount() < 0 || s.gammaAlarmCount() < 0
+                    || s.neutronAlarmCount() < 0 || s.gammaAndNeutronAlarmCount() < 0
+                    || s.rpmOfflineSeconds() < 0L || s.cameraOfflineSeconds() < 0L
+                    || s.speedSampleCount() < 0 || s.speedAbove8KphCount() < 0) {
+                return null;
+            }
+            // Reconstruct via canonical constructor so speedModeHistogram and 168-element arrays are defensively normalized.
+            out.put(laneUid, new LaneMonthOperationalSummary(
+                    s.monthKey(),
+                    s.laneUid(),
+                    s.laneLabel(),
+                    s.equipmentFamily(),
+                    s.hourCount(),
+                    s.occupancyCount(),
+                    s.gammaAlarmCount(),
+                    s.neutronAlarmCount(),
+                    s.gammaAndNeutronAlarmCount(),
+                    s.ghostOccupancyLt1s(),
+                    s.gammaHighCount(),
+                    s.gammaLowCount(),
+                    s.neutronHighCount(),
+                    s.tamperTransitionCount(),
+                    s.rpmOfflineSeconds(),
+                    s.cameraOfflineSeconds(),
+                    s.rpmDisconnectCount(),
+                    s.cameraDisconnectCount(),
+                    s.speedSampleCount(),
+                    s.speedMissingOrZero(),
+                    s.speedArtifactGt100Count(),
+                    s.speedAbove8KphCount(),
+                    s.speedModalAbove8KphSampleCount(),
+                    s.speedLegacyFallbackAbove8KphCount(),
+                    s.speedExactBucketCount(),
+                    s.speedLegacyFallbackBucketCount(),
+                    s.speedModeHistogram(),
+                    s.dowHourOccupancies(),
+                    s.dowHourAlarms()
+            ));
+        }
+        return java.util.Collections.unmodifiableMap(out);
     }
 
     public void upsertLaneRollup(LaneHourRollup rollup) {
@@ -992,9 +1148,15 @@ public final class SubsystemHealthStore {
             out.speedSampleCount = secondary.speedSampleCount;
             out.speedMissingOrZero = secondary.speedMissingOrZero;
             out.speedArtifactGt100Count = secondary.speedArtifactGt100Count;
+            out.speedAbove8KphCount = secondary.speedAbove8KphCount;
             out.speedModeKph = secondary.speedModeKph;
-        } else if (out.speedModeKph == null && secondary.speedModeKph != null) {
-            out.speedModeKph = secondary.speedModeKph;
+        } else {
+            if (out.speedModeKph == null && secondary.speedModeKph != null) {
+                out.speedModeKph = secondary.speedModeKph;
+            }
+            if (out.speedAbove8KphCount == 0 && secondary.speedAbove8KphCount > 0) {
+                out.speedAbove8KphCount = Math.min(out.speedSampleCount, secondary.speedAbove8KphCount);
+            }
         }
         if (out.tamperTransitionCount == 0 && out.tamperActiveSeconds == 0) {
             out.tamperTransitionCount = secondary.tamperTransitionCount;
@@ -1155,6 +1317,7 @@ public final class SubsystemHealthStore {
         c.speedSampleCount = s.speedSampleCount;
         c.speedMissingOrZero = s.speedMissingOrZero;
         c.speedArtifactGt100Count = s.speedArtifactGt100Count;
+        c.speedAbove8KphCount = s.speedAbove8KphCount;
         c.speedModeKph = s.speedModeKph;
         c.tamperTransitionCount = s.tamperTransitionCount;
         c.tamperActiveSeconds = s.tamperActiveSeconds;
@@ -1494,6 +1657,213 @@ public final class SubsystemHealthStore {
         return SeasonalAnalysisEngine.summarizeLaneMonth(monthKey, grouped, zone);
     }
 
+    /**
+     * Queries compact monthly operational analytics summaries across {@code [startYm, endYm]} (inclusive,
+     * capped at 240 calendar months), serving closed months from the persisted
+     * {@code operational-analytics-cache.v1.json.gz} cache validated by {@code (fileSize, lastModifiedMillis)}
+     * and computing the current open UTC month (or any dirty unflushed month) live from hot RAM + shard.
+     */
+    public Map<String, Map<String, LaneMonthOperationalSummary>> queryLaneMonthlyOperationalSummaries(
+            YearMonth startYm,
+            YearMonth endYm
+    ) {
+        String currentUtcMonth = monthKey(clock.instant().getEpochSecond());
+        String startKey = startYm != null ? startYm.toString() : null;
+        String endKey = endYm != null ? endYm.toString() : null;
+
+        java.util.TreeSet<String> onDiskMonths = new java.util.TreeSet<>();
+        boolean listedDiskDir = false;
+        if (Files.isDirectory(lanesRollupDir, LinkOption.NOFOLLOW_LINKS)) {
+            try (Stream<Path> files = Files.list(lanesRollupDir)) {
+                files.forEach(p -> {
+                    if (Files.isSymbolicLink(p) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                        return;
+                    }
+                    String name = p.getFileName().toString();
+                    if (name.endsWith(SHARD_EXT)) {
+                        String key = name.substring(0, name.length() - SHARD_EXT.length());
+                        if (SHARD_KEY_PATTERN.matcher(key).matches()) {
+                            onDiskMonths.add(key);
+                        }
+                    }
+                });
+                listedDiskDir = true;
+            } catch (IOException ignored) {
+            }
+        } else if (!Files.exists(lanesRollupDir, LinkOption.NOFOLLOW_LINKS)) {
+            listedDiskDir = true;
+        }
+
+        boolean cacheChanged = false;
+        if (listedDiskDir) {
+            synchronized (operationalCacheLock) {
+                if (operationalMonthCache.keySet().removeIf(k -> !onDiskMonths.contains(k))) {
+                    cacheChanged = true;
+                }
+            }
+        }
+
+        java.util.TreeSet<String> discoveredMonths = new java.util.TreeSet<>(onDiskMonths);
+        Set<String> dirtySnapshot;
+        lock.readLock().lock();
+        try {
+            dirtySnapshot = new HashSet<>(dirtyLaneMonths);
+            for (TreeMap<Long, LaneHourRollup> series : hotLaneRollups.values()) {
+                for (Long epochSec : series.keySet()) {
+                    discoveredMonths.add(monthKey(epochSec));
+                }
+            }
+        } finally {
+            lock.readLock().unlock();
+        }
+
+        List<String> selectedMonths = new ArrayList<>();
+        for (String m : discoveredMonths) {
+            if (startKey != null && m.compareTo(startKey) < 0) {
+                continue;
+            }
+            if (endKey != null && m.compareTo(endKey) > 0) {
+                continue;
+            }
+            selectedMonths.add(m);
+        }
+        if (selectedMonths.size() > MAX_CACHED_OPERATIONAL_MONTHS) {
+            selectedMonths = selectedMonths.subList(
+                    selectedMonths.size() - MAX_CACHED_OPERATIONAL_MONTHS, selectedMonths.size());
+        }
+
+        if (selectedMonths.isEmpty()) {
+            if (cacheChanged) {
+                persistOperationalCacheBestEffort();
+            }
+            return Map.of();
+        }
+
+        Map<String, Map<String, LaneMonthOperationalSummary>> byMonth = new LinkedHashMap<>(selectedMonths.size());
+        for (String monthKey : selectedMonths) {
+            boolean isLiveOrDirty = monthKey.compareTo(currentUtcMonth) >= 0 || dirtySnapshot.contains(monthKey);
+            Map<String, LaneMonthOperationalSummary> monthSummaries;
+            if (isLiveOrDirty) {
+                monthSummaries = computeLiveLaneMonthOperationalSummaries(monthKey);
+            } else {
+                OperationalMonthLookupResult lookup = readOrCacheClosedLaneMonthOperationalSummaries(monthKey);
+                monthSummaries = lookup.summaries();
+                if (lookup.cacheMutated()) {
+                    cacheChanged = true;
+                }
+            }
+            if (!monthSummaries.isEmpty()) {
+                byMonth.put(monthKey, monthSummaries);
+            }
+        }
+
+        if (cacheChanged) {
+            persistOperationalCacheBestEffort();
+        }
+        return java.util.Collections.unmodifiableMap(byMonth);
+    }
+
+    private OperationalMonthLookupResult readOrCacheClosedLaneMonthOperationalSummaries(String monthKey) {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            return new OperationalMonthLookupResult(Map.of(), false);
+        }
+        Path shardFile = lanesRollupDir.resolve(monthKey + SHARD_EXT);
+        BasicFileAttributes attrs = readRegularFileAttributes(shardFile);
+        if (attrs == null) {
+            boolean removed;
+            synchronized (operationalCacheLock) {
+                removed = operationalMonthCache.remove(monthKey) != null;
+            }
+            return new OperationalMonthLookupResult(Map.of(), removed);
+        }
+        long size = attrs.size();
+        long mtime = attrs.lastModifiedTime().toMillis();
+        synchronized (operationalCacheLock) {
+            CachedOperationalMonth cached = operationalMonthCache.get(monthKey);
+            if (cached != null && cached.fileSize() == size && cached.lastModifiedMillis() == mtime) {
+                return new OperationalMonthLookupResult(cached.byLaneUid(), false);
+            }
+        }
+
+        List<LaneHourRollup> rows = readShard(lanesRollupDir, monthKey, LaneHourRollup.class, null);
+        Map<String, List<LaneHourRollup>> grouped = new LinkedHashMap<>();
+        for (LaneHourRollup r : rows) {
+            if (r != null && r.laneUid != null && !r.laneUid.isBlank()) {
+                grouped.computeIfAbsent(r.laneUid, k -> new ArrayList<>()).add(r);
+            }
+        }
+        Map<String, LaneMonthOperationalSummary> summaries =
+                OperationalAnalyticsEngine.summarizeLaneMonth(monthKey, grouped);
+
+        synchronized (operationalCacheLock) {
+            operationalMonthDiskReadCount++;
+            operationalMonthCache.put(monthKey, new CachedOperationalMonth(size, mtime, summaries));
+        }
+        return new OperationalMonthLookupResult(summaries, true);
+    }
+
+    private void persistOperationalCacheBestEffort() {
+        synchronized (operationalCacheIoLock) {
+            PersistedOperationalCacheFile payload = new PersistedOperationalCacheFile();
+            payload.schemaVersion = STATE_SCHEMA_VERSION;
+            payload.updatedAt = clock.instant().toString();
+            synchronized (operationalCacheLock) {
+                for (Map.Entry<String, CachedOperationalMonth> e : operationalMonthCache.entrySet()) {
+                    String mKey = e.getKey();
+                    CachedOperationalMonth v = e.getValue();
+                    if (mKey == null || v == null) {
+                        continue;
+                    }
+                    PersistedOperationalCacheEntry entry = new PersistedOperationalCacheEntry();
+                    entry.monthKey = mKey;
+                    entry.fileSize = v.fileSize();
+                    entry.lastModifiedMillis = v.lastModifiedMillis();
+                    entry.byLaneUid = v.byLaneUid();
+                    payload.entries.add(entry);
+                }
+            }
+            try {
+                writeGzipJsonAtomically(operationalCacheFile, payload, MAX_OPERATIONAL_CACHE_FILE_BYTES);
+                operationalCacheDiskWriteCount++;
+            } catch (IOException e) {
+                logger.warn("Unable to persist operational analytics cache {}: {}", operationalCacheFile, e.getMessage());
+            }
+        }
+    }
+
+    private Map<String, LaneMonthOperationalSummary> computeLiveLaneMonthOperationalSummaries(String monthKey) {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            return Map.of();
+        }
+        Map<String, TreeMap<Long, LaneHourRollup>> merged = new LinkedHashMap<>();
+        for (LaneHourRollup r : readShard(lanesRollupDir, monthKey, LaneHourRollup.class, null)) {
+            if (r != null && r.laneUid != null && !r.laneUid.isBlank()) {
+                merged.computeIfAbsent(r.laneUid, k -> new TreeMap<>()).put(r.bucketHourEpochSec, r);
+            }
+        }
+        lock.readLock().lock();
+        try {
+            for (Map.Entry<String, TreeMap<Long, LaneHourRollup>> e : hotLaneRollups.entrySet()) {
+                String uid = e.getKey();
+                for (LaneHourRollup r : e.getValue().values()) {
+                    if (r != null && monthKey.equals(monthKey(r.bucketHourEpochSec))) {
+                        merged.computeIfAbsent(uid, k -> new TreeMap<>()).put(r.bucketHourEpochSec, r);
+                    }
+                }
+            }
+        } finally {
+            lock.readLock().unlock();
+        }
+        if (merged.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, List<LaneHourRollup>> grouped = new LinkedHashMap<>(merged.size());
+        for (Map.Entry<String, TreeMap<Long, LaneHourRollup>> e : merged.entrySet()) {
+            grouped.put(e.getKey(), new ArrayList<>(e.getValue().values()));
+        }
+        return OperationalAnalyticsEngine.summarizeLaneMonth(monthKey, grouped);
+    }
+
     public Map<String, List<MobileHourRollup>> queryMobileRollups(long startEpochSec, long endEpochSec, String deviceUidFilter) {
         lock.readLock().lock();
         Map<String, TreeMap<Long, MobileHourRollup>> result = new LinkedHashMap<>();
@@ -1738,6 +2108,18 @@ public final class SubsystemHealthStore {
     long seasonalCacheDiskWriteCount() {
         synchronized (seasonalCacheIoLock) {
             return seasonalCacheDiskWriteCount;
+        }
+    }
+
+    long operationalMonthDiskReadCount() {
+        synchronized (operationalCacheLock) {
+            return operationalMonthDiskReadCount;
+        }
+    }
+
+    long operationalCacheDiskWriteCount() {
+        synchronized (operationalCacheIoLock) {
+            return operationalCacheDiskWriteCount;
         }
     }
 
@@ -2003,6 +2385,9 @@ public final class SubsystemHealthStore {
                 }
                 synchronized (seasonalCacheLock) {
                     seasonalMonthCache.keySet().removeIf(k -> monthKey.equals(k.monthKey()));
+                }
+                synchronized (operationalCacheLock) {
+                    operationalMonthCache.remove(monthKey);
                 }
             }
         } finally {
