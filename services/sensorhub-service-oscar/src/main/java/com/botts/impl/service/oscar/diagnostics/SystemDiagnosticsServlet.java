@@ -20,6 +20,8 @@ import com.botts.impl.service.oscar.diagnostics.health.FleetReliabilityExporter.
 import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService;
 import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.HandoffPackageResult;
 import com.botts.impl.service.oscar.diagnostics.health.MaintenanceHandoffService.PublicKeyInfo;
+import com.botts.impl.service.oscar.diagnostics.health.OperatorAssessmentManager;
+import com.botts.impl.service.oscar.diagnostics.health.OperatorAssessmentModels.OperatorBackfillStatus;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.AcknowledgeResult;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthManager.BatchAcknowledgeResult;
@@ -45,17 +47,23 @@ import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Authenticated diagnostics servlet mounted at {@code /sensorhub/oscar/diagnostics/*}.
@@ -95,33 +103,35 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
     private final GatewayTlsCertInspector tlsInspector;
     private final UpsStatusInspector upsInspector;
     private final SubsystemHealthManager healthManager;
+    private final OperatorAssessmentManager operatorAssessmentManager;
     private final Logger logger;
 
     public SystemDiagnosticsServlet(Logger logger) {
-        this(null, new GatewayTlsCertInspector(), new UpsStatusInspector(), null, logger);
+        this(null, new GatewayTlsCertInspector(), new UpsStatusInspector(), null, null, logger);
     }
 
     public SystemDiagnosticsServlet(ISensorHub hub, Logger logger) {
-        this(hub, new GatewayTlsCertInspector(), new UpsStatusInspector(), null, logger);
+        this(hub, new GatewayTlsCertInspector(), new UpsStatusInspector(), null, null, logger);
     }
 
     public SystemDiagnosticsServlet(ISensorHub hub, SubsystemHealthManager healthManager, Logger logger) {
-        this(hub, new GatewayTlsCertInspector(), new UpsStatusInspector(), healthManager, logger);
+        this(hub, new GatewayTlsCertInspector(), new UpsStatusInspector(), healthManager,
+                healthManager != null ? healthManager.getOperatorAssessmentManager() : null, logger);
     }
 
     public SystemDiagnosticsServlet(GatewayTlsCertInspector tlsInspector, Logger logger) {
-        this(null, tlsInspector, new UpsStatusInspector(), null, logger);
+        this(null, tlsInspector, new UpsStatusInspector(), null, null, logger);
     }
 
     public SystemDiagnosticsServlet(ISensorHub hub, GatewayTlsCertInspector tlsInspector, Logger logger) {
-        this(hub, tlsInspector, new UpsStatusInspector(), null, logger);
+        this(hub, tlsInspector, new UpsStatusInspector(), null, null, logger);
     }
 
     public SystemDiagnosticsServlet(
             GatewayTlsCertInspector tlsInspector,
             UpsStatusInspector upsInspector,
             Logger logger) {
-        this(null, tlsInspector, upsInspector, null, logger);
+        this(null, tlsInspector, upsInspector, null, null, logger);
     }
 
     public SystemDiagnosticsServlet(
@@ -129,7 +139,7 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             GatewayTlsCertInspector tlsInspector,
             UpsStatusInspector upsInspector,
             Logger logger) {
-        this(hub, tlsInspector, upsInspector, null, logger);
+        this(hub, tlsInspector, upsInspector, null, null, logger);
     }
 
     public SystemDiagnosticsServlet(
@@ -138,10 +148,24 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             UpsStatusInspector upsInspector,
             SubsystemHealthManager healthManager,
             Logger logger) {
+        this(hub, tlsInspector, upsInspector, healthManager,
+                healthManager != null ? healthManager.getOperatorAssessmentManager() : null, logger);
+    }
+
+    public SystemDiagnosticsServlet(
+            ISensorHub hub,
+            GatewayTlsCertInspector tlsInspector,
+            UpsStatusInspector upsInspector,
+            SubsystemHealthManager healthManager,
+            OperatorAssessmentManager operatorAssessmentManager,
+            Logger logger) {
         this.hub = hub;
         this.tlsInspector = Objects.requireNonNull(tlsInspector, "tlsInspector");
         this.upsInspector = Objects.requireNonNull(upsInspector, "upsInspector");
         this.healthManager = healthManager;
+        this.operatorAssessmentManager = operatorAssessmentManager != null
+                ? operatorAssessmentManager
+                : (healthManager != null ? healthManager.getOperatorAssessmentManager() : null);
         this.logger = logger;
     }
 
@@ -166,6 +190,56 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             }
             sendJson(resp, HttpServletResponse.SC_OK, healthManager.getNationalSummaryPayload());
             return;
+        }
+
+        // /operator-assessment requires local admin OR authenticated federation service account (svc-fed-*).
+        if ("/operator-assessment".equals(sub)) {
+            boolean allowed = OscarServletSecurity.isAdmin(hub, req, user)
+                    || (OscarServletSecurity.isFederationServiceAccount(user)
+                        && OscarServletSecurity.hasAnyRole(hub, req, user, OscarServletSecurity.ROLES_ANY_OSCAR_USER));
+            if (!allowed) {
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN,
+                        "Administrator or authenticated federation service role required");
+                return;
+            }
+            if (operatorAssessmentManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+                        "Operator assessment diagnostics unavailable");
+                return;
+            }
+            try {
+                Instant end = parseOptionalInstantParam(req.getParameter("end"), true);
+                Instant start = parseOptionalInstantParam(req.getParameter("start"), false);
+                if (end == null) {
+                    end = Instant.now();
+                }
+                if (start == null) {
+                    int windowDays = Math.max(1, Math.min(3650, parseIntParam(req.getParameter("windowDays"), 30)));
+                    start = end.minus(Duration.ofDays(windowDays));
+                }
+                if (start.isAfter(end)) {
+                    sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, "start must not be after end");
+                    return;
+                }
+                List<String> laneList = new ArrayList<>();
+                laneList.addAll(parseCsvQueryParam(req, "laneUID"));
+                laneList.addAll(parseCsvQueryParam(req, "laneUIDs"));
+                Set<String> laneFilter = new LinkedHashSet<>();
+                for (String uid : laneList) {
+                    if (uid != null && !uid.isBlank() && !"NONE".equalsIgnoreCase(uid.trim())) {
+                        laneFilter.add(uid.trim());
+                    }
+                }
+                String includeBatchesRaw = req.getParameter("includeBatches");
+                boolean includeBatches = includeBatchesRaw == null || !"false".equalsIgnoreCase(includeBatchesRaw.trim());
+                sendJson(resp, HttpServletResponse.SC_OK,
+                        operatorAssessmentManager.buildAssessment(start, end, laneFilter, includeBatches));
+                return;
+            } catch (java.time.format.DateTimeParseException badDate) {
+                sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST,
+                        "Invalid timestamp parameter: " + badDate.getMessage());
+                return;
+            }
         }
 
         if (!OscarServletSecurity.hasValidInteractiveUserRole(hub, req, user)) {
@@ -407,6 +481,40 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             return;
         }
         String sub = normalizeSubpath(req);
+
+        if ("/operator-assessment/backfill".equals(sub)) {
+            if (!OscarServletSecurity.isAdmin(hub, req, user)) {
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, "Administrator role required");
+                return;
+            }
+            if (!verifyCsrfHeaderOrSameOrigin(req, resp)) {
+                return;
+            }
+            if (operatorAssessmentManager == null) {
+                sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+                        "Operator assessment diagnostics unavailable");
+                return;
+            }
+            try {
+                JsonObject body = OscarServletSecurity.readBoundedJsonObject(req);
+                String action = getStringOrNull(body, "action");
+                boolean rebuild = getBoolean(body, "rebuild", false)
+                        || (action != null && "rebuild".equalsIgnoreCase(action.trim()));
+                OperatorBackfillStatus st;
+                if (action != null && "status".equalsIgnoreCase(action.trim())) {
+                    st = operatorAssessmentManager.getBackfillStatus();
+                } else {
+                    st = operatorAssessmentManager.startBackfill(rebuild);
+                }
+                sendJson(resp, HttpServletResponse.SC_OK, st.toMap());
+            } catch (OscarServletSecurity.PayloadTooLargeException tooLarge) {
+                sendJsonError(resp, OscarServletSecurity.SC_PAYLOAD_TOO_LARGE, tooLarge.getMessage());
+            } catch (IllegalArgumentException badReq) {
+                sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, badReq.getMessage());
+            }
+            return;
+        }
+
         if (healthManager == null) {
             sendJsonError(resp, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Subsystem health diagnostics unavailable");
             return;
@@ -605,6 +713,46 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
         } catch (NumberFormatException ignored) {
             return defaultVal;
         }
+    }
+
+    private static Instant parseOptionalInstantParam(String raw, boolean endOfDayIfDateOnly) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() == 10 && trimmed.charAt(4) == '-' && trimmed.charAt(7) == '-') {
+            LocalDate date = LocalDate.parse(trimmed);
+            return endOfDayIfDateOnly
+                    ? date.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().minusNanos(1)
+                    : date.atStartOfDay(ZoneOffset.UTC).toInstant();
+        }
+        return OffsetDateTime.parse(trimmed).toInstant();
+    }
+
+    private static boolean verifyCsrfHeaderOrSameOrigin(HttpServletRequest req, HttpServletResponse resp)
+            throws IOException {
+        String xrw = req.getHeader("X-Requested-With");
+        if (xrw != null && !xrw.isBlank()) {
+            return true;
+        }
+        String origin = req.getHeader("Origin");
+        if (origin != null && !origin.isBlank()) {
+            try {
+                URI originUri = URI.create(origin);
+                String hostHeader = req.getHeader("X-Forwarded-Host");
+                if (hostHeader == null || hostHeader.isBlank()) {
+                    hostHeader = req.getHeader("Host");
+                }
+                if (hostHeader != null && originUri.getAuthority() != null
+                        && hostHeader.trim().equalsIgnoreCase(originUri.getAuthority().trim())) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN,
+                "Missing X-Requested-With header or mismatched Origin on state-changing request");
+        return false;
     }
 
     private static String getStringOrNull(JsonObject obj, String key) {

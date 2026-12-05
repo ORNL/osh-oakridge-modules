@@ -499,6 +499,7 @@ public final class SubsystemHealthManager {
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
     private final SubsystemHealthBackfillWorker backfillWorker;
     private final MaintenanceHandoffService handoffService;
+    private final OperatorAssessmentManager operatorAssessmentManager;
     private final Object evalMutationLock = new Object();
     private volatile ScheduledExecutorService scheduler;
     private volatile EvaluationResult latestEvaluation;
@@ -628,6 +629,14 @@ public final class SubsystemHealthManager {
         this.backfillWorker = new SubsystemHealthBackfillWorker(
                 this, this.store, this.diagConfig, effectiveSource, clock, this.logger);
         this.handoffService = new MaintenanceHandoffService(this.store.rootDir(), this.clock, this.logger);
+        this.operatorAssessmentManager = new OperatorAssessmentManager(
+                this.hub,
+                this.oscarConfig,
+                stateDir,
+                this::getActiveFaultOrWeatherContext,
+                this.clock,
+                this.logger
+        );
     }
 
     public SubsystemHealthStore getStore() {
@@ -636,6 +645,64 @@ public final class SubsystemHealthManager {
 
     public MaintenanceHandoffService getHandoffService() {
         return handoffService;
+    }
+
+    public OperatorAssessmentManager getOperatorAssessmentManager() {
+        return operatorAssessmentManager;
+    }
+
+    /**
+     * Non-blocking {@code O(1)} check of whether the given lane (or site) currently has an active
+     * {@code DIAG-*} diagnostic indicator, live RPM offline/tamper condition, or active rainfall
+     * washout notice — used to contextualize operator bulk adjudication batches.
+     */
+    public OperatorAssessmentModels.ActiveFaultOrWeatherContext getActiveFaultOrWeatherContext(String laneUid) {
+        EvaluationResult eval = this.latestEvaluation;
+        Collection<DiagnosticIndicator> indicators = eval != null
+                ? eval.indicators()
+                : store.snapshotIndicatorsByKey().values();
+        boolean weatherActive = eval != null && eval.activeWeatherNotice() != null;
+        List<String> codes = new ArrayList<>();
+        if (indicators != null) {
+            for (DiagnosticIndicator ind : indicators) {
+                if (ind == null || !IndicatorState.ACTIVE.name().equals(ind.state)) {
+                    continue;
+                }
+                if (ind.dtcCode == null || !ind.dtcCode.startsWith("DIAG-")) {
+                    continue;
+                }
+                boolean matchesLane = (laneUid == null || laneUid.isBlank())
+                        || laneUid.equals(ind.targetUid)
+                        || "SITE".equalsIgnoreCase(ind.targetUid);
+                if (matchesLane && !codes.contains(ind.dtcCode)) {
+                    codes.add(ind.dtcCode);
+                }
+            }
+        }
+        if (laneUid != null && !laneUid.isBlank()) {
+            LiveLaneRuntimeState st = laneStates.get(laneUid);
+            if (st != null) {
+                if (!st.rpmOnline && !codes.contains("DIAG-RPM-OFFLINE")) {
+                    codes.add("DIAG-RPM-OFFLINE");
+                }
+                if (st.tamperActive && !codes.contains("DIAG-TAMPER-ACTIVE")) {
+                    codes.add("DIAG-TAMPER-ACTIVE");
+                }
+            }
+        }
+        if (!weatherActive && codes.isEmpty()) {
+            return OperatorAssessmentModels.ActiveFaultOrWeatherContext.NONE;
+        }
+        List<String> parts = new ArrayList<>(codes);
+        if (weatherActive) {
+            parts.add("WEATHER_RAINFALL");
+        }
+        return new OperatorAssessmentModels.ActiveFaultOrWeatherContext(
+                true,
+                List.copyOf(codes),
+                weatherActive,
+                String.join(", ", parts)
+        );
     }
 
     public SubsystemHealthBackfillWorker getBackfillWorker() {
@@ -848,6 +915,7 @@ public final class SubsystemHealthManager {
         long periodMin = Math.min(diagConfig.effectiveFlushIntervalMinutes(), diagConfig.effectiveEvaluationIntervalMinutes());
         exec.scheduleWithFixedDelay(this::safePeriodicTick, 0L, Math.max(1L, periodMin), TimeUnit.MINUTES);
         backfillWorker.startAutoIfEnabled();
+        operatorAssessmentManager.start();
     }
 
     EvaluationResult latestEvaluation() {
@@ -857,6 +925,7 @@ public final class SubsystemHealthManager {
     public void requestStop() {
         stopRequested.set(true);
         backfillWorker.requestStop();
+        operatorAssessmentManager.requestStop();
         for (Flow.Subscription sub : subscriptions.values()) {
             try {
                 sub.cancel();
@@ -874,6 +943,7 @@ public final class SubsystemHealthManager {
         long totalMs = Math.max(100L, unit.toMillis(Math.max(1L, timeout)));
         long halfMs = Math.max(50L, totalMs / 2L);
         backfillWorker.awaitStop(halfMs, TimeUnit.MILLISECONDS);
+        operatorAssessmentManager.awaitStop(halfMs, TimeUnit.MILLISECONDS);
         ScheduledExecutorService exec = scheduler;
         scheduler = null;
         if (exec != null) {
@@ -1162,6 +1232,7 @@ public final class SubsystemHealthManager {
                 ev -> handleOccupancyDataEvent(laneUid, laneLabel, family, opView, ev));
         subscribeOutputIfPresent(lane.getOutputs().get("vehicleOcr"), "lane-ocr:" + laneUid,
                 ev -> handleOcrDataEvent(laneUid, laneLabel, family, opView, ev));
+        operatorAssessmentManager.attachLaneSystem(lane);
 
         // Subscribe to child RPM and Camera member outputs
         for (Object memberObj : lane.getMembers().values()) {

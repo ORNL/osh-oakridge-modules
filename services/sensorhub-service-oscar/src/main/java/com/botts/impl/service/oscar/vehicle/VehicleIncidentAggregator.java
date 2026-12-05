@@ -4772,12 +4772,16 @@ public final class VehicleIncidentAggregator {
         if (rawFeedback == null || rawFeedback.isBlank()) {
             return new ParsedEml("", "", "", null, null, null, null, null);
         }
-        int markerIdx = rawFeedback.indexOf(Adjudication.EML_METADATA_PREFIX);
-        if (markerIdx < 0) {
-            return new ParsedEml(rawFeedback.trim(), "", "", null, null, null, null, null);
+        String stripped = Adjudication.parseFeedbackProvenance(rawFeedback).cleanText();
+        if (stripped.isBlank()) {
+            return new ParsedEml("", "", "", null, null, null, null, null);
         }
-        String notes = rawFeedback.substring(0, markerIdx).trim();
-        String jsonPart = rawFeedback.substring(markerIdx + Adjudication.EML_METADATA_PREFIX.length()).trim();
+        int markerIdx = stripped.indexOf(Adjudication.EML_METADATA_PREFIX);
+        if (markerIdx < 0) {
+            return new ParsedEml(stripped.trim(), "", "", null, null, null, null, null);
+        }
+        String notes = stripped.substring(0, markerIdx).trim();
+        String jsonPart = stripped.substring(markerIdx + Adjudication.EML_METADATA_PREFIX.length()).trim();
         try {
             JsonElement parsed = JsonParser.parseString(jsonPart);
             if (!parsed.isJsonObject()) {

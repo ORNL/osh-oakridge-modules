@@ -983,6 +983,10 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig> imple
         return subsystemHealthManager;
     }
 
+    public com.botts.impl.service.oscar.diagnostics.health.OperatorAssessmentManager getOperatorAssessmentManager() {
+        return subsystemHealthManager != null ? subsystemHealthManager.getOperatorAssessmentManager() : null;
+    }
+
     private void deployRuntimeExtensionsServlet() {
         if (runtimeExtensionsManager == null || getParentHub() == null || getParentHub().getModuleRegistry() == null) {
             return;
