@@ -28,6 +28,7 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -491,132 +492,341 @@ public final class OperationalAnalyticsEngine {
     }
 
     /**
-     * Summarizes a single UTC calendar month of lane hourly rollups into compact immutable
-     * {@link LaneMonthOperationalSummary} entries (one per lane), suitable for caching in
-     * {@code operational-analytics-cache.v1.json.gz}.
+     * Mutable scratch container holding only the operational fields needed to build a
+     * {@link LaneMonthOperationalSummary} during single-pass streaming shard reads, avoiding
+     * full {@link LaneHourRollup} deserialization and per-row heap allocation.
      */
-    public static Map<String, LaneMonthOperationalSummary> summarizeLaneMonth(
-            String monthKey,
-            Map<String, List<LaneHourRollup>> rollupsByLane
-    ) {
-        if (monthKey == null || rollupsByLane == null || rollupsByLane.isEmpty()) {
-            return Map.of();
+    static final class OperationalHourSample {
+        long bucketHourEpochSec;
+        String laneUid;
+        String laneLabel;
+        String equipmentFamily;
+        int occupancyCount;
+        int gammaAlarmCount;
+        int neutronAlarmCount;
+        int gammaAndNeutronAlarmCount;
+        int ghostOccupancyLt1s;
+        int gammaHighCount;
+        int gammaLowCount;
+        int neutronHighCount;
+        int tamperTransitionCount;
+        int rpmOfflineSeconds;
+        int cameraOfflineSeconds;
+        int rpmDisconnectCount;
+        int cameraDisconnectCount;
+        int speedSampleCount;
+        int speedMissingOrZero;
+        int speedArtifactGt100Count;
+        int speedAbove8KphCount;
+        double speedModeKph;
+        boolean hasSpeedModeKph;
+
+        void reset() {
+            bucketHourEpochSec = 0L;
+            laneUid = null;
+            laneLabel = null;
+            equipmentFamily = null;
+            occupancyCount = 0;
+            gammaAlarmCount = 0;
+            neutronAlarmCount = 0;
+            gammaAndNeutronAlarmCount = 0;
+            ghostOccupancyLt1s = 0;
+            gammaHighCount = 0;
+            gammaLowCount = 0;
+            neutronHighCount = 0;
+            tamperTransitionCount = 0;
+            rpmOfflineSeconds = 0;
+            cameraOfflineSeconds = 0;
+            rpmDisconnectCount = 0;
+            cameraDisconnectCount = 0;
+            speedSampleCount = 0;
+            speedMissingOrZero = 0;
+            speedArtifactGt100Count = 0;
+            speedAbove8KphCount = 0;
+            speedModeKph = 0.0;
+            hasSpeedModeKph = false;
         }
-        Map<String, LaneMonthOperationalSummary> out = new LinkedHashMap<>();
-        for (Map.Entry<String, List<LaneHourRollup>> entry : rollupsByLane.entrySet()) {
-            String laneUid = entry.getKey();
-            List<LaneHourRollup> rawList = entry.getValue();
-            if (laneUid == null || laneUid.isBlank() || rawList == null || rawList.isEmpty()) {
-                continue;
-            }
-            // Deduplicate by bucketHourEpochSec
-            TreeMap<Long, LaneHourRollup> byHour = new TreeMap<>();
-            for (LaneHourRollup r : rawList) {
-                if (r != null) {
-                    byHour.put(r.bucketHourEpochSec, r);
-                }
-            }
-            if (byHour.isEmpty()) {
-                continue;
-            }
 
-            String laneLabel = laneUid;
-            String equipmentFamily = "GENERIC_RPM";
-            int hourCount = 0;
-            int occupancyCount = 0;
-            int gammaAlarmCount = 0;
-            int neutronAlarmCount = 0;
-            int gammaAndNeutronAlarmCount = 0;
-            int ghostOccupancyLt1s = 0;
-            int gammaHighCount = 0;
-            int gammaLowCount = 0;
-            int neutronHighCount = 0;
-            int tamperTransitionCount = 0;
-            long rpmOfflineSeconds = 0L;
-            long cameraOfflineSeconds = 0L;
-            int rpmDisconnectCount = 0;
-            int cameraDisconnectCount = 0;
-            int speedSampleCount = 0;
-            int speedMissingOrZero = 0;
-            int speedArtifactGt100Count = 0;
-            int speedAbove8KphCount = 0;
-            int speedModalAbove8KphSampleCount = 0;
-            int speedLegacyFallbackAbove8KphCount = 0;
-            int speedExactBucketCount = 0;
-            int speedLegacyFallbackBucketCount = 0;
-            int[] speedHist = new int[101];
-            int[] dowHourOcc = new int[168];
-            int[] dowHourAlarms = new int[168];
+        OperationalHourSample copy() {
+            OperationalHourSample c = new OperationalHourSample();
+            c.bucketHourEpochSec = this.bucketHourEpochSec;
+            c.laneUid = this.laneUid;
+            c.laneLabel = this.laneLabel;
+            c.equipmentFamily = this.equipmentFamily;
+            c.occupancyCount = this.occupancyCount;
+            c.gammaAlarmCount = this.gammaAlarmCount;
+            c.neutronAlarmCount = this.neutronAlarmCount;
+            c.gammaAndNeutronAlarmCount = this.gammaAndNeutronAlarmCount;
+            c.ghostOccupancyLt1s = this.ghostOccupancyLt1s;
+            c.gammaHighCount = this.gammaHighCount;
+            c.gammaLowCount = this.gammaLowCount;
+            c.neutronHighCount = this.neutronHighCount;
+            c.tamperTransitionCount = this.tamperTransitionCount;
+            c.rpmOfflineSeconds = this.rpmOfflineSeconds;
+            c.cameraOfflineSeconds = this.cameraOfflineSeconds;
+            c.rpmDisconnectCount = this.rpmDisconnectCount;
+            c.cameraDisconnectCount = this.cameraDisconnectCount;
+            c.speedSampleCount = this.speedSampleCount;
+            c.speedMissingOrZero = this.speedMissingOrZero;
+            c.speedArtifactGt100Count = this.speedArtifactGt100Count;
+            c.speedAbove8KphCount = this.speedAbove8KphCount;
+            c.speedModeKph = this.speedModeKph;
+            c.hasSpeedModeKph = this.hasSpeedModeKph;
+            return c;
+        }
+    }
 
-            for (LaneHourRollup r : byHour.values()) {
-                if (r.laneLabel != null && !r.laneLabel.isBlank()) {
-                    laneLabel = r.laneLabel.trim();
-                }
-                if (r.equipmentFamily != null && !r.equipmentFamily.isBlank()) {
-                    equipmentFamily = r.equipmentFamily.trim();
-                }
-                hourCount++;
-                int occ = Math.max(0, r.occupancyCount);
-                occupancyCount += occ;
+    /**
+     * Streaming per-lane monthly operational accumulator ({@code O(1)} heap per lane) shared by both
+     * {@link #summarizeLaneMonth(String, Map)} and {@link SubsystemHealthStore}'s streaming
+     * {@code JsonReader} closed-month shard summarizer.
+     */
+    static final class LaneMonthOperationalAccumulator {
+        final String monthKey;
+        final String laneUid;
+        final long monthStartEpochSec;
 
-                int[] decomposed = decomposeAlarms(r);
-                gammaAlarmCount += decomposed[0];
-                neutronAlarmCount += decomposed[1];
-                gammaAndNeutronAlarmCount += decomposed[2];
-                int hourTotalAlarms = decomposed[0] + decomposed[1] + decomposed[2];
+        String laneLabel;
+        boolean hasLabel;
+        long latestLabelEpochSec;
+        String equipmentFamily = "GENERIC_RPM";
+        boolean hasFamily;
+        long latestFamilyEpochSec;
 
-                ghostOccupancyLt1s += Math.max(0, r.ghostOccupancyLt1s);
-                gammaHighCount += Math.max(0, r.gammaHighCount);
-                gammaLowCount += Math.max(0, r.gammaLowCount);
-                neutronHighCount += Math.max(0, r.neutronHighCount);
-                tamperTransitionCount += Math.max(0, r.tamperTransitionCount);
+        int hourCount;
+        int occupancyCount;
+        int gammaAlarmCount;
+        int neutronAlarmCount;
+        int gammaAndNeutronAlarmCount;
+        int ghostOccupancyLt1s;
+        int gammaHighCount;
+        int gammaLowCount;
+        int neutronHighCount;
+        int tamperTransitionCount;
+        long rpmOfflineSeconds;
+        long cameraOfflineSeconds;
+        int rpmDisconnectCount;
+        int cameraDisconnectCount;
+        int speedSampleCount;
+        int speedMissingOrZero;
+        int speedArtifactGt100Count;
+        int speedAbove8KphCount;
+        int speedModalAbove8KphSampleCount;
+        int speedLegacyFallbackAbove8KphCount;
+        int speedExactBucketCount;
+        int speedLegacyFallbackBucketCount;
+        final int[] speedHist = new int[101];
+        final int[] dowHourOcc = new int[168];
+        final int[] dowHourAlarms = new int[168];
 
-                rpmOfflineSeconds += Math.max(0, Math.min(3600, r.rpmOfflineSeconds));
-                cameraOfflineSeconds += Math.max(0, Math.min(3600, r.cameraOfflineSeconds));
-                rpmDisconnectCount += Math.max(0, r.rpmDisconnectCount);
-                cameraDisconnectCount += Math.max(0, r.cameraDisconnectCount);
+        // 768-bit mask covers all <= 744 hours in any UTC calendar month in O(1) without boxing
+        private final long[] seenHourBits = new long[12];
+        private Set<Long> seenOutOfRangeHours;
 
-                int validSpeeds = Math.max(0, r.speedSampleCount);
-                speedSampleCount += validSpeeds;
-                speedMissingOrZero += Math.max(0, r.speedMissingOrZero);
-                speedArtifactGt100Count += Math.max(0, r.speedArtifactGt100Count);
+        LaneMonthOperationalAccumulator(String monthKey, String laneUid, long monthStartEpochSec) {
+            this.monthKey = monthKey;
+            this.laneUid = laneUid;
+            this.laneLabel = laneUid;
+            this.monthStartEpochSec = monthStartEpochSec;
+        }
 
-                boolean modalValid = r.speedModeKph != null
-                        && Double.isFinite(r.speedModeKph)
-                        && r.speedModeKph > 0.0
-                        && r.speedModeKph <= 100.0;
-                boolean modalAbove8 = modalValid && r.speedModeKph > 8.0;
-                if (modalValid && validSpeeds > 0) {
-                    int bin = Math.max(1, Math.min(100, (int) Math.round(r.speedModeKph)));
-                    speedHist[bin] += validSpeeds;
-                }
-                if (modalAbove8 && validSpeeds > 0) {
-                    speedModalAbove8KphSampleCount += validSpeeds;
-                }
-                if (validSpeeds > 0) {
-                    int exactAbove8 = Math.max(0, Math.min(validSpeeds, r.speedAbove8KphCount));
-                    if (exactAbove8 > 0) {
-                        speedAbove8KphCount += exactAbove8;
-                        speedExactBucketCount++;
-                    } else if (modalAbove8) {
-                        speedLegacyFallbackAbove8KphCount += validSpeeds;
-                        speedLegacyFallbackBucketCount++;
+        /**
+         * Marks {@code bucketHourEpochSec} as observed for this lane; returns {@code false} if a
+         * duplicate hour was already seen in the same shard.
+         */
+        boolean markHourSeen(long bucketHourEpochSec) {
+            if (monthStartEpochSec != Long.MIN_VALUE) {
+                long delta = bucketHourEpochSec - monthStartEpochSec;
+                if (delta >= 0L && (delta % 3600L) == 0L) {
+                    long hourIdxLong = delta / 3600L;
+                    if (hourIdxLong < 768L) {
+                        int idx = (int) hourIdxLong;
+                        int word = idx >>> 6;
+                        long mask = 1L << (idx & 63);
+                        if ((seenHourBits[word] & mask) != 0L) {
+                            return false;
+                        }
+                        seenHourBits[word] |= mask;
+                        return true;
                     }
                 }
+            }
+            if (seenOutOfRangeHours == null) {
+                seenOutOfRangeHours = new HashSet<>();
+            }
+            return seenOutOfRangeHours.add(bucketHourEpochSec);
+        }
 
-                int dowHourIdx = utcDowHourIndex(r.bucketHourEpochSec);
-                dowHourOcc[dowHourIdx] += occ;
-                dowHourAlarms[dowHourIdx] += hourTotalAlarms;
+        void addSample(OperationalHourSample s) {
+            if (s == null) {
+                return;
+            }
+            addFields(
+                    s.bucketHourEpochSec,
+                    s.laneLabel,
+                    s.equipmentFamily,
+                    s.occupancyCount,
+                    s.gammaAlarmCount,
+                    s.neutronAlarmCount,
+                    s.gammaAndNeutronAlarmCount,
+                    s.ghostOccupancyLt1s,
+                    s.gammaHighCount,
+                    s.gammaLowCount,
+                    s.neutronHighCount,
+                    s.tamperTransitionCount,
+                    s.rpmOfflineSeconds,
+                    s.cameraOfflineSeconds,
+                    s.rpmDisconnectCount,
+                    s.cameraDisconnectCount,
+                    s.speedSampleCount,
+                    s.speedMissingOrZero,
+                    s.speedArtifactGt100Count,
+                    s.speedAbove8KphCount,
+                    s.hasSpeedModeKph,
+                    s.speedModeKph
+            );
+        }
+
+        void addRollup(LaneHourRollup r) {
+            if (r == null) {
+                return;
+            }
+            addFields(
+                    r.bucketHourEpochSec,
+                    r.laneLabel,
+                    r.equipmentFamily,
+                    r.occupancyCount,
+                    r.gammaAlarmCount,
+                    r.neutronAlarmCount,
+                    r.gammaAndNeutronAlarmCount,
+                    r.ghostOccupancyLt1s,
+                    r.gammaHighCount,
+                    r.gammaLowCount,
+                    r.neutronHighCount,
+                    r.tamperTransitionCount,
+                    r.rpmOfflineSeconds,
+                    r.cameraOfflineSeconds,
+                    r.rpmDisconnectCount,
+                    r.cameraDisconnectCount,
+                    r.speedSampleCount,
+                    r.speedMissingOrZero,
+                    r.speedArtifactGt100Count,
+                    r.speedAbove8KphCount,
+                    r.speedModeKph != null,
+                    r.speedModeKph != null ? r.speedModeKph : 0.0
+            );
+        }
+
+        private void addFields(
+                long bucketHourEpochSec,
+                String rowLaneLabel,
+                String rowEquipmentFamily,
+                int rowOccupancyCount,
+                int rowGammaAlarmCount,
+                int rowNeutronAlarmCount,
+                int rowGammaAndNeutronAlarmCount,
+                int rowGhostOccupancyLt1s,
+                int rowGammaHighCount,
+                int rowGammaLowCount,
+                int rowNeutronHighCount,
+                int rowTamperTransitionCount,
+                int rowRpmOfflineSeconds,
+                int rowCameraOfflineSeconds,
+                int rowRpmDisconnectCount,
+                int rowCameraDisconnectCount,
+                int rowSpeedSampleCount,
+                int rowSpeedMissingOrZero,
+                int rowSpeedArtifactGt100Count,
+                int rowSpeedAbove8KphCount,
+                boolean hasSpeedModeKph,
+                double rowSpeedModeKph
+        ) {
+            if (rowLaneLabel != null && !rowLaneLabel.isBlank()
+                    && (!hasLabel || bucketHourEpochSec >= latestLabelEpochSec)) {
+                laneLabel = rowLaneLabel.trim();
+                latestLabelEpochSec = bucketHourEpochSec;
+                hasLabel = true;
+            }
+            if (rowEquipmentFamily != null && !rowEquipmentFamily.isBlank()
+                    && (!hasFamily || bucketHourEpochSec >= latestFamilyEpochSec)) {
+                equipmentFamily = rowEquipmentFamily.trim();
+                latestFamilyEpochSec = bucketHourEpochSec;
+                hasFamily = true;
             }
 
+            hourCount++;
+            int occ = Math.max(0, rowOccupancyCount);
+            occupancyCount += occ;
+
+            int rawG = Math.max(0, rowGammaAlarmCount);
+            int rawN = Math.max(0, rowNeutronAlarmCount);
+            int rawGN = Math.max(0, rowGammaAndNeutronAlarmCount);
+            int exclG;
+            int exclN;
+            if (rawGN > 0 && rawG >= rawGN && rawN >= rawGN) {
+                exclG = rawG - rawGN;
+                exclN = rawN - rawGN;
+            } else {
+                exclG = rawG;
+                exclN = rawN;
+            }
+            gammaAlarmCount += exclG;
+            neutronAlarmCount += exclN;
+            gammaAndNeutronAlarmCount += rawGN;
+            int hourTotalAlarms = exclG + exclN + rawGN;
+
+            ghostOccupancyLt1s += Math.max(0, rowGhostOccupancyLt1s);
+            gammaHighCount += Math.max(0, rowGammaHighCount);
+            gammaLowCount += Math.max(0, rowGammaLowCount);
+            neutronHighCount += Math.max(0, rowNeutronHighCount);
+            tamperTransitionCount += Math.max(0, rowTamperTransitionCount);
+
+            rpmOfflineSeconds += Math.max(0, Math.min(3600, rowRpmOfflineSeconds));
+            cameraOfflineSeconds += Math.max(0, Math.min(3600, rowCameraOfflineSeconds));
+            rpmDisconnectCount += Math.max(0, rowRpmDisconnectCount);
+            cameraDisconnectCount += Math.max(0, rowCameraDisconnectCount);
+
+            int validSpeeds = Math.max(0, rowSpeedSampleCount);
+            speedSampleCount += validSpeeds;
+            speedMissingOrZero += Math.max(0, rowSpeedMissingOrZero);
+            speedArtifactGt100Count += Math.max(0, rowSpeedArtifactGt100Count);
+
+            boolean modalValid = hasSpeedModeKph
+                    && Double.isFinite(rowSpeedModeKph)
+                    && rowSpeedModeKph > 0.0
+                    && rowSpeedModeKph <= 100.0;
+            boolean modalAbove8 = modalValid && rowSpeedModeKph > 8.0;
+            if (modalValid && validSpeeds > 0) {
+                int bin = Math.max(1, Math.min(100, (int) Math.round(rowSpeedModeKph)));
+                speedHist[bin] += validSpeeds;
+            }
+            if (modalAbove8 && validSpeeds > 0) {
+                speedModalAbove8KphSampleCount += validSpeeds;
+            }
+            if (validSpeeds > 0) {
+                int exactAbove8 = Math.max(0, Math.min(validSpeeds, rowSpeedAbove8KphCount));
+                if (exactAbove8 > 0) {
+                    speedAbove8KphCount += exactAbove8;
+                    speedExactBucketCount++;
+                } else if (modalAbove8) {
+                    speedLegacyFallbackAbove8KphCount += validSpeeds;
+                    speedLegacyFallbackBucketCount++;
+                }
+            }
+
+            int dowHourIdx = utcDowHourIndex(bucketHourEpochSec);
+            dowHourOcc[dowHourIdx] += occ;
+            dowHourAlarms[dowHourIdx] += hourTotalAlarms;
+        }
+
+        LaneMonthOperationalSummary toSummary() {
             Map<Integer, Integer> sparseHist = new LinkedHashMap<>();
             for (int kph = 1; kph <= 100; kph++) {
                 if (speedHist[kph] > 0) {
                     sparseHist.put(kph, speedHist[kph]);
                 }
             }
-
-            out.put(laneUid, new LaneMonthOperationalSummary(
+            return new LaneMonthOperationalSummary(
                     monthKey,
                     laneUid,
                     laneLabel,
@@ -646,7 +856,57 @@ public final class OperationalAnalyticsEngine {
                     sparseHist,
                     dowHourOcc,
                     dowHourAlarms
-            ));
+            );
+        }
+    }
+
+    static long parseMonthStartEpochSec(String monthKey) {
+        if (monthKey == null || monthKey.length() != 7) {
+            return Long.MIN_VALUE;
+        }
+        try {
+            return YearMonth.parse(monthKey).atDay(1).atStartOfDay(ZoneOffset.UTC).toEpochSecond();
+        } catch (Exception ignored) {
+            return Long.MIN_VALUE;
+        }
+    }
+
+    /**
+     * Summarizes a single UTC calendar month of lane hourly rollups into compact immutable
+     * {@link LaneMonthOperationalSummary} entries (one per lane), suitable for caching in
+     * {@code operational-analytics-cache.v1.json.gz}.
+     */
+    public static Map<String, LaneMonthOperationalSummary> summarizeLaneMonth(
+            String monthKey,
+            Map<String, List<LaneHourRollup>> rollupsByLane
+    ) {
+        if (monthKey == null || rollupsByLane == null || rollupsByLane.isEmpty()) {
+            return Map.of();
+        }
+        long monthStartEpochSec = parseMonthStartEpochSec(monthKey);
+        Map<String, LaneMonthOperationalSummary> out = new LinkedHashMap<>();
+        for (Map.Entry<String, List<LaneHourRollup>> entry : rollupsByLane.entrySet()) {
+            String laneUid = entry.getKey();
+            List<LaneHourRollup> rawList = entry.getValue();
+            if (laneUid == null || laneUid.isBlank() || rawList == null || rawList.isEmpty()) {
+                continue;
+            }
+            // Deduplicate by bucketHourEpochSec (last-write-wins, iterated in ascending UTC hour order)
+            TreeMap<Long, LaneHourRollup> byHour = new TreeMap<>();
+            for (LaneHourRollup r : rawList) {
+                if (r != null) {
+                    byHour.put(r.bucketHourEpochSec, r);
+                }
+            }
+            if (byHour.isEmpty()) {
+                continue;
+            }
+            LaneMonthOperationalAccumulator acc =
+                    new LaneMonthOperationalAccumulator(monthKey, laneUid, monthStartEpochSec);
+            for (LaneHourRollup r : byHour.values()) {
+                acc.addRollup(r);
+            }
+            out.put(laneUid, acc.toSummary());
         }
         return Collections.unmodifiableMap(out);
     }
@@ -1001,11 +1261,10 @@ public final class OperationalAnalyticsEngine {
         return new int[]{rawG, rawN, rawGN};
     }
 
-    private static int utcDowHourIndex(long bucketHourEpochSec) {
-        ZonedDateTime zdt = Instant.ofEpochSecond(bucketHourEpochSec).atZone(ZoneOffset.UTC);
-        int dow = zdt.getDayOfWeek().getValue() - 1; // Mon=0 .. Sun=6
-        int hr = zdt.getHour();                      // 0 .. 23
-        return (dow * 24) + hr;
+    static int utcDowHourIndex(long bucketHourEpochSec) {
+        // 1970-01-01T00:00:00Z was Thursday (ISO DayOfWeek=4 -> Mon=0..Sun=6 index 3; 3 * 24 = 72).
+        long hoursSinceEpoch = Math.floorDiv(bucketHourEpochSec, 3600L);
+        return Math.floorMod(hoursSinceEpoch + 72L, 168);
     }
 
     private static Set<String> normalizeLaneFilter(Set<String> laneFilter) {

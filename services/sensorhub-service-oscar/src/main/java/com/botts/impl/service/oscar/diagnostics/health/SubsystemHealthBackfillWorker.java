@@ -739,6 +739,11 @@ public final class SubsystemHealthBackfillWorker {
                     manager.seedBackfilledEvents(monthResult.recentDisconnects, monthResult.recentTampers);
                 }
 
+                // Pre-warm and persist closed-month operational analytics summary for this newly backfilled month
+                if (written > 0 && !monthResult.laneRollups.isEmpty() && !shouldPauseOrStop()) {
+                    manager.warmOperationalAnalyticsMonthQuietly(monthKey);
+                }
+
                 processedMonthOrder.add(monthKey);
                 monthsCompletedThisPass++;
                 evaluatedOnLastMonth = false;
@@ -773,8 +778,13 @@ public final class SubsystemHealthBackfillWorker {
             }
 
             // Always evaluate immediately upon completion when new rollups were produced
-            if (monthsCompletedThisPass > 0 && !evaluatedOnLastMonth) {
-                triggerEvaluationQuietly();
+            if (monthsCompletedThisPass > 0) {
+                if (!evaluatedOnLastMonth) {
+                    triggerEvaluationQuietly();
+                }
+                if (!shouldPauseOrStop()) {
+                    manager.warmOperationalAnalyticsCacheQuietly();
+                }
             }
 
             BackfillStatus doneSnap;
