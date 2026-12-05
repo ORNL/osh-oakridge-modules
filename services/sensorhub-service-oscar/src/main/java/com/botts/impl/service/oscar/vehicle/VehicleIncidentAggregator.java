@@ -2256,9 +2256,12 @@ public final class VehicleIncidentAggregator {
         }
 
         // Case 3: STARTS_WITH / CONTAINS with 0 < combinedHotMatches < cappedLimit -> hot cache
-        // already proved this prefix/substring is active in recent data. Walk pre-hot adjudications
-        // backward in expanding time chunks ({90d, 365d, 1095d}) and tighten pre-hot OCR bounds
-        // accordingly, stopping as soon as >= cappedLimit matches at/after the horizon are found.
+        // already proved this prefix/substring is active in recent data. When the backing store
+        // supports field-scoped JSON pushdown (selectEntriesMatchingNormalizedJsonField), execute
+        // ONE single bounded Parallel Seq Scan across [adjPreStart, adjPreEnd] with
+        // sqlMaxRows = adjMaxRows + 1 (since commandstatus has no leading reportTime index, 4
+        // time-chunked Seq Scans would cost 4x as much). Otherwise fall back to walking pre-hot
+        // adjudications backward in expanding time chunks ({90d, 365d, 1095d}).
         boolean isPrefixOrContains = spec.matchMode() == MatchMode.STARTS_WITH
                 || spec.matchMode() == MatchMode.CONTAINS;
         if (isPrefixOrContains && combinedHotMatches > 0) {
@@ -2267,19 +2270,39 @@ public final class VehicleIncidentAggregator {
                 Instant adjPreStart = (start == null || start.isBefore(Instant.EPOCH)) ? Instant.EPOCH : start;
                 Instant adjPreEnd = computeBoundedPreHotEnd(adjHotCtx.widenedEnd(), adjHotCtx.slotHotStart());
                 if (!adjPreEnd.isBefore(adjPreStart)) {
-                    adjSatisfiedHorizon = scanBoundedFilteredAdjudicationsBackward(
-                            db,
-                            dbRegistry,
-                            adjHotCtx,
-                            adjPreStart,
-                            adjPreEnd,
-                            cappedLimit,
-                            spec,
-                            rawAdjudicationsByObsId,
-                            adjMatchedObsIds,
-                            adjHitCap,
-                            matchedRecencyByObsId
-                    );
+                    CommandStatusFilter preFilter = buildAdjudicationRangeFilter(
+                            adjHotCtx.cmdStreamBigIds(), adjPreStart, adjPreEnd);
+                    if (supportsFieldScopedJsonPushdown(db, dbRegistry, preFilter)) {
+                        scanAdjudicationsPreHotSinglePassWithFilter(
+                                db,
+                                dbRegistry,
+                                adjHotCtx,
+                                preFilter,
+                                spec,
+                                cappedLimit,
+                                rawAdjudicationsByObsId,
+                                adjMatchedObsIds,
+                                adjHitCap,
+                                matchedRecencyByObsId
+                        );
+                        if (cappedLimit > 0 && matchedRecencyByObsId.size() >= cappedLimit) {
+                            adjSatisfiedHorizon = kthNewestInstant(matchedRecencyByObsId, cappedLimit);
+                        }
+                    } else {
+                        adjSatisfiedHorizon = scanBoundedFilteredAdjudicationsBackward(
+                                db,
+                                dbRegistry,
+                                adjHotCtx,
+                                adjPreStart,
+                                adjPreEnd,
+                                cappedLimit,
+                                spec,
+                                rawAdjudicationsByObsId,
+                                adjMatchedObsIds,
+                                adjHitCap,
+                                matchedRecencyByObsId
+                        );
+                    }
                 }
             }
             if (ocrNeedsPreHot) {
@@ -2333,8 +2356,9 @@ public final class VehicleIncidentAggregator {
         }
 
         // combinedHotMatches == 0 (or EQUALS with < cappedLimit hot matches):
-        // Execute the exact single selectCommandStatusesForSpec(..., maxRows = 0) pre-hot scan for
-        // adjudications and standard bounded/CQL pre-hot scan for OCR.
+        // Execute a single selectCommandStatusesForSpec pre-hot scan for adjudications
+        // (bounded at adjMaxRows + 1 for field-scoped STARTS_WITH/CONTAINS, or maxRows = 0 for
+        // EQUALS / legacy result-text pushdown) and standard bounded/CQL pre-hot scan for OCR.
         if (adjNeedsPreHot) {
             scanAdjudicationsPreHotSinglePass(
                     db, dbRegistry, adjHotCtx, start, spec, cappedLimit,
@@ -2369,10 +2393,29 @@ public final class VehicleIncidentAggregator {
         }
         CommandStatusFilter preFilter = buildAdjudicationRangeFilter(
                 adjHotCtx.cmdStreamBigIds(), effectiveStart, effectiveEnd);
+        scanAdjudicationsPreHotSinglePassWithFilter(
+                db, dbRegistry, adjHotCtx, preFilter, spec, cappedLimit,
+                rawAdjudicationsByObsId, adjMatchedObsIds, adjHitCap, matchedRecencyByObsId);
+    }
+
+    private static void scanAdjudicationsPreHotSinglePassWithFilter(
+            IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry,
+            AdjudicationHotContext adjHotCtx,
+            CommandStatusFilter preFilter,
+            VehicleIncidentSpec spec,
+            int cappedLimit,
+            Map<String, List<RawAdjudicationEntry>> rawAdjudicationsByObsId,
+            Set<String> adjMatchedObsIds,
+            AtomicBoolean adjHitCap,
+            Map<String, Instant> matchedRecencyByObsId
+    ) {
         String singleStreamKey = adjHotCtx.cmdStreamBigIds().size() == 1
                 ? bigIdLookupKey(adjHotCtx.cmdStreamBigIds().iterator().next())
                 : "";
-        int adjMaxRows = supportsNonEmptyJsonFieldPushdown(spec)
+        boolean boundRowCap = supportsNonEmptyJsonFieldPushdown(spec)
+                || supportsBoundedFieldScopedTokenScan(db, dbRegistry, preFilter, spec, cappedLimit);
+        int adjMaxRows = boundRowCap
                 ? computeNonEmptyAdjudicationRowCap(cappedLimit)
                 : 0;
         int sqlMaxRows = adjMaxRows > 0 ? adjMaxRows + 1 : 0;
@@ -2384,7 +2427,7 @@ public final class VehicleIncidentAggregator {
             var it = stream.iterator();
             while (it.hasNext()) {
                 ICommandStatus st = it.next();
-                if (selection.boundedNonEmptyPushdown() && adjMaxRows > 0 && returnedRows >= adjMaxRows) {
+                if (selection.isBoundedRowCapPushdown() && adjMaxRows > 0 && returnedRows >= adjMaxRows) {
                     if (adjHitCap != null) {
                         adjHitCap.set(true);
                     }
@@ -2576,7 +2619,7 @@ public final class VehicleIncidentAggregator {
                 if (matchesAdjudicationStatusForSpec(st, spec, seenCmdKeys, alreadyMatchedObsIds)) {
                     return true;
                 }
-                if (selection.resultTextPushdown()) {
+                if (selection.isTokenPushdown()) {
                     sawFalsePositivePushdownRow = true;
                     break;
                 }
@@ -2588,9 +2631,27 @@ public final class VehicleIncidentAggregator {
             return false;
         }
 
-        // Rare fallback when the newest SQL ILIKE superset row was a false positive (e.g.,
-        // substring hit for STARTS_WITH or duplicate obsId): walk backward in expanding chunks
-        // and stop immediately on the first genuine match.
+        // Rare fallback when the newest SQL superset row was a false positive (e.g., substring hit
+        // for STARTS_WITH/EQUALS or duplicate obsId). When field-scoped JSON pushdown is active,
+        // execute ONE single Parallel Seq Scan across [rangeStart, rangeEnd] (stopping immediately
+        // on the first genuine match) instead of multiple time-chunked Seq Scans.
+        if (selection.fieldScopedPushdown()) {
+            CommandStatusSelection fullSel = selectCommandStatusesForSpec(db, dbRegistry, probeFilter, spec, 0);
+            try (var stream = fullSel.stream()) {
+                var it = stream.iterator();
+                while (it.hasNext()) {
+                    if (matchesAdjudicationStatusForSpec(it.next(), spec, seenCmdKeys, alreadyMatchedObsIds)) {
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+                return true;
+            }
+            return false;
+        }
+
+        // Legacy result::text fallback without field-scoped JSON pushdown: walk backward in
+        // expanding chunks and stop immediately on the first genuine match.
         Instant chunkEnd = rangeEnd;
         int chunkIndex = 0;
         while (!chunkEnd.isBefore(rangeStart)) {
@@ -2647,22 +2708,25 @@ public final class VehicleIncidentAggregator {
         }
         statusFilter.withCommands(fallbackCmdFilter.build());
 
+        CommandStatusFilter fallbackFilter = statusFilter.build();
         String singleStreamKey = adjHotCtx.cmdStreamBigIds().size() == 1
                 ? bigIdLookupKey(adjHotCtx.cmdStreamBigIds().iterator().next())
                 : "";
-        int adjMaxRows = supportsNonEmptyJsonFieldPushdown(spec)
+        boolean boundRowCap = supportsNonEmptyJsonFieldPushdown(spec)
+                || supportsBoundedFieldScopedTokenScan(db, dbRegistry, fallbackFilter, spec, cappedLimit);
+        int adjMaxRows = boundRowCap
                 ? computeNonEmptyAdjudicationRowCap(cappedLimit)
                 : 0;
         int sqlMaxRows = adjMaxRows > 0 ? adjMaxRows + 1 : 0;
         int seq = 1;
         int returnedRows = 0;
         CommandStatusSelection selection = selectCommandStatusesForSpec(
-                db, dbRegistry, statusFilter.build(), spec, sqlMaxRows);
+                db, dbRegistry, fallbackFilter, spec, sqlMaxRows);
         try (var stream = selection.stream()) {
             var it = stream.iterator();
             while (it.hasNext()) {
                 ICommandStatus st = it.next();
-                if (selection.boundedNonEmptyPushdown() && adjMaxRows > 0 && returnedRows >= adjMaxRows) {
+                if (selection.isBoundedRowCapPushdown() && adjMaxRows > 0 && returnedRows >= adjMaxRows) {
                     if (adjHitCap != null) {
                         adjHitCap.set(true);
                     }
@@ -2687,31 +2751,57 @@ public final class VehicleIncidentAggregator {
 
     private static final String RESULT_TEXT_PUSHDOWN_METHOD_NAME = "selectEntriesMatchingResultText";
     private static final String NON_EMPTY_JSON_FIELD_PUSHDOWN_METHOD_NAME = "selectEntriesWithNonEmptyJsonField";
+    private static final String NORMALIZED_JSON_FIELD_PUSHDOWN_METHOD_NAME = "selectEntriesMatchingNormalizedJsonField";
     private static final String ADJUDICATION_VEHICLE_ID_JSON_FIELD = "vehicleId";
     private static final int MAX_NON_EMPTY_ADJUDICATION_ROWS = 5_000;
 
     private static final ClassValue<Optional<Method>> RESULT_TEXT_PUSHDOWN_METHOD_CACHE = new ClassValue<>() {
         @Override
         protected Optional<Method> computeValue(Class<?> type) {
-            return lookupCommandStatusPushdownMethod(type, RESULT_TEXT_PUSHDOWN_METHOD_NAME);
+            return lookupCommandStatusPushdownMethod(
+                    type,
+                    RESULT_TEXT_PUSHDOWN_METHOD_NAME,
+                    CommandStatusFilter.class,
+                    String.class,
+                    boolean.class,
+                    int.class);
         }
     };
 
     private static final ClassValue<Optional<Method>> NON_EMPTY_JSON_FIELD_PUSHDOWN_METHOD_CACHE = new ClassValue<>() {
         @Override
         protected Optional<Method> computeValue(Class<?> type) {
-            return lookupCommandStatusPushdownMethod(type, NON_EMPTY_JSON_FIELD_PUSHDOWN_METHOD_NAME);
-        }
-    };
-
-    private static Optional<Method> lookupCommandStatusPushdownMethod(Class<?> type, String methodName) {
-        try {
-            Method method = type.getMethod(
-                    methodName,
+            return lookupCommandStatusPushdownMethod(
+                    type,
+                    NON_EMPTY_JSON_FIELD_PUSHDOWN_METHOD_NAME,
                     CommandStatusFilter.class,
                     String.class,
                     boolean.class,
                     int.class);
+        }
+    };
+
+    private static final ClassValue<Optional<Method>> NORMALIZED_JSON_FIELD_PUSHDOWN_METHOD_CACHE = new ClassValue<>() {
+        @Override
+        protected Optional<Method> computeValue(Class<?> type) {
+            return lookupCommandStatusPushdownMethod(
+                    type,
+                    NORMALIZED_JSON_FIELD_PUSHDOWN_METHOD_NAME,
+                    CommandStatusFilter.class,
+                    String.class,
+                    String.class,
+                    boolean.class,
+                    int.class);
+        }
+    };
+
+    private static Optional<Method> lookupCommandStatusPushdownMethod(
+            Class<?> type,
+            String methodName,
+            Class<?>... parameterTypes
+    ) {
+        try {
+            Method method = type.getMethod(methodName, parameterTypes);
             if (!Stream.class.isAssignableFrom(method.getReturnType())) {
                 return Optional.empty();
             }
@@ -2733,17 +2823,35 @@ public final class VehicleIncidentAggregator {
     record CommandStatusSelection(
             Stream<ICommandStatus> stream,
             boolean boundedNonEmptyPushdown,
-            boolean resultTextPushdown
+            boolean resultTextPushdown,
+            boolean fieldScopedPushdown,
+            boolean boundedFieldScopedPushdown
     ) {
         CommandStatusSelection(Stream<ICommandStatus> stream, boolean boundedNonEmptyPushdown) {
-            this(stream, boundedNonEmptyPushdown, false);
+            this(stream, boundedNonEmptyPushdown, false, false, false);
+        }
+
+        CommandStatusSelection(
+                Stream<ICommandStatus> stream,
+                boolean boundedNonEmptyPushdown,
+                boolean resultTextPushdown
+        ) {
+            this(stream, boundedNonEmptyPushdown, resultTextPushdown, false, false);
+        }
+
+        boolean isBoundedRowCapPushdown() {
+            return boundedNonEmptyPushdown || boundedFieldScopedPushdown;
+        }
+
+        boolean isTokenPushdown() {
+            return resultTextPushdown || fieldScopedPushdown;
         }
     }
 
     /**
      * Returns {@code true} when {@code spec} expresses a positive alphanumeric vehicle-ID predicate
      * whose matching adjudication rows are a guaranteed subset of a case-insensitive SQL result-text
-     * pre-filter on {@code normalizedVehicleId}.
+     * or normalized JSON-field pre-filter on {@code normalizedVehicleId}.
      */
     static boolean supportsResultTextPushdown(VehicleIncidentSpec spec) {
         if (spec == null || spec.matchMode() == null) {
@@ -2769,8 +2877,41 @@ public final class VehicleIncidentAggregator {
     }
 
     /**
-     * Computes the bounded row cap for {@link MatchMode#IS_NOT_EMPTY} adjudication pushdown so
-     * 10-year wildcard searches never stream hundreds of thousands of rows into JVM heap.
+     * Returns {@code true} when all active backing command-status stores expose zero-index
+     * field-scoped {@code selectEntriesMatchingNormalizedJsonField} pushdown via reflection.
+     */
+    static boolean supportsFieldScopedJsonPushdown(
+            IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry,
+            CommandStatusFilter filter
+    ) {
+        if (db == null || db.getCommandStatusStore() == null) {
+            return false;
+        }
+        List<ResultTextPushdownTarget> targets = resolvePushdownTargets(
+                db, dbRegistry, filter, VehicleIncidentAggregator::findSelectEntriesMatchingNormalizedJsonFieldMethod);
+        return targets != null && !targets.isEmpty();
+    }
+
+    private static boolean supportsBoundedFieldScopedTokenScan(
+            IObsSystemDatabase db,
+            IDatabaseRegistry dbRegistry,
+            CommandStatusFilter filter,
+            VehicleIncidentSpec spec,
+            int cappedLimit
+    ) {
+        if (cappedLimit <= 0 || !supportsResultTextPushdown(spec)) {
+            return false;
+        }
+        boolean isPrefixOrContains = spec.matchMode() == MatchMode.STARTS_WITH
+                || spec.matchMode() == MatchMode.CONTAINS;
+        return isPrefixOrContains && supportsFieldScopedJsonPushdown(db, dbRegistry, filter);
+    }
+
+    /**
+     * Computes the bounded row cap for {@link MatchMode#IS_NOT_EMPTY} and field-scoped
+     * {@link MatchMode#STARTS_WITH}/{@link MatchMode#CONTAINS} adjudication pushdown so
+     * 10-year searches never stream hundreds of thousands of rows into JVM heap.
      */
     static int computeNonEmptyAdjudicationRowCap(int cappedLimit) {
         if (cappedLimit <= 0) {
@@ -2780,12 +2921,17 @@ public final class VehicleIncidentAggregator {
     }
 
     /**
-     * Selects completed adjudication command statuses using PostgreSQL zero-index pushdown
-     * ({@code PostgisCommandStatusStore.selectEntriesMatchingResultText} for positive token queries
-     * or {@code PostgisCommandStatusStore.selectEntriesWithNonEmptyJsonField} for
-     * {@link MatchMode#IS_NOT_EMPTY}) via reflection when available across all active backing
-     * command-status stores, falling back seamlessly to {@code db.getCommandStatusStore().select(filter)}
-     * otherwise.
+     * Selects completed adjudication command statuses using PostgreSQL zero-index pushdown via
+     * reflection when available across all active backing command-status stores:
+     * <ol>
+     *   <li>For positive token queries ({@link MatchMode#EQUALS}, {@link MatchMode#CONTAINS},
+     *       {@link MatchMode#STARTS_WITH}), prefers field-scoped
+     *       {@code selectEntriesMatchingNormalizedJsonField(filter, "vehicleId", token, true, maxRows)},
+     *       falling back cleanly to {@code selectEntriesMatchingResultText(filter, token, true, maxRows)}.</li>
+     *   <li>For {@link MatchMode#IS_NOT_EMPTY}, uses
+     *       {@code selectEntriesWithNonEmptyJsonField(filter, "vehicleId", true, maxRows)}.</li>
+     *   <li>Otherwise falls back seamlessly to {@code db.getCommandStatusStore().select(filter)}.</li>
+     * </ol>
      */
     static Stream<ICommandStatus> selectCommandStatusesForSpec(
             IObsSystemDatabase db,
@@ -2810,11 +2956,25 @@ public final class VehicleIncidentAggregator {
         if (supportsResultTextPushdown(spec)) {
             int effectiveMaxRows = Math.max(0, maxRows);
             String normalizedAlnumToken = normalizeVehicleId(spec.normalizedVehicleId());
-            List<ResultTextPushdownTarget> targets = resolvePushdownTargets(
+            List<ResultTextPushdownTarget> fieldTargets = resolvePushdownTargets(
+                    db, dbRegistry, filter, VehicleIncidentAggregator::findSelectEntriesMatchingNormalizedJsonFieldMethod);
+            boolean attemptedFieldScoped = fieldTargets != null && !fieldTargets.isEmpty();
+            if (attemptedFieldScoped) {
+                Stream<ICommandStatus> pushed = invokeNormalizedJsonFieldPushdown(
+                        fieldTargets, ADJUDICATION_VEHICLE_ID_JSON_FIELD, normalizedAlnumToken, effectiveMaxRows);
+                if (pushed != null) {
+                    return new CommandStatusSelection(pushed, false, false, true, effectiveMaxRows > 0);
+                }
+            }
+            List<ResultTextPushdownTarget> resultTextTargets = resolvePushdownTargets(
                     db, dbRegistry, filter, VehicleIncidentAggregator::findSelectEntriesMatchingResultTextMethod);
-            if (targets != null && !targets.isEmpty()) {
+            if (resultTextTargets != null && !resultTextTargets.isEmpty()) {
+                // If field-scoped pushdown was attempted with a row cap (adjMaxRows + 1) and failed
+                // at runtime, do not pass that cap to result::text pushdown (which can produce
+                // non-vehicleId false positives); keep maxRows = 1 for existence probes only.
+                int fallbackMaxRows = attemptedFieldScoped && effectiveMaxRows > 1 ? 0 : effectiveMaxRows;
                 Stream<ICommandStatus> pushed = invokeCommandStatusPushdown(
-                        targets, normalizedAlnumToken, effectiveMaxRows);
+                        resultTextTargets, normalizedAlnumToken, fallbackMaxRows);
                 if (pushed != null) {
                     return new CommandStatusSelection(pushed, false, true);
                 }
@@ -2963,6 +3123,10 @@ public final class VehicleIncidentAggregator {
         return storeClass != null ? NON_EMPTY_JSON_FIELD_PUSHDOWN_METHOD_CACHE.get(storeClass).orElse(null) : null;
     }
 
+    private static Method findSelectEntriesMatchingNormalizedJsonFieldMethod(Class<?> storeClass) {
+        return storeClass != null ? NORMALIZED_JSON_FIELD_PUSHDOWN_METHOD_CACHE.get(storeClass).orElse(null) : null;
+    }
+
     @SuppressWarnings("unchecked")
     private static Stream<ICommandStatus> invokeCommandStatusPushdown(
             List<ResultTextPushdownTarget> targets,
@@ -2989,7 +3153,44 @@ public final class VehicleIncidentAggregator {
             closeAllQuietly(opened);
             return null;
         }
+        return mergePushdownStreams(opened, effectiveMaxRows);
+    }
 
+    @SuppressWarnings("unchecked")
+    private static Stream<ICommandStatus> invokeNormalizedJsonFieldPushdown(
+            List<ResultTextPushdownTarget> targets,
+            String jsonFieldName,
+            String normalizedAlnumToken,
+            int maxRows
+    ) {
+        int effectiveMaxRows = Math.max(0, maxRows);
+        List<Stream<Map.Entry<BigId, ICommandStatus>>> opened = new ArrayList<>(targets.size());
+        try {
+            for (ResultTextPushdownTarget target : targets) {
+                Object raw = target.method().invoke(
+                        target.store(),
+                        target.filter(),
+                        jsonFieldName,
+                        normalizedAlnumToken,
+                        true,
+                        effectiveMaxRows);
+                if (!(raw instanceof Stream<?> stream)) {
+                    closeAllQuietly(opened);
+                    return null;
+                }
+                opened.add((Stream<Map.Entry<BigId, ICommandStatus>>) stream);
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            closeAllQuietly(opened);
+            return null;
+        }
+        return mergePushdownStreams(opened, effectiveMaxRows);
+    }
+
+    private static Stream<ICommandStatus> mergePushdownStreams(
+            List<Stream<Map.Entry<BigId, ICommandStatus>>> opened,
+            int effectiveMaxRows
+    ) {
         if (opened.size() == 1) {
             Stream<ICommandStatus> single = opened.get(0)
                     .filter(Objects::nonNull)
