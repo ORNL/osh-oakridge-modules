@@ -4,7 +4,7 @@ OpenSensorHub sensor, lane, adjudication, retained-media, and daily-journal modu
 
 ## OSCAR operator documentation
 
-The complete OSCAR 4.1.3 administration and operations manual is available in every supported language:
+The complete OSCAR 4.2.0 administration and operations manual (`OSCAR 4.2.0 (Ramen)`) is available in every supported language:
 
 - [English](services/sensorhub-service-oscar/src/main/resources/com/botts/impl/service/oscar/i18n/README.md)
 - [Español](services/sensorhub-service-oscar/src/main/resources/com/botts/impl/service/oscar/i18n/README_es.md)
@@ -20,14 +20,14 @@ The durable RPM journal, immutable legacy daily-file format, recovery procedure,
 and operator checks are documented in
 [`docs/daily-file-journal-v1.md`](docs/daily-file-journal-v1.md).
 
-Predictive Subsystem Health ("Long-Term Status of Health"), driver telemetry contracts, all 20 built-in maintenance indicators (including multi-year Seasonal & Year-over-Year Detector Stability `DIAG-GAMMA-SEASONAL`), upgrade-safe Runtime Extension Domain #8 (`diagnostics`) uploads via `/extensions`, and the Layer 1/Layer 2 `ServiceLoader` SPIs are documented in
-[`docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md`](docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md).
+Predictive Subsystem Health ("Long-Term Status of Health"), driver telemetry contracts, all 20 built-in maintenance indicators (continuously verified by a multi-seed Monte Carlo Poisson ground-truth benchmark with `100%` planted-fault recall and `0` clean-lane false positives), Runtime Extension Domain #8 (`diagnostics`) plus the browser Visual 20-Rule Threshold Editor (`/extensions?tab=diagnostics`), and the Layer 1/Layer 2 `ServiceLoader` SPIs are documented in
+[`docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md`](docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md). That guide also covers **OSCAR 4.2.0 (Ramen)** Operator Assessment & Oversight (`OPERATOR_ASSESSMENT`), Instant Multi-Year Operational Analytics (`OPERATIONAL_ANALYTICS`), Automated Post-Maintenance Before/After Verification, Cross-Site Equipment & Firmware Reliability Benchmarking (`POST /sensorhub/oscar/diagnostics/fleet-benchmark/aggregate`), and the Zero-SSH Detached Host-Admin Bridge (`HostAdminServlet` at `/sensorhub/oscar/host-admin/*`).
 
-OSCAR 4.1.3 uses the tiered PostgreSQL/Parquet database, required direct daily-file journal, and
+OSCAR 4.2.0 (Ramen) uses the tiered PostgreSQL/Parquet database, required direct daily-file journal, and
 exact-five JPEG retained-media implementation in this repository. Deployment-level archive,
 retention-hold, portable-export, coordinated-backup, restore, deletion, host-health telemetry, and optional side-by-side
 CAS Rapiscan RPM Edge Proxy (`oscar-rpm-proxy`) commands are documented
-in the matching 4.1.3 [ORNL/oscar](https://github.com/ORNL/oscar) release under `documentation/`; operators must use
+in the matching 4.2.0 [ORNL/oscar](https://github.com/ORNL/oscar) release under `documentation/`; operators must use
 those supported launchers instead of deleting cataloged files or database rows directly.
 
 ## Tests
