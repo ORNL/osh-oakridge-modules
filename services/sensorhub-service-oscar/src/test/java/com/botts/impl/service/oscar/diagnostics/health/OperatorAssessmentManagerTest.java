@@ -866,6 +866,243 @@ public class OperatorAssessmentManagerTest {
         }
     }
 
+    @Test
+    public void dailyBackfillBatchLoadsOccupanciesViaSelectEntriesWithIdenticalRollupsAndFallback() throws Exception {
+        SensorHub realHub = new SensorHub();
+        realHub.start();
+        Path dbFile = tempFolder.newFile("batch-backfill.dat").toPath();
+        MVObsSystemDatabase db = new MVObsSystemDatabase();
+        try {
+            MVObsSystemDatabaseConfig dbCfg = new MVObsSystemDatabaseConfig();
+            dbCfg.databaseNum = 35;
+            dbCfg.storagePath = dbFile.toString();
+            db.setParentHub(realHub);
+            db.init(dbCfg);
+            db.start();
+
+            String laneUid = "urn:osh:system:lane-batch-1";
+            var sml = new SMLHelper();
+            var sysDesc = sml.createPhysicalSystem().uniqueID(laneUid).name("LaneBatch").build();
+            BigId sysId = db.getSystemDescStore().add(new SystemWrapper(sysDesc)).getInternalID();
+
+            @SuppressWarnings({"rawtypes", "unchecked"})
+            DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+            BigId occDsId = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                    .withSystem(new FeatureId(sysId, laneUid))
+                    .withName("occupancy")
+                    .withRecordDescription(occStruct)
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .build()).getInternalID();
+
+            LaneSystem lane = new LaneSystem() {
+                @Override public String getUniqueIdentifier() { return laneUid; }
+                @Override public String getName() { return "LaneBatch"; }
+            };
+            lane.setParentHub(realHub);
+            AdjudicationControl ctrl = new AdjudicationControl(lane) {};
+
+            BigId cmdStreamId = db.getCommandStore().getCommandStreams().add(new CommandStreamInfo.Builder()
+                    .withSystem(new FeatureId(sysId, laneUid))
+                    .withName(AdjudicationControl.NAME)
+                    .withRecordDescription(ctrl.getCommandDescription())
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .withResultDescription(ctrl.getResultDescription())
+                    .withResultEncoding(new TextEncodingImpl())
+                    .build()).getInternalID();
+
+            // Seed 10 unique occupancies on the same UTC day (2026-11-18): 3 with neutron alarms + 7 gamma-only,
+            // plus 12 adjudications referencing them (10 initial by op_batch + 2 supervisor revisions by sup_batch)
+            Instant dayBase = Instant.parse("2026-11-18T08:00:00Z");
+            java.util.List<String> encodedOccIds = new java.util.ArrayList<>();
+            long seq = 1L;
+            for (int i = 0; i < 10; i++) {
+                Instant tOccEnd = dayBase.plusSeconds(i * 600L);
+                boolean neutron = (i == 1 || i == 4 || i == 7);
+                Occupancy occ = new Occupancy.Builder()
+                        .samplingTime(tOccEnd.getEpochSecond() - 5.0)
+                        .occupancyCount(i + 1)
+                        .startTime(tOccEnd.getEpochSecond() - 5.0)
+                        .endTime(tOccEnd.getEpochSecond())
+                        .gammaAlarm(true)
+                        .neutronAlarm(neutron)
+                        .build();
+                BigId obsKey = db.getObservationStore().add(new ObsData.Builder()
+                        .withDataStream(occDsId)
+                        .withPhenomenonTime(tOccEnd.minusSeconds(5))
+                        .withResult(Occupancy.fromOccupancy(occ))
+                        .build());
+                String encObsId = realHub.getIdEncoders().getObsIdEncoder().encodeID(obsKey);
+                encodedOccIds.add(encObsId);
+
+                String fb = (i < 5)
+                        ? Adjudication.appendProvenanceMetadata("Bulk clearance #" + i,
+                                new ProvenanceMetadata(SubmissionMode.BULK_UI, "batch-day-1", 5, 4.0))
+                        : Adjudication.appendProvenanceMetadata("Single triage #" + i,
+                                new ProvenanceMetadata(SubmissionMode.EVENT_DETAILS, null, null, 18.0));
+                addHistoricalCompletedStatus(db, ctrl, cmdStreamId, seq++, "op_batch",
+                        tOccEnd.plusSeconds(10L + i * 2L), 6, SecondaryInspectionStatus.NONE, fb, encObsId, "BCH-" + i);
+            }
+            // Add 2 follow-up revisions on already-referenced occupancies (12 total adjudications, 10 unique occupancies)
+            addHistoricalCompletedStatus(db, ctrl, cmdStreamId, seq++, "sup_batch",
+                    dayBase.plusSeconds(10_800L), 4, SecondaryInspectionStatus.COMPLETED,
+                    "Supervisor revision 1", encodedOccIds.get(0), "BCH-0");
+            addHistoricalCompletedStatus(db, ctrl, cmdStreamId, seq++, "sup_batch",
+                    dayBase.plusSeconds(11_400L), 4, SecondaryInspectionStatus.COMPLETED,
+                    "Supervisor revision 2", encodedOccIds.get(1), "BCH-1");
+
+            Clock clock = Clock.fixed(Instant.parse("2026-12-01T00:00:00Z"), ZoneOffset.UTC);
+
+            // 1. Batched selectEntries path: verify 0 obsStore.get(...) calls, 0 repeated dsStore.get(...) calls,
+            //    and exactly 1 batched selectEntries call carrying all 10 unique occupancy IDs + occupancy DataStream ID!
+            java.util.concurrent.atomic.AtomicInteger batchGetCalls = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger batchDsGetCalls = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.List<org.sensorhub.api.datastore.obs.ObsFilter> batchSelectFilters = new java.util.ArrayList<>();
+            ISensorHub batchHub = wrapHubWithInstrumentedObsStore(
+                    realHub, db, batchGetCalls, batchDsGetCalls, batchSelectFilters, false);
+
+            Path batchStateDir = tempFolder.newFolder("batch-backfill-state").toPath();
+            OperatorAssessmentManager batchMgr = new OperatorAssessmentManager(
+                    batchHub, siteConfig("batch-site", "Batch Site"), batchStateDir, clock,
+                    LoggerFactory.getLogger(OperatorAssessmentManagerTest.class));
+            var batchStatus = batchMgr.runBackfillSynchronously(false);
+            assertEquals(BackfillState.COMPLETED.name(), batchStatus.state);
+            assertEquals(12L, batchStatus.processedRecords);
+
+            assertEquals("Batch backfill must NOT call obsStore.get() when selectEntries succeeds",
+                    0, batchGetCalls.get());
+            assertEquals("Batch backfill must reuse cached DataComponent structures without per-record dsStore.get()",
+                    0, batchDsGetCalls.get());
+            assertEquals("All 10 unique occupancies on the same day must be loaded in 1 batched selectEntries() call",
+                    1, batchSelectFilters.size());
+            org.sensorhub.api.datastore.obs.ObsFilter batchFilter = batchSelectFilters.get(0);
+            assertNotNull(batchFilter.getInternalIDs());
+            assertEquals(10, batchFilter.getInternalIDs().size());
+            assertNotNull("Batch filter must prune to occupancy datastreams", batchFilter.getDataStreamFilter());
+            assertTrue(batchFilter.getDataStreamFilter().getInternalIDs().contains(occDsId));
+
+            AssessmentSnapshot batchSnap = batchMgr.buildAssessmentSnapshot(
+                    Instant.parse("2026-11-01T00:00:00Z"), Instant.parse("2026-11-30T23:59:59Z"), Set.of(), true);
+
+            // 2. Fallback path (selectEntries throws UnsupportedOperationException): verify graceful fallback to
+            //    obsStore.get() produces 100% identical gamma/neutron/bulk/overturn/latency rollups!
+            java.util.concurrent.atomic.AtomicInteger fallbackGetCalls = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger fallbackDsGetCalls = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.List<org.sensorhub.api.datastore.obs.ObsFilter> fallbackSelectFilters = new java.util.ArrayList<>();
+            ISensorHub fallbackHub = wrapHubWithInstrumentedObsStore(
+                    realHub, db, fallbackGetCalls, fallbackDsGetCalls, fallbackSelectFilters, true);
+
+            Path fallbackStateDir = tempFolder.newFolder("fallback-backfill-state").toPath();
+            OperatorAssessmentManager fallbackMgr = new OperatorAssessmentManager(
+                    fallbackHub, siteConfig("batch-site", "Batch Site"), fallbackStateDir, clock,
+                    LoggerFactory.getLogger(OperatorAssessmentManagerTest.class));
+            var fallbackStatus = fallbackMgr.runBackfillSynchronously(false);
+            assertEquals(BackfillState.COMPLETED.name(), fallbackStatus.state);
+            assertEquals(12L, fallbackStatus.processedRecords);
+            assertEquals("Fallback path must load each of the 10 unique occupancies once via obsStore.get()",
+                    10, fallbackGetCalls.get());
+
+            AssessmentSnapshot fallbackSnap = fallbackMgr.buildAssessmentSnapshot(
+                    Instant.parse("2026-11-01T00:00:00Z"), Instant.parse("2026-11-30T23:59:59Z"), Set.of(), true);
+
+            OperatorMetrics batchOp = findOperator(batchSnap, "op_batch");
+            OperatorMetrics fallbackOp = findOperator(fallbackSnap, "op_batch");
+            assertNotNull(batchOp);
+            assertNotNull(fallbackOp);
+            assertEquals(10L, batchOp.initialTriageCount());
+            assertEquals(5L, batchOp.bulkActionCount());
+            assertEquals("Bulk batch contained 2 neutron alarms (indices 1 and 4)", 2L, batchOp.neutronBulkCount());
+            assertEquals(2L, batchOp.overturnedByLaterReviewerCount());
+            assertEquals(Double.valueOf(28.0), batchOp.latencyMaxSec());
+
+            assertEquals(fallbackOp.totalActions(), batchOp.totalActions());
+            assertEquals(fallbackOp.initialTriageCount(), batchOp.initialTriageCount());
+            assertEquals(fallbackOp.bulkActionCount(), batchOp.bulkActionCount());
+            assertEquals(fallbackOp.neutronBulkCount(), batchOp.neutronBulkCount());
+            assertEquals(fallbackOp.overturnedByLaterReviewerCount(), batchOp.overturnedByLaterReviewerCount());
+            assertEquals(fallbackOp.initialLatencySamples(), batchOp.initialLatencySamples());
+            assertEquals(fallbackOp.latencyMaxSec(), batchOp.latencyMaxSec());
+            assertEquals(fallbackOp.latencyP50Sec(), batchOp.latencyP50Sec());
+            assertEquals(fallbackOp.latencyP90Sec(), batchOp.latencyP90Sec());
+
+            OperatorMetrics batchSup = findOperator(batchSnap, "sup_batch");
+            OperatorMetrics fallbackSup = findOperator(fallbackSnap, "sup_batch");
+            assertNotNull(batchSup);
+            assertNotNull(fallbackSup);
+            assertEquals(2L, batchSup.reAdjudicationCount());
+            assertEquals(2L, batchSup.dispositionRevisionCount());
+            assertNull(batchSup.latencyMaxSec());
+            assertEquals(fallbackSup.totalActions(), batchSup.totalActions());
+            assertEquals(fallbackSup.dispositionRevisionCount(), batchSup.dispositionRevisionCount());
+        } finally {
+            db.stop();
+            realHub.stop();
+        }
+    }
+
+    private static ISensorHub wrapHubWithInstrumentedObsStore(
+            ISensorHub realHub,
+            MVObsSystemDatabase realDb,
+            java.util.concurrent.atomic.AtomicInteger obsGetCalls,
+            java.util.concurrent.atomic.AtomicInteger dsGetCalls,
+            java.util.List<org.sensorhub.api.datastore.obs.ObsFilter> recordedSelectEntries,
+            boolean throwOnSelectEntries
+    ) {
+        org.sensorhub.api.datastore.obs.IObsStore realObsStore = realDb.getObservationStore();
+        org.sensorhub.api.datastore.obs.IDataStreamStore realDsStore = realDb.getDataStreamStore();
+        org.sensorhub.api.datastore.obs.IDataStreamStore instrumentedDsStore =
+                (org.sensorhub.api.datastore.obs.IDataStreamStore) Proxy.newProxyInstance(
+                        org.sensorhub.api.datastore.obs.IDataStreamStore.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.datastore.obs.IDataStreamStore.class},
+                        (proxy, method, args) -> {
+                            if ("get".equals(method.getName())) {
+                                dsGetCalls.incrementAndGet();
+                            }
+                            return method.invoke(realDsStore, args);
+                        });
+        org.sensorhub.api.datastore.obs.IObsStore instrumentedObsStore =
+                (org.sensorhub.api.datastore.obs.IObsStore) Proxy.newProxyInstance(
+                        org.sensorhub.api.datastore.obs.IObsStore.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.datastore.obs.IObsStore.class},
+                        (proxy, method, args) -> {
+                            String name = method.getName();
+                            if ("get".equals(name)) {
+                                obsGetCalls.incrementAndGet();
+                            } else if ("getDataStreams".equals(name)) {
+                                return instrumentedDsStore;
+                            } else if ("selectEntries".equals(name)
+                                    && args != null && args.length >= 1
+                                    && args[0] instanceof org.sensorhub.api.datastore.obs.ObsFilter f) {
+                                recordedSelectEntries.add(f);
+                                if (throwOnSelectEntries) {
+                                    throw new UnsupportedOperationException("Simulated selectEntries unsupported");
+                                }
+                            }
+                            return method.invoke(realObsStore, args);
+                        });
+        org.sensorhub.api.database.IFederatedDatabase instrumentedFedDb =
+                (org.sensorhub.api.database.IFederatedDatabase) Proxy.newProxyInstance(
+                        org.sensorhub.api.database.IFederatedDatabase.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.database.IFederatedDatabase.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getObservationStore" -> instrumentedObsStore;
+                            case "getDataStreamStore" -> instrumentedDsStore;
+                            default -> method.invoke(realDb, args);
+                        });
+        org.sensorhub.api.database.IDatabaseRegistry instrumentedReg =
+                (org.sensorhub.api.database.IDatabaseRegistry) Proxy.newProxyInstance(
+                        org.sensorhub.api.database.IDatabaseRegistry.class.getClassLoader(),
+                        new Class<?>[]{org.sensorhub.api.database.IDatabaseRegistry.class},
+                        (proxy, method, args) -> "getFederatedDatabase".equals(method.getName())
+                                ? instrumentedFedDb
+                                : method.invoke(realHub.getDatabaseRegistry(), args));
+        return (ISensorHub) Proxy.newProxyInstance(
+                ISensorHub.class.getClassLoader(),
+                new Class<?>[]{ISensorHub.class},
+                (proxy, method, args) -> "getDatabaseRegistry".equals(method.getName())
+                        ? instrumentedReg
+                        : method.invoke(realHub, args));
+    }
+
     private static void addHistoricalCompletedStatus(
             MVObsSystemDatabase db,
             AdjudicationControl ctrl,

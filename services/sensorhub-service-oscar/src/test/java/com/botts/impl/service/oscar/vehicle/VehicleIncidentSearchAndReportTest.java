@@ -3094,6 +3094,611 @@ public class VehicleIncidentSearchAndReportTest {
         }
     }
 
+    /**
+     * Simulates {@code PostgisCommandStatusStore} exposing reflective
+     * {@code selectEntriesMatchingResultText} pushdown with newest-first ordering and
+     * {@code maxRows} enforcement, while failing loudly on {@code isEmpty()} / {@code getNumRecords()}.
+     */
+    public static final class ResultTextPushdownStatusStore
+            extends org.sensorhub.api.datastore.command.EmptyCommandStatusStore {
+        record ResultTextCall(
+                org.sensorhub.api.datastore.command.CommandStatusFilter filter,
+                String normalizedAlnumToken,
+                boolean orderedNewestFirst,
+                int maxRows
+        ) {}
+
+        final Map<BigId, ICommandStatus> statuses = new java.util.LinkedHashMap<>();
+        final List<ResultTextCall> pushdownCalls = new ArrayList<>();
+        final List<org.sensorhub.api.datastore.command.CommandStatusFilter> selectEntryFilters = new ArrayList<>();
+        final List<java.util.concurrent.atomic.AtomicBoolean> streamClosedFlags = new ArrayList<>();
+
+        public java.util.stream.Stream<Map.Entry<BigId, ICommandStatus>> selectEntriesMatchingResultText(
+                org.sensorhub.api.datastore.command.CommandStatusFilter filter,
+                String normalizedAlnumToken,
+                boolean orderedNewestFirst,
+                int maxRows
+        ) {
+            pushdownCalls.add(new ResultTextCall(filter, normalizedAlnumToken, orderedNewestFirst, maxRows));
+            var closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            streamClosedFlags.add(closed);
+            var comparator = java.util.Comparator.<Map.Entry<BigId, ICommandStatus>, Instant>comparing(
+                    e -> e.getValue().getReportTime() != null ? e.getValue().getReportTime() : Instant.EPOCH);
+            if (orderedNewestFirst) {
+                comparator = comparator.reversed();
+            }
+            java.util.stream.Stream<Map.Entry<BigId, ICommandStatus>> s = filterByTime(filter).stream()
+                    .filter(e -> matchesSupersetResultText(e.getValue(), normalizedAlnumToken))
+                    .sorted(comparator);
+            if (maxRows > 0) {
+                s = s.limit(maxRows);
+            }
+            return s.toList().stream().onClose(() -> closed.set(true));
+        }
+
+        @Override
+        public java.util.stream.Stream<Map.Entry<BigId, ICommandStatus>> selectEntries(
+                org.sensorhub.api.datastore.command.CommandStatusFilter filter,
+                java.util.Set<CommandStatusField> fields
+        ) {
+            selectEntryFilters.add(filter);
+            return filterByTime(filter).stream();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            throw new AssertionError("PostGIS-like store must never have isEmpty() called");
+        }
+
+        @Override
+        public long getNumRecords() {
+            throw new AssertionError("PostGIS-like store must never have getNumRecords() called");
+        }
+
+        private List<Map.Entry<BigId, ICommandStatus>> filterByTime(
+                org.sensorhub.api.datastore.command.CommandStatusFilter filter
+        ) {
+            var reportTime = filter != null ? filter.getReportTime() : null;
+            List<Map.Entry<BigId, ICommandStatus>> out = new ArrayList<>();
+            for (Map.Entry<BigId, ICommandStatus> entry : statuses.entrySet()) {
+                Instant rt = entry.getValue().getReportTime();
+                if (reportTime != null && rt != null) {
+                    if (reportTime.getMin() != null && rt.isBefore(reportTime.getMin())) {
+                        continue;
+                    }
+                    if (reportTime.getMax() != null && rt.isAfter(reportTime.getMax())) {
+                        continue;
+                    }
+                }
+                out.add(entry);
+            }
+            return out;
+        }
+
+        private static boolean matchesSupersetResultText(ICommandStatus status, String token) {
+            if (status == null || status.getResult() == null || status.getResult().getInlineRecords() == null) {
+                return false;
+            }
+            StringBuilder raw = new StringBuilder();
+            for (DataBlock block : status.getResult().getInlineRecords()) {
+                for (int i = 0; i < block.getAtomCount(); i++) {
+                    String s = block.getStringValue(i);
+                    if (s != null) {
+                        raw.append(s);
+                    }
+                }
+            }
+            return VehicleIncidentAggregator.normalizeVehicleId(raw.toString()).contains(token);
+        }
+    }
+
+    @Test
+    public void combinedHotMatchesExceedingLimitSkipBothPreHotAdjudicationAndColdOcrScans() throws Exception {
+        var sml = new SMLHelper();
+        RADHelper rad = new RADHelper();
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+        DataComponent ocrStruct = rad.createVehicleOcrRecord();
+        LaneSystem dummyLane = new LaneSystem();
+        dummyLane.setParentHub(hub);
+        AdjudicationControl adjControl = new AdjudicationControl(dummyLane) {};
+        Method createResultMethod = AdjudicationControl.class.getDeclaredMethod(
+                "createResultData", Adjudication.class, String.class);
+        createResultMethod.setAccessible(true);
+
+        String laneUid = "urn:osh:system:lane:hot-first-combined-lane";
+        BigId laneSysId = db.getSystemDescStore().add(new SystemWrapper(
+                sml.createPhysicalSystem().uniqueID(laneUid).name("Hot-First Combined Lane").build())).getInternalID();
+        BigId occDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("occupancy")
+                .withRecordDescription(occStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        BigId ocrDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("vehicleOcr")
+                .withRecordDescription(ocrStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        db.getCommandStore().getCommandStreams().add(new CommandStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName(AdjudicationControl.NAME)
+                .withRecordDescription(adjControl.getCommandDescription())
+                .withRecordEncoding(new TextEncodingImpl())
+                .withResultDescription(adjControl.getResultDescription())
+                .withResultEncoding(new TextEncodingImpl())
+                .build());
+
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        ResultTextPushdownStatusStore pushdownStore = new ResultTextPushdownStatusStore();
+        long statusSeq = 90_000L;
+
+        // Seed 20 pre-hot OOLU passes (60..800 days ago) across BOTH adjudications and OCR
+        for (int i = 0; i < 20; i++) {
+            Instant passTime = now.minus(java.time.Duration.ofDays(60L + i * 35L));
+            String code = String.format("OOLU%07d", 1000 + i);
+            String occObsId = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9500 + i, passTime, code);
+            Adjudication adj = new Adjudication.Builder()
+                    .feedback("Historical OOLU pass #" + i)
+                    .adjudicationCode(4)
+                    .isotopes(List.of())
+                    .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                    .filePaths(List.of())
+                    .occupancyObsId(occObsId)
+                    .vehicleId(code)
+                    .build();
+            DataBlock resBlock = (DataBlock) createResultMethod.invoke(adjControl, adj, "gate-op");
+            pushdownStore.statuses.put(
+                    BigId.fromLong(43, statusSeq),
+                    new CommandStatus.Builder()
+                            .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                            .withReportTime(passTime.plusSeconds(20))
+                            .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                            .withResult(CommandResult.withData(resBlock))
+                            .build());
+            statusSeq++;
+        }
+
+        // Seed 4 hot matches across the union (hotAdj ∪ hotOcr): 2 OCR-only + 2 Adjudication-only (> limit=3!)
+        String hotOcrOlder = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9601,
+                now.minus(java.time.Duration.ofDays(4)), "OOLU0000001");
+        String hotOcrNewer = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9602,
+                now.minus(java.time.Duration.ofDays(2)), "OOLU0000002");
+
+        Instant hotAdjOlderTime = now.minus(java.time.Duration.ofDays(3));
+        BigId hotAdjOlderOccId = db.getObservationStore().add(new ObsData.Builder()
+                .withDataStream(occDs)
+                .withPhenomenonTime(hotAdjOlderTime)
+                .withResultTime(hotAdjOlderTime.plusSeconds(5))
+                .withResult(Occupancy.fromOccupancy(new Occupancy.Builder()
+                        .samplingTime(hotAdjOlderTime.plusSeconds(5).getEpochSecond())
+                        .occupancyCount(9603)
+                        .startTime(hotAdjOlderTime.getEpochSecond())
+                        .endTime(hotAdjOlderTime.plusSeconds(5).getEpochSecond())
+                        .gammaAlarm(true)
+                        .maxGammaCount(2050)
+                        .build()))
+                .build());
+        String hotAdjOlder = hub.getIdEncoders().getObsIdEncoder().encodeID(hotAdjOlderOccId);
+        pushdownStore.statuses.put(
+                BigId.fromLong(43, statusSeq),
+                new CommandStatus.Builder()
+                        .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                        .withReportTime(hotAdjOlderTime.plusSeconds(15))
+                        .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .withResult(CommandResult.withData((DataBlock) createResultMethod.invoke(
+                                adjControl,
+                                new Adjudication.Builder()
+                                        .feedback("Hot adj older")
+                                        .adjudicationCode(4)
+                                        .isotopes(List.of())
+                                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                                        .filePaths(List.of())
+                                        .occupancyObsId(hotAdjOlder)
+                                        .vehicleId("OOLU 000000-3")
+                                        .build(),
+                                "gate-op")))
+                        .build());
+        statusSeq++;
+
+        Instant hotAdjNewestTime = now.minus(java.time.Duration.ofDays(1));
+        BigId hotAdjNewestOccId = db.getObservationStore().add(new ObsData.Builder()
+                .withDataStream(occDs)
+                .withPhenomenonTime(hotAdjNewestTime)
+                .withResultTime(hotAdjNewestTime.plusSeconds(5))
+                .withResult(Occupancy.fromOccupancy(new Occupancy.Builder()
+                        .samplingTime(hotAdjNewestTime.plusSeconds(5).getEpochSecond())
+                        .occupancyCount(9604)
+                        .startTime(hotAdjNewestTime.getEpochSecond())
+                        .endTime(hotAdjNewestTime.plusSeconds(5).getEpochSecond())
+                        .gammaAlarm(true)
+                        .maxGammaCount(2150)
+                        .build()))
+                .build());
+        String hotAdjNewest = hub.getIdEncoders().getObsIdEncoder().encodeID(hotAdjNewestOccId);
+        pushdownStore.statuses.put(
+                BigId.fromLong(43, statusSeq),
+                new CommandStatus.Builder()
+                        .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                        .withReportTime(hotAdjNewestTime.plusSeconds(15))
+                        .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .withResult(CommandResult.withData((DataBlock) createResultMethod.invoke(
+                                adjControl,
+                                new Adjudication.Builder()
+                                        .feedback("Hot adj newest")
+                                        .adjudicationCode(4)
+                                        .isotopes(List.of())
+                                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                                        .filePaths(List.of())
+                                        .occupancyObsId(hotAdjNewest)
+                                        .vehicleId("OOLU 000000-4")
+                                        .build(),
+                                "gate-op")))
+                        .build());
+        statusSeq++;
+
+        // Also seed 3 hot EQUALS matches (2 OCR + 1 Adj = 3 > limit=2) + 5 pre-hot EQUALS passes
+        for (int i = 0; i < 5; i++) {
+            Instant t = now.minus(java.time.Duration.ofDays(90L + i * 30L)).plusSeconds(180);
+            String occId = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9700 + i, t, "EXAC1122334");
+            pushdownStore.statuses.put(
+                    BigId.fromLong(43, statusSeq),
+                    new CommandStatus.Builder()
+                            .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                            .withReportTime(t.plusSeconds(20))
+                            .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                            .withResult(CommandResult.withData((DataBlock) createResultMethod.invoke(
+                                    adjControl,
+                                    new Adjudication.Builder()
+                                            .feedback("Pre-hot exact")
+                                            .adjudicationCode(4).isotopes(List.of())
+                                            .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                                            .filePaths(List.of()).occupancyObsId(occId).vehicleId("EXAC 112233-4").build(),
+                                    "gate-op")))
+                            .build());
+            statusSeq++;
+        }
+        addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9750,
+                now.minus(java.time.Duration.ofDays(5)).plusSeconds(180), "EXAC1122334");
+        String eqHot2 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9751,
+                now.minus(java.time.Duration.ofDays(2)).plusSeconds(180), "EXAC1122334");
+        Instant eqHot1Time = now.minus(java.time.Duration.ofDays(1)).plusSeconds(180);
+        BigId eqHot1OccId = db.getObservationStore().add(new ObsData.Builder()
+                .withDataStream(occDs)
+                .withPhenomenonTime(eqHot1Time)
+                .withResultTime(eqHot1Time.plusSeconds(5))
+                .withResult(Occupancy.fromOccupancy(new Occupancy.Builder()
+                        .samplingTime(eqHot1Time.plusSeconds(5).getEpochSecond())
+                        .occupancyCount(9752)
+                        .startTime(eqHot1Time.getEpochSecond())
+                        .endTime(eqHot1Time.plusSeconds(5).getEpochSecond())
+                        .gammaAlarm(true)
+                        .maxGammaCount(1990)
+                        .build()))
+                .build());
+        String eqHot1 = hub.getIdEncoders().getObsIdEncoder().encodeID(eqHot1OccId);
+        pushdownStore.statuses.put(
+                BigId.fromLong(43, statusSeq),
+                new CommandStatus.Builder()
+                        .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                        .withReportTime(eqHot1Time.plusSeconds(15))
+                        .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .withResult(CommandResult.withData((DataBlock) createResultMethod.invoke(
+                                adjControl,
+                                new Adjudication.Builder()
+                                        .feedback("Hot exact adj")
+                                        .adjudicationCode(4).isotopes(List.of())
+                                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                                        .filePaths(List.of()).occupancyObsId(eqHot1).vehicleId("EXAC 112233-4").build(),
+                                "gate-op")))
+                        .build());
+
+        List<org.sensorhub.api.datastore.obs.ObsFilter> coldOcrSelects = new ArrayList<>();
+        IObsSystemDatabase cqlOcrDb = wrapDbWithCqlAwareOcrSelect(db, coldOcrSelects);
+        IObsSystemDatabase combinedDb = (IObsSystemDatabase) java.lang.reflect.Proxy.newProxyInstance(
+                IObsSystemDatabase.class.getClassLoader(),
+                new Class<?>[]{IObsSystemDatabase.class},
+                (proxy, method, args) -> "getCommandStatusStore".equals(method.getName())
+                        ? pushdownStore
+                        : method.invoke(cqlOcrDb, args));
+
+        // 1. STARTS_WITH: 4 combined hot matches (2 OCR + 2 Adj) > limit=3 -> 0 pre-hot adj & 0 pre-hot OCR calls
+        var swSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "OOLU", "OOLU", VehicleIncidentAggregator.MatchMode.STARTS_WITH, "", false, List.of());
+        var swRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                swSpec, Instant.EPOCH, now.plusSeconds(60), 3);
+
+        String cacheKey = String.valueOf(System.identityHashCode(combinedDb));
+        var adjSlot = VehicleIncidentAggregator.ADJ_CACHE_BY_KEY.get(cacheKey);
+        assertNotNull(adjSlot);
+
+        assertEquals("STARTS_WITH must execute 0 pre-hot adjudication pushdown calls when combined hot > limit",
+                0, pushdownStore.pushdownCalls.size());
+        long preHotFallbackAdjCalls = pushdownStore.selectEntryFilters.stream()
+                .filter(f -> f != null && f.getReportTime() != null && f.getReportTime().getMin() != null
+                        && f.getReportTime().getMin().isBefore(adjSlot.hotWindowStart))
+                .count();
+        assertEquals("STARTS_WITH must execute 0 pre-hot adjudication selectEntries calls when combined hot > limit",
+                0L, preHotFallbackAdjCalls);
+        assertEquals("STARTS_WITH must execute 0 cold OCR select calls when combined hot > limit",
+                0, coldOcrSelects.size());
+        assertEquals(3, swRes.passes().size());
+        assertTrue("preTruncatedCount must be > 0 so truncated=true", swRes.preTruncatedCount() > 0);
+        List<String> swIds = swRes.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue("Returned 3 passes must be the 3 newest across hotAdj ∪ hotOcr",
+                swIds.containsAll(List.of(hotAdjOlder, hotOcrNewer, hotAdjNewest)));
+        assertFalse("Oldest hot pass must be truncated out of top 3", swIds.contains(hotOcrOlder));
+
+        // 2. CONTAINS: 4 combined hot matches > limit=3 -> 0 pre-hot adj & 0 pre-hot OCR calls
+        var containsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "000000", "000000", VehicleIncidentAggregator.MatchMode.CONTAINS, "", false, List.of());
+        var containsRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                containsSpec, Instant.EPOCH, now.plusSeconds(60), 3);
+        assertEquals("CONTAINS must execute 0 pre-hot adjudication pushdown calls when combined hot > limit",
+                0, pushdownStore.pushdownCalls.size());
+        assertEquals("CONTAINS must execute 0 cold OCR select calls when combined hot > limit",
+                0, coldOcrSelects.size());
+        assertEquals(3, containsRes.passes().size());
+        assertTrue(containsRes.preTruncatedCount() > 0);
+
+        // 3. EQUALS: 3 combined hot matches (2 OCR + 1 Adj) > limit=2 -> 0 pre-hot adj & 0 pre-hot OCR calls
+        var equalsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "EXAC 112233-4", "EXAC1122334", VehicleIncidentAggregator.MatchMode.EQUALS, "", false, List.of());
+        var eqRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                equalsSpec, Instant.EPOCH, now.plusSeconds(60), 2);
+        assertEquals("EQUALS must execute 0 pre-hot adjudication pushdown calls when combined hot > limit",
+                0, pushdownStore.pushdownCalls.size());
+        assertEquals("EQUALS must execute 0 cold OCR select calls when combined hot > limit",
+                0, coldOcrSelects.size());
+        assertEquals(2, eqRes.passes().size());
+        assertTrue(eqRes.preTruncatedCount() > 0);
+        List<String> eqIds = eqRes.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue(eqIds.containsAll(List.of(eqHot2, eqHot1)));
+
+        // 4. Exact tie (limit=4 == 4 combined hot OOLU matches): OCR limit=1 probe finds older match ->
+        // skips pre-hot adjudication probe completely (0 adj pushdown calls) and sets truncated=true!
+        var tieWithOcrRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                swSpec, Instant.EPOCH, now.plusSeconds(60), 4);
+        assertEquals(4, tieWithOcrRes.passes().size());
+        assertTrue(tieWithOcrRes.preTruncatedCount() >= 1);
+        assertEquals("Exact tie should run 1 limit=1 OCR probe", 1, coldOcrSelects.size());
+        assertEquals(1L, coldOcrSelects.get(0).getLimit());
+        assertEquals("When OCR limit=1 probe already proved truncation, pre-hot adj probe must be skipped",
+                0, pushdownStore.pushdownCalls.size());
+
+        // 5. Exact tie where NO older OCR match exists, ONLY an older Adjudication match exists ->
+        // runs 1 bounded maxRows=1 adjudication pushdown probe and sets truncated=true!
+        Instant adjOnlyHotTime = now.minus(java.time.Duration.ofDays(2)).plusSeconds(500);
+        BigId adjOnlyHotOccId = db.getObservationStore().add(new ObsData.Builder()
+                .withDataStream(occDs).withPhenomenonTime(adjOnlyHotTime).withResultTime(adjOnlyHotTime.plusSeconds(5))
+                .withResult(Occupancy.fromOccupancy(new Occupancy.Builder()
+                        .samplingTime(adjOnlyHotTime.plusSeconds(5).getEpochSecond()).occupancyCount(9801)
+                        .startTime(adjOnlyHotTime.getEpochSecond()).endTime(adjOnlyHotTime.plusSeconds(5).getEpochSecond())
+                        .gammaAlarm(true).maxGammaCount(2000).build()))
+                .build());
+        String adjOnlyHot = hub.getIdEncoders().getObsIdEncoder().encodeID(adjOnlyHotOccId);
+        pushdownStore.statuses.put(
+                BigId.fromLong(43, ++statusSeq),
+                new CommandStatus.Builder()
+                        .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                        .withReportTime(adjOnlyHotTime.plusSeconds(15))
+                        .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .withResult(CommandResult.withData((DataBlock) createResultMethod.invoke(
+                                adjControl,
+                                new Adjudication.Builder().feedback("Tie hot adj").adjudicationCode(4).isotopes(List.of())
+                                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                                        .filePaths(List.of()).occupancyObsId(adjOnlyHot).vehicleId("TIEA0000001").build(),
+                                "gate-op")))
+                        .build());
+
+        Instant adjOnlyPreHotTime = now.minus(java.time.Duration.ofDays(120)).plusSeconds(500);
+        BigId adjOnlyPreHotOccId = db.getObservationStore().add(new ObsData.Builder()
+                .withDataStream(occDs).withPhenomenonTime(adjOnlyPreHotTime).withResultTime(adjOnlyPreHotTime.plusSeconds(5))
+                .withResult(Occupancy.fromOccupancy(new Occupancy.Builder()
+                        .samplingTime(adjOnlyPreHotTime.plusSeconds(5).getEpochSecond()).occupancyCount(9802)
+                        .startTime(adjOnlyPreHotTime.getEpochSecond()).endTime(adjOnlyPreHotTime.plusSeconds(5).getEpochSecond())
+                        .gammaAlarm(true).maxGammaCount(2000).build()))
+                .build());
+        String adjOnlyPreHot = hub.getIdEncoders().getObsIdEncoder().encodeID(adjOnlyPreHotOccId);
+        pushdownStore.statuses.put(
+                BigId.fromLong(43, ++statusSeq),
+                new CommandStatus.Builder()
+                        .withCommand(BigId.fromLong(43, statusSeq + 100_000L))
+                        .withReportTime(adjOnlyPreHotTime.plusSeconds(15))
+                        .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .withResult(CommandResult.withData((DataBlock) createResultMethod.invoke(
+                                adjControl,
+                                new Adjudication.Builder().feedback("Tie pre-hot adj").adjudicationCode(4).isotopes(List.of())
+                                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                                        .filePaths(List.of()).occupancyObsId(adjOnlyPreHot).vehicleId("TIEA0000099").build(),
+                                "gate-op")))
+                        .build());
+
+        // Clear cached slot so newly inserted hot adj is picked up on fresh warmup
+        VehicleIncidentAggregator.ADJ_CACHE_BY_KEY.remove(cacheKey);
+        coldOcrSelects.clear();
+        pushdownStore.pushdownCalls.clear();
+        var tieAdjOnlySpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "TIEA", "TIEA", VehicleIncidentAggregator.MatchMode.STARTS_WITH, "", false, List.of());
+        var tieAdjRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                tieAdjOnlySpec, Instant.EPOCH, now.plusSeconds(60), 1);
+        assertEquals(1, tieAdjRes.passes().size());
+        assertEquals(adjOnlyHot, tieAdjRes.passes().get(0).occupancyObsId());
+        assertTrue("Older adjudication match must set truncated (preTruncatedCount >= 1)",
+                tieAdjRes.preTruncatedCount() >= 1);
+        assertEquals("Exact tie with no older OCR match must run 1 bounded maxRows=1 adj pushdown probe",
+                1, pushdownStore.pushdownCalls.size());
+        assertEquals(1, pushdownStore.pushdownCalls.get(0).maxRows());
+        assertTrue(pushdownStore.streamClosedFlags.get(pushdownStore.streamClosedFlags.size() - 1).get());
+    }
+
+    @Test
+    public void activePrefixWithPartialHotMatchesWalksAdjudicationTimeChunksAndStopsBeforeMultiYearTail() throws Exception {
+        var sml = new SMLHelper();
+        RADHelper rad = new RADHelper();
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        DataComponent occStruct = new OccupancyOutput(new SensorSystem()).getRecordDescription();
+        DataComponent ocrStruct = rad.createVehicleOcrRecord();
+        LaneSystem dummyLane = new LaneSystem();
+        dummyLane.setParentHub(hub);
+        AdjudicationControl adjControl = new AdjudicationControl(dummyLane) {};
+        Method createResultMethod = AdjudicationControl.class.getDeclaredMethod(
+                "createResultData", Adjudication.class, String.class);
+        createResultMethod.setAccessible(true);
+
+        String laneUid = "urn:osh:system:lane:chunked-adj-pushdown-lane";
+        BigId laneSysId = db.getSystemDescStore().add(new SystemWrapper(
+                sml.createPhysicalSystem().uniqueID(laneUid).name("Chunked Adj Pushdown Lane").build())).getInternalID();
+        BigId occDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("occupancy")
+                .withRecordDescription(occStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        BigId ocrDs = db.getObservationStore().getDataStreams().add(new DataStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName("vehicleOcr")
+                .withRecordDescription(ocrStruct)
+                .withRecordEncoding(new TextEncodingImpl())
+                .build()).getInternalID();
+        db.getCommandStore().getCommandStreams().add(new CommandStreamInfo.Builder()
+                .withSystem(new FeatureId(laneSysId, laneUid))
+                .withName(AdjudicationControl.NAME)
+                .withRecordDescription(adjControl.getCommandDescription())
+                .withRecordEncoding(new TextEncodingImpl())
+                .withResultDescription(adjControl.getResultDescription())
+                .withResultEncoding(new TextEncodingImpl())
+                .build());
+
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        ResultTextPushdownStatusStore pushdownStore = new ResultTextPushdownStatusStore();
+
+        java.util.function.BiFunction<Instant, String, String> seedAdjOnlyPass = (passTime, vehicleCode) -> {
+            try {
+                BigId occBigId = db.getObservationStore().add(new ObsData.Builder()
+                        .withDataStream(occDs)
+                        .withPhenomenonTime(passTime)
+                        .withResultTime(passTime.plusSeconds(5))
+                        .withResult(Occupancy.fromOccupancy(new Occupancy.Builder()
+                                .samplingTime(passTime.plusSeconds(5).getEpochSecond())
+                                .occupancyCount((int) (passTime.getEpochSecond() % 100_000L))
+                                .startTime(passTime.getEpochSecond())
+                                .endTime(passTime.plusSeconds(5).getEpochSecond())
+                                .gammaAlarm(true)
+                                .maxGammaCount(2100)
+                                .build()))
+                        .build());
+                String encObsId = hub.getIdEncoders().getObsIdEncoder().encodeID(occBigId);
+                Adjudication adj = new Adjudication.Builder()
+                        .feedback("Chunked adj " + vehicleCode)
+                        .adjudicationCode(4).isotopes(List.of())
+                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                        .filePaths(List.of()).occupancyObsId(encObsId).vehicleId(vehicleCode).build();
+                DataBlock resBlock = (DataBlock) createResultMethod.invoke(adjControl, adj, "gate-op");
+                long seq = pushdownStore.statuses.size() + 200_000L;
+                pushdownStore.statuses.put(
+                        BigId.fromLong(43, seq),
+                        new CommandStatus.Builder()
+                                .withCommand(BigId.fromLong(43, seq + 500_000L))
+                                .withReportTime(passTime.plusSeconds(15))
+                                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                                .withResult(CommandResult.withData(resBlock))
+                                .build());
+                return encObsId;
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        };
+
+        // 2 hot matches (< 30d): 0 < 2 < limit=5
+        String hot1 = seedAdjOnlyPass.apply(now.minus(java.time.Duration.ofDays(1)), "OLU00000001");
+        String hot2 = seedAdjOnlyPass.apply(now.minus(java.time.Duration.ofDays(3)), "OLU00000002");
+
+        // 4 pre-hot adjudication matches inside Chunk 0 (90d: days 45..100 ago) + 1 OCR-only match at day 40 ago
+        String ocrMidDay40 = addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9910,
+                now.minus(java.time.Duration.ofDays(40)), "OLU00000099");
+        String adjMidDay50 = seedAdjOnlyPass.apply(now.minus(java.time.Duration.ofDays(50)), "OLU00000003");
+        String adjMidDay70 = seedAdjOnlyPass.apply(now.minus(java.time.Duration.ofDays(70)), "OLU00000004");
+        seedAdjOnlyPass.apply(now.minus(java.time.Duration.ofDays(85)), "OLU00000005");
+        seedAdjOnlyPass.apply(now.minus(java.time.Duration.ofDays(100)), "OLU00000006");
+
+        // 8 multi-year historical passes (400..2500 days ago) across BOTH adj and OCR — must NEVER be scanned!
+        for (int i = 0; i < 8; i++) {
+            Instant ancient = now.minus(java.time.Duration.ofDays(400L + i * 300L));
+            seedAdjOnlyPass.apply(ancient, String.format("OLU0%07d", 500 + i));
+            addSimpleOccupancyAndOcr(occDs, ocrDs, ocrStruct, 9950 + i, ancient.plusSeconds(60),
+                    String.format("OLU0%07d", 600 + i));
+        }
+
+        List<org.sensorhub.api.datastore.obs.ObsFilter> coldOcrSelects = new ArrayList<>();
+        IObsSystemDatabase cqlOcrDb = wrapDbWithCqlAwareOcrSelect(db, coldOcrSelects);
+        IObsSystemDatabase combinedDb = (IObsSystemDatabase) java.lang.reflect.Proxy.newProxyInstance(
+                IObsSystemDatabase.class.getClassLoader(),
+                new Class<?>[]{IObsSystemDatabase.class},
+                (proxy, method, args) -> "getCommandStatusStore".equals(method.getName())
+                        ? pushdownStore
+                        : method.invoke(cqlOcrDb, args));
+
+        Instant multiYearCutoff = now.minus(java.time.Duration.ofDays(200));
+
+        // 1. STARTS_WITH "OLU0" with limit=5:
+        //    Adj stops after Chunk 0 (90d: 2 hot + 4 adj = 6 > 5) without scanning Years 1..7,
+        //    and tightened OCR scan still picks up the newer day-40 OCR-only pass without scanning Years 1..7!
+        var swSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "OLU0", "OLU0", VehicleIncidentAggregator.MatchMode.STARTS_WITH, "", false, List.of());
+        var swRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                swSpec, Instant.EPOCH, now.plusSeconds(60), 5);
+
+        assertEquals("Pre-hot adjudication scan must stop after Chunk 0 (90d) once > 5 matches are found",
+                1, pushdownStore.pushdownCalls.size());
+        assertEquals("Chunk 0 pushdown must pass maxRows=0", 0, pushdownStore.pushdownCalls.get(0).maxRows());
+        assertTrue("Pre-hot adjudication Chunk 0 must not scan older multi-year ranges: min="
+                        + pushdownStore.pushdownCalls.get(0).filter().getReportTime().getMin(),
+                pushdownStore.pushdownCalls.get(0).filter().getReportTime().getMin().isAfter(multiYearCutoff));
+        assertFalse("Tightened OCR scan must inspect recent pre-hot window to catch newer day-40 OCR pass",
+                coldOcrSelects.isEmpty());
+        for (var f : coldOcrSelects) {
+            assertTrue("Tightened OCR scan must NEVER scan multi-year tail: min=" + f.getResultTime().getMin(),
+                    f.getResultTime().getMin().isAfter(multiYearCutoff));
+        }
+
+        assertEquals(5, swRes.passes().size());
+        assertTrue("preTruncatedCount must be >= 1 (truncated=true)", swRes.preTruncatedCount() >= 1);
+        List<String> returnedIds = swRes.passes().stream()
+                .map(VehicleIncidentAggregator.VehiclePassRecord::occupancyObsId)
+                .toList();
+        assertTrue("Top 5 newest passes must include hot1, hot2, day-40 OCR pass, day-50 adj, and day-70 adj",
+                returnedIds.containsAll(List.of(hot1, hot2, ocrMidDay40, adjMidDay50, adjMidDay70)));
+
+        // 2. CONTAINS "LU000" with exact tie after Chunk 0 (limit=6: 2 hot + 4 adj in Chunk 0 == 6):
+        //    Chunk 0 scan (maxRows=0) + 1 bounded maxRows=1 pushdown probe on remaining older range!
+        pushdownStore.pushdownCalls.clear();
+        coldOcrSelects.clear();
+        var containsSpec = new VehicleIncidentAggregator.VehicleIncidentSpec(
+                "LU000", "LU000", VehicleIncidentAggregator.MatchMode.CONTAINS, "", false, List.of());
+        var tieRes = VehicleIncidentAggregator.collectLocalNodePasses(
+                oscarModule, combinedDb, "primary-gate-node", "Primary Gate",
+                containsSpec, Instant.EPOCH, now.plusSeconds(60), 6);
+        assertEquals("Exact tie after Chunk 0 must run Chunk 0 (maxRows=0) + 1 bounded probe (maxRows=1)",
+                2, pushdownStore.pushdownCalls.size());
+        assertEquals(0, pushdownStore.pushdownCalls.get(0).maxRows());
+        assertTrue(pushdownStore.pushdownCalls.get(0).filter().getReportTime().getMin().isAfter(multiYearCutoff));
+        assertEquals(1, pushdownStore.pushdownCalls.get(1).maxRows());
+        assertEquals(6, tieRes.passes().size());
+        assertTrue("Probe finding older match must keep preTruncatedCount >= 1", tieRes.preTruncatedCount() >= 1);
+    }
+
     private static IObsSystemDatabase wrapDbWithCqlAwareOcrSelect(
             IObsSystemDatabase baseDb,
             List<org.sensorhub.api.datastore.obs.ObsFilter> recordedColdSelects
