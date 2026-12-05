@@ -97,10 +97,12 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals("", status.get("lastError"));
 
             // Starter template must be valid org.oscar.diagnostics-pack v1 JSON using exact built-in parameter keys
+            // and include a complete read-only activeRuleCatalog covering all 20 built-in rules
             String templateJson = mgr.buildStarterTemplateJson();
             JsonObject tplObj = JsonParser.parseString(templateJson).getAsJsonObject();
             assertEquals(DiagnosticsExtensionManager.SCHEMA, tplObj.get("schema").getAsString());
             assertEquals(1, tplObj.get("version").getAsInt());
+            assertTrue(tplObj.get("usageNote").getAsString().contains("activeRuleCatalog"));
             JsonObject tplOverrides = tplObj.getAsJsonObject("ruleParameterOverrides");
             assertNotNull(tplOverrides);
             assertEquals(
@@ -109,22 +111,45 @@ public class DiagnosticsExtensionManagerTest {
                             .get("diurnalAmplitudeThresholdPct").getAsDouble(),
                     0.0001
             );
+            JsonArray tplCatalog = tplObj.getAsJsonArray("activeRuleCatalog");
+            assertNotNull("Starter template must include activeRuleCatalog", tplCatalog);
+            assertEquals(20, tplCatalog.size());
+            JsonObject tplSeasonal = findCatalogEntry(tplCatalog, BuiltinSubsystemAssessmentRules.RULE_GAMMA_SEASONAL);
+            assertNotNull("Starter template activeRuleCatalog must include Rule #20 (seasonal-and-yoy)", tplSeasonal);
+            assertEquals("DIAG-GAMMA-SEASONAL", tplSeasonal.get("targetDtc").getAsString());
+            assertTrue(tplSeasonal.get("enabled").getAsBoolean());
+            assertEquals(6, tplSeasonal.getAsJsonArray("parameters").size());
 
-            // Export must also be valid org.oscar.diagnostics-pack v1 JSON and re-uploadable
+            // Export must remain delta-only in ruleParameterOverrides ({} on defaults) while exposing all 20
+            // active rules + bounds in activeRuleCatalog, and must be directly re-uploadable verbatim
             String exportJson = mgr.exportActivePackJson();
             JsonObject expObj = JsonParser.parseString(exportJson).getAsJsonObject();
             assertEquals(DiagnosticsExtensionManager.SCHEMA, expObj.get("schema").getAsString());
             assertEquals(1, expObj.get("version").getAsInt());
             assertTrue(expObj.get("disabledRuleIds").isJsonArray());
             assertTrue(expObj.get("ruleParameterOverrides").isJsonObject());
+            assertEquals("Default export ruleParameterOverrides must stay pure delta (empty)",
+                    0, expObj.getAsJsonObject("ruleParameterOverrides").size());
+            JsonArray expCatalog = expObj.getAsJsonArray("activeRuleCatalog");
+            assertNotNull("Exported pack must include activeRuleCatalog", expCatalog);
+            assertEquals(20, expCatalog.size());
+            JsonObject expSeasonal = findCatalogEntry(expCatalog, BuiltinSubsystemAssessmentRules.RULE_GAMMA_SEASONAL);
+            assertNotNull(expSeasonal);
+            assertEquals(6, expSeasonal.getAsJsonArray("parameters").size());
 
-            // Uploading the starter template directly must succeed cleanly
+            // Uploading both the starter template and exported pack verbatim (with activeRuleCatalog) must succeed
             Path tplFile = root.resolve("oscar-diagnostics-pack-template.json");
             Files.writeString(tplFile, templateJson, StandardCharsets.UTF_8);
             Map<String, Object> afterTpl = mgr.installFromFile("oscar-diagnostics-pack-template.json", tplFile);
             assertEquals(Boolean.TRUE, afterTpl.get("customActive"));
             assertEquals("json-pack", afterTpl.get("packageKind"));
             assertNotNull(afterTpl.get("loadedAt"));
+
+            Path expFile = root.resolve("oscar-diagnostics-pack-export.json");
+            Files.writeString(expFile, exportJson, StandardCharsets.UTF_8);
+            Map<String, Object> afterExp = mgr.installFromFile("oscar-diagnostics-pack-export.json", expFile);
+            assertEquals(Boolean.TRUE, afterExp.get("customActive"));
+            assertEquals(0, afterExp.get("parameterOverrideCount"));
 
             mgr.resetToDefault();
             assertEquals(Boolean.FALSE, mgr.getStatus().get("customActive"));
@@ -206,16 +231,39 @@ public class DiagnosticsExtensionManagerTest {
             assertNotNull("Lowered 12% runtime override must trigger DIAG-GAMMA-DIURNAL",
                     findIndicator(tunedEval, DtcCode.DIAG_GAMMA_DIURNAL, "lane-15pct"));
 
-            // Export reflects active overrides and disabled rules
-            JsonObject exported = JsonParser.parseString(mgr.exportActivePackJson()).getAsJsonObject();
+            // Export reflects active delta overrides, disabled rules, and live effective values in activeRuleCatalog
+            String activeExportJson = mgr.exportActivePackJson();
+            JsonObject exported = JsonParser.parseString(activeExportJson).getAsJsonObject();
             assertEquals("port-coastal-tuning", exported.get("packId").getAsString());
             assertEquals("2.3.0", exported.get("packVersion").getAsString());
             JsonArray expDisabled = exported.getAsJsonArray("disabledRuleIds");
             assertEquals(1, expDisabled.size());
             assertEquals(BuiltinSubsystemAssessmentRules.RULE_TAMPER_FLAP, expDisabled.get(0).getAsString());
+            assertEquals(1, exported.getAsJsonObject("ruleParameterOverrides").size());
             assertEquals(12.0, exported.getAsJsonObject("ruleParameterOverrides")
                     .getAsJsonObject(BuiltinSubsystemAssessmentRules.RULE_GAMMA_DIURNAL)
                     .get("diurnalAmplitudeThresholdPct").getAsDouble(), 0.001);
+            JsonArray activeCatalog = exported.getAsJsonArray("activeRuleCatalog");
+            assertEquals(20, activeCatalog.size());
+            JsonObject catTamper = findCatalogEntry(activeCatalog, BuiltinSubsystemAssessmentRules.RULE_TAMPER_FLAP);
+            assertNotNull(catTamper);
+            assertFalse("Disabled rule must show enabled=false in activeRuleCatalog", catTamper.get("enabled").getAsBoolean());
+            JsonObject catDiurnal = findCatalogEntry(activeCatalog, BuiltinSubsystemAssessmentRules.RULE_GAMMA_DIURNAL);
+            assertNotNull(catDiurnal);
+            assertTrue(catDiurnal.get("enabled").getAsBoolean());
+            JsonObject catDiurnalParam = findCatalogParam(catDiurnal, "diurnalAmplitudeThresholdPct");
+            assertNotNull(catDiurnalParam);
+            assertEquals(20.0, catDiurnalParam.get("defaultValue").getAsDouble(), 0.001);
+            assertEquals(12.0, catDiurnalParam.get("effectiveValue").getAsDouble(), 0.001);
+            assertEquals(5.0, catDiurnalParam.get("minValue").getAsDouble(), 0.001);
+            assertEquals(80.0, catDiurnalParam.get("maxValue").getAsDouble(), 0.001);
+
+            // Re-uploading the exported active JSON verbatim must preserve overrides and disabled rules cleanly
+            Path reuploadFile = root.resolve("reupload-coastal.json");
+            Files.writeString(reuploadFile, activeExportJson, StandardCharsets.UTF_8);
+            Map<String, Object> afterReupload = mgr.installFromFile("reupload-coastal.json", reuploadFile);
+            assertEquals(1, afterReupload.get("disabledRuleCount"));
+            assertEquals(2, afterReupload.get("parameterOverrideCount"));
 
             // Simulate OSCAR restart / upgrade: brand-new manager & healthManager on same extensions dir
             mgr.shutdown();
@@ -722,6 +770,27 @@ public class DiagnosticsExtensionManagerTest {
         for (DiagnosticIndicator ind : res.indicators()) {
             if (code.code().equals(ind.dtcCode) && targetUid.equals(ind.targetUid)) {
                 return ind;
+            }
+        }
+        return null;
+    }
+
+    private static JsonObject findCatalogEntry(JsonArray catalog, String ruleId) {
+        for (int i = 0; i < catalog.size(); i++) {
+            JsonObject obj = catalog.get(i).getAsJsonObject();
+            if (ruleId.equals(obj.get("ruleId").getAsString())) {
+                return obj;
+            }
+        }
+        return null;
+    }
+
+    private static JsonObject findCatalogParam(JsonObject ruleEntry, String paramName) {
+        JsonArray params = ruleEntry.getAsJsonArray("parameters");
+        for (int i = 0; i < params.size(); i++) {
+            JsonObject p = params.get(i).getAsJsonObject();
+            if (paramName.equals(p.get("name").getAsString())) {
+                return p;
             }
         }
         return null;
