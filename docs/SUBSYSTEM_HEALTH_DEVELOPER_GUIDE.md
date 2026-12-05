@@ -460,7 +460,7 @@ In `OSCARServiceConfig -> subsystemDiagnosticsConfig`:
 
 ### Runtime Extension Domain #8: Hot-Swappable Predictive Maintenance Packs & SPI Plugins (`/extensions`)
 
-In OSCAR 4.1.2+, administrators can deploy, export, and reset custom Layer 1 rule overrides, Layer 1 `SubsystemAssessmentRule` JAR plugins, and Layer 2 `EquipmentDiagnosticAdvisor` JAR plugins directly from **OSCAR Viewer -> Runtime Extensions -> Predictive Maintenance** (`/extensions`, puzzle-piece icon) with **zero downtime** and **1-click Reset to Shipped Default**.
+In OSCAR 4.1.3+, administrators can deploy, export, and reset custom Layer 1 rule overrides, Layer 1 `SubsystemAssessmentRule` JAR plugins, and Layer 2 `EquipmentDiagnosticAdvisor` JAR plugins directly from **OSCAR Viewer -> Runtime Extensions -> Predictive Maintenance** (`/extensions`, puzzle-piece icon) with **zero downtime** and **1-click Reset to Shipped Default**.
 
 Uploaded packages persist outside the container image in `/var/lib/oscar/extensions/diagnostics/` (`extensions/diagnostics/` with an atomic `.active-file` marker and private `0700` staging copies so Windows file locks never block hot-swaps or resets) and survive every future `oscar upgrade` automatically.
 
