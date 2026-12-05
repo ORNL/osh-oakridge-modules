@@ -19,6 +19,7 @@ import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.Bac
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.DiagnosticIndicator;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.HostHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneHourRollup;
+import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.LaneMonthSeasonalSummary;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.MobileHourRollup;
 import com.botts.impl.service.oscar.diagnostics.health.SubsystemHealthModels.ServiceAnnotation;
 import com.google.gson.Gson;
@@ -55,6 +56,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.YearMonth;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -104,7 +106,9 @@ public final class SubsystemHealthStore {
     public static final int MAX_ANNOTATIONS = 5_000;
     public static final int MAX_INDICATORS = 2_000;
     public static final long MAX_STATE_FILE_BYTES = 8L * 1024L * 1024L;
+    public static final int DEFAULT_SEASONAL_MAX_MONTHS = 120;
     static final int MAX_CACHED_COLD_LANE_MONTHS = 4;
+    static final int MAX_CACHED_SEASONAL_MONTHS = 240;
 
     private static final DateTimeFormatter SHARD_MONTH_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM", Locale.ROOT).withZone(ZoneOffset.UTC);
@@ -134,6 +138,17 @@ public final class SubsystemHealthStore {
             long fileSize,
             long lastModifiedMillis,
             Map<String, List<LaneHourRollup>> byLaneUid
+    ) {}
+
+    private record SeasonalMonthCacheKey(
+            String monthKey,
+            String zoneId
+    ) {}
+
+    private record CachedSeasonalMonth(
+            long fileSize,
+            long lastModifiedMillis,
+            Map<String, LaneMonthSeasonalSummary> byLaneUid
     ) {}
 
     private static Set<String> collectFieldsByType(Class<?> clazz, boolean floatingOnly) {
@@ -200,7 +215,16 @@ public final class SubsystemHealthStore {
                     return size() > MAX_CACHED_COLD_LANE_MONTHS;
                 }
             };
+    private final Object seasonalCacheLock = new Object();
+    private final Map<SeasonalMonthCacheKey, CachedSeasonalMonth> seasonalMonthCache =
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<SeasonalMonthCacheKey, CachedSeasonalMonth> eldest) {
+                    return size() > MAX_CACHED_SEASONAL_MONTHS;
+                }
+            };
     private long coldLaneDiskReadCount = 0L;
+    private long seasonalMonthDiskReadCount = 0L;
     private long indicatorsDiskWriteCount = 0L;
     private long annotationsDiskWriteCount = 0L;
 
@@ -1108,6 +1132,167 @@ public final class SubsystemHealthStore {
         return out;
     }
 
+    /**
+     * Queries lightweight monthly seasonal summaries across up to {@link #DEFAULT_SEASONAL_MAX_MONTHS}
+     * (120 months = 10 years) in the host's default local timezone.
+     */
+    public Map<String, List<LaneMonthSeasonalSummary>> queryLaneMonthlySeasonalSummaries() {
+        return queryLaneMonthlySeasonalSummaries(DEFAULT_SEASONAL_MAX_MONTHS, ZoneId.systemDefault());
+    }
+
+    /**
+     * Queries lightweight monthly seasonal summaries (~200 bytes/entry per lane-month) across up to
+     * {@code maxMonths} calendar months (default {@code 120}, capped at {@code 240}) using {@code zone}
+     * for local quiet pre-dawn ({@code 02:00-05:00}) and afternoon peak ({@code 12:00-16:00}) windows.
+     *
+     * <p>Streams closed monthly {@code .ndjson.gz} shards one month at a time without hydrating multi-year
+     * raw {@link LaneHourRollup} lists into heap, caching each closed month keyed by
+     * {@code (monthKey, zoneId, fileMtimeMs, fileSizeBytes)} and computing the current open UTC month
+     * (and any dirty unflushed month) live from hot RAM + its current shard.
+     */
+    public Map<String, List<LaneMonthSeasonalSummary>> queryLaneMonthlySeasonalSummaries(int maxMonths, ZoneId zone) {
+        int limit = Math.max(1, Math.min(240, maxMonths <= 0 ? DEFAULT_SEASONAL_MAX_MONTHS : maxMonths));
+        ZoneId effectiveZone = zone != null ? zone : ZoneId.systemDefault();
+        String currentUtcMonth = monthKey(clock.instant().getEpochSecond());
+
+        java.util.TreeSet<String> discoveredMonths = new java.util.TreeSet<>();
+        if (Files.isDirectory(lanesRollupDir, LinkOption.NOFOLLOW_LINKS)) {
+            try (Stream<Path> files = Files.list(lanesRollupDir)) {
+                files.forEach(p -> {
+                    if (Files.isSymbolicLink(p) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                        return;
+                    }
+                    String name = p.getFileName().toString();
+                    if (name.endsWith(SHARD_EXT)) {
+                        String key = name.substring(0, name.length() - SHARD_EXT.length());
+                        if (SHARD_KEY_PATTERN.matcher(key).matches()) {
+                            discoveredMonths.add(key);
+                        }
+                    }
+                });
+            } catch (IOException ignored) {
+            }
+        }
+
+        Set<String> dirtySnapshot;
+        lock.readLock().lock();
+        try {
+            dirtySnapshot = new HashSet<>(dirtyLaneMonths);
+            for (TreeMap<Long, LaneHourRollup> series : hotLaneRollups.values()) {
+                for (Long epochSec : series.keySet()) {
+                    discoveredMonths.add(monthKey(epochSec));
+                }
+            }
+        } finally {
+            lock.readLock().unlock();
+        }
+
+        if (discoveredMonths.isEmpty()) {
+            return Map.of();
+        }
+
+        List<String> orderedMonths = new ArrayList<>(discoveredMonths);
+        if (orderedMonths.size() > limit) {
+            orderedMonths = orderedMonths.subList(orderedMonths.size() - limit, orderedMonths.size());
+        }
+
+        Map<String, List<LaneMonthSeasonalSummary>> byLane = new LinkedHashMap<>();
+        for (String monthKey : orderedMonths) {
+            boolean isLiveOrDirty = monthKey.compareTo(currentUtcMonth) >= 0 || dirtySnapshot.contains(monthKey);
+            Map<String, LaneMonthSeasonalSummary> monthSummaries = isLiveOrDirty
+                    ? computeLiveLaneMonthSeasonalSummaries(monthKey, effectiveZone)
+                    : readOrCacheClosedLaneMonthSeasonalSummaries(monthKey, effectiveZone);
+            for (Map.Entry<String, LaneMonthSeasonalSummary> e : monthSummaries.entrySet()) {
+                byLane.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(e.getValue());
+            }
+        }
+
+        Map<String, List<LaneMonthSeasonalSummary>> frozen = new LinkedHashMap<>(byLane.size());
+        for (Map.Entry<String, List<LaneMonthSeasonalSummary>> e : byLane.entrySet()) {
+            frozen.put(e.getKey(), List.copyOf(e.getValue()));
+        }
+        return java.util.Collections.unmodifiableMap(frozen);
+    }
+
+    private Map<String, LaneMonthSeasonalSummary> readOrCacheClosedLaneMonthSeasonalSummaries(
+            String monthKey,
+            ZoneId zone
+    ) {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            return Map.of();
+        }
+        Path shardFile = lanesRollupDir.resolve(monthKey + SHARD_EXT);
+        BasicFileAttributes attrs = readRegularFileAttributes(shardFile);
+        SeasonalMonthCacheKey cacheKey = new SeasonalMonthCacheKey(monthKey, zone.getId());
+        if (attrs == null) {
+            synchronized (seasonalCacheLock) {
+                seasonalMonthCache.remove(cacheKey);
+            }
+            return Map.of();
+        }
+        long size = attrs.size();
+        long mtime = attrs.lastModifiedTime().toMillis();
+        synchronized (seasonalCacheLock) {
+            CachedSeasonalMonth cached = seasonalMonthCache.get(cacheKey);
+            if (cached != null && cached.fileSize() == size && cached.lastModifiedMillis() == mtime) {
+                return cached.byLaneUid();
+            }
+        }
+
+        // Stream/parse strictly this single monthly shard and immediately discard raw hourly rows after summarizing.
+        List<LaneHourRollup> rows = readShard(lanesRollupDir, monthKey, LaneHourRollup.class, null);
+        Map<String, List<LaneHourRollup>> grouped = new LinkedHashMap<>();
+        for (LaneHourRollup r : rows) {
+            if (r != null && r.laneUid != null && !r.laneUid.isBlank()) {
+                grouped.computeIfAbsent(r.laneUid, k -> new ArrayList<>()).add(r);
+            }
+        }
+        Map<String, LaneMonthSeasonalSummary> summaries =
+                SeasonalAnalysisEngine.summarizeLaneMonth(monthKey, grouped, zone);
+
+        synchronized (seasonalCacheLock) {
+            seasonalMonthDiskReadCount++;
+            seasonalMonthCache.put(cacheKey, new CachedSeasonalMonth(size, mtime, summaries));
+        }
+        return summaries;
+    }
+
+    private Map<String, LaneMonthSeasonalSummary> computeLiveLaneMonthSeasonalSummaries(
+            String monthKey,
+            ZoneId zone
+    ) {
+        if (monthKey == null || !SHARD_KEY_PATTERN.matcher(monthKey).matches()) {
+            return Map.of();
+        }
+        Map<String, TreeMap<Long, LaneHourRollup>> merged = new LinkedHashMap<>();
+        for (LaneHourRollup r : readShard(lanesRollupDir, monthKey, LaneHourRollup.class, null)) {
+            if (r != null && r.laneUid != null && !r.laneUid.isBlank()) {
+                merged.computeIfAbsent(r.laneUid, k -> new TreeMap<>()).put(r.bucketHourEpochSec, r);
+            }
+        }
+        lock.readLock().lock();
+        try {
+            for (Map.Entry<String, TreeMap<Long, LaneHourRollup>> e : hotLaneRollups.entrySet()) {
+                String uid = e.getKey();
+                for (LaneHourRollup r : e.getValue().values()) {
+                    if (r != null && monthKey.equals(monthKey(r.bucketHourEpochSec))) {
+                        merged.computeIfAbsent(uid, k -> new TreeMap<>()).put(r.bucketHourEpochSec, r);
+                    }
+                }
+            }
+        } finally {
+            lock.readLock().unlock();
+        }
+        if (merged.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, List<LaneHourRollup>> grouped = new LinkedHashMap<>(merged.size());
+        for (Map.Entry<String, TreeMap<Long, LaneHourRollup>> e : merged.entrySet()) {
+            grouped.put(e.getKey(), new ArrayList<>(e.getValue().values()));
+        }
+        return SeasonalAnalysisEngine.summarizeLaneMonth(monthKey, grouped, zone);
+    }
+
     public Map<String, List<MobileHourRollup>> queryMobileRollups(long startEpochSec, long endEpochSec, String deviceUidFilter) {
         lock.readLock().lock();
         Map<String, TreeMap<Long, MobileHourRollup>> result = new LinkedHashMap<>();
@@ -1340,6 +1525,12 @@ public final class SubsystemHealthStore {
     long coldLaneDiskReadCount() {
         synchronized (coldCacheLock) {
             return coldLaneDiskReadCount;
+        }
+    }
+
+    long seasonalMonthDiskReadCount() {
+        synchronized (seasonalCacheLock) {
+            return seasonalMonthDiskReadCount;
         }
     }
 
@@ -1602,6 +1793,9 @@ public final class SubsystemHealthStore {
             if (lanesRollupDir.equals(dir)) {
                 synchronized (coldCacheLock) {
                     coldLaneMonthCache.remove(monthKey);
+                }
+                synchronized (seasonalCacheLock) {
+                    seasonalMonthCache.keySet().removeIf(k -> monthKey.equals(k.monthKey()));
                 }
             }
         } finally {

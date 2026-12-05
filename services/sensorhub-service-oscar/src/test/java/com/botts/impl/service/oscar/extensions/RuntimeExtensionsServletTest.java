@@ -330,7 +330,7 @@ public class RuntimeExtensionsServletTest {
             assertEquals(403, invoke(servlet, "POST", "/diagnostics/upload", "admin", Map.of("fileName", "p.json"), "{}".getBytes(StandardCharsets.UTF_8), crossOriginHeaders).status);
             assertEquals(403, invoke(servlet, "POST", "/diagnostics/action", "admin", Map.of(), "{\"action\":\"reset\"}".getBytes(StandardCharsets.UTF_8), crossOriginHeaders).status);
 
-            // 4. Admin GET /status includes built-in diagnostics status (19 rules / 6 advisors)
+            // 4. Admin GET /status includes built-in diagnostics status (20 rules / 6 advisors)
             MockResp initStatus = invoke(servlet, "GET", "/status", "admin", Map.of(), null, Map.of());
             assertEquals(200, initStatus.status);
             JsonObject diagInit = JsonParser.parseString(initStatus.bodyString()).getAsJsonObject().getAsJsonObject("diagnostics");
@@ -338,8 +338,8 @@ public class RuntimeExtensionsServletTest {
             assertEquals("builtin", diagInit.get("activeSource").getAsString());
             assertFalse(diagInit.get("customActive").getAsBoolean());
             assertEquals("builtin", diagInit.get("packageKind").getAsString());
-            assertEquals(19, diagInit.get("builtinRuleCount").getAsInt());
-            assertEquals(19, diagInit.get("totalRuleCount").getAsInt());
+            assertEquals(20, diagInit.get("builtinRuleCount").getAsInt());
+            assertEquals(20, diagInit.get("totalRuleCount").getAsInt());
             assertEquals(6, diagInit.get("builtinAdvisorCount").getAsInt());
             assertEquals(6, diagInit.get("totalAdvisorCount").getAsInt());
 

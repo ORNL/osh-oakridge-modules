@@ -85,9 +85,9 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals("builtin", status.get("activeSource"));
             assertEquals(Boolean.FALSE, status.get("customActive"));
             assertEquals("builtin", status.get("packageKind"));
-            assertEquals(19, status.get("builtinRuleCount"));
+            assertEquals(20, status.get("builtinRuleCount"));
             assertEquals(0, status.get("customRuleCount"));
-            assertEquals(19, status.get("totalRuleCount"));
+            assertEquals(20, status.get("totalRuleCount"));
             assertEquals(0, status.get("disabledRuleCount"));
             assertEquals(0, status.get("parameterOverrideCount"));
             assertEquals(6, status.get("builtinAdvisorCount"));
@@ -180,9 +180,9 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals("port-coastal-tuning", status.get("packId"));
             assertEquals("2.3.0", status.get("packVersion"));
             assertEquals("Coastal Port Diurnal Tuning", status.get("displayName"));
-            assertEquals(19, status.get("builtinRuleCount"));
+            assertEquals(20, status.get("builtinRuleCount"));
             assertEquals(0, status.get("customRuleCount"));
-            assertEquals(19, status.get("totalRuleCount"));
+            assertEquals(20, status.get("totalRuleCount"));
             assertEquals(1, status.get("disabledRuleCount"));
             assertEquals(List.of(BuiltinSubsystemAssessmentRules.RULE_TAMPER_FLAP), status.get("disabledRuleIds"));
             assertEquals(2, status.get("parameterOverrideCount"));
@@ -358,9 +358,9 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals("spi-jar", status.get("packageKind"));
             assertEquals("acme-portal-spi-pack", status.get("packId"));
             assertEquals("1.4.0", status.get("packVersion"));
-            assertEquals(19, status.get("builtinRuleCount"));
+            assertEquals(20, status.get("builtinRuleCount"));
             assertEquals(1, status.get("customRuleCount"));
-            assertEquals(20, status.get("totalRuleCount"));
+            assertEquals(21, status.get("totalRuleCount"));
             assertEquals(List.of("acme.ext.gamma.custom-diurnal"), status.get("customRuleIds"));
             assertEquals(6, status.get("builtinAdvisorCount"));
             assertEquals(1, status.get("customAdvisorCount"));
@@ -389,14 +389,14 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals(Boolean.TRUE, builtinAdvDesc.get("builtIn"));
             assertEquals("builtin", builtinAdvDesc.get("source"));
 
-            // Reset cleanly unloads URLClassLoader and restores 19 rules / 6 advisors
+            // Reset cleanly unloads URLClassLoader and restores 20 rules / 6 advisors
             Map<String, Object> afterReset = mgr.resetToDefault();
             assertEquals(Boolean.FALSE, afterReset.get("customActive"));
-            assertEquals(19, afterReset.get("totalRuleCount"));
+            assertEquals(20, afterReset.get("totalRuleCount"));
             assertEquals(0, afterReset.get("customRuleCount"));
             assertEquals(6, afterReset.get("totalAdvisorCount"));
             assertEquals(0, afterReset.get("customAdvisorCount"));
-            assertEquals(19, shm.getRuleRegistry().rules().size());
+            assertEquals(20, shm.getRuleRegistry().rules().size());
             assertEquals(6, shm.getAdvisorRegistry().advisors().size());
         } finally {
             mgr.shutdown();
@@ -449,7 +449,7 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals("hybrid-zip", status.get("packageKind"));
             assertEquals("hybrid-fleet-bundle", status.get("packId"));
             assertEquals(1, status.get("customRuleCount"));
-            assertEquals(20, status.get("totalRuleCount"));
+            assertEquals(21, status.get("totalRuleCount"));
             assertEquals(1, status.get("customAdvisorCount"));
             assertEquals(7, status.get("totalAdvisorCount"));
             assertEquals(1, status.get("disabledRuleCount"));
@@ -484,7 +484,7 @@ public class DiagnosticsExtensionManagerTest {
             assertEquals("json-pack", jsonAllowed.get("packageKind"));
 
             mgr.resetToDefault();
-            assertEquals(19, shm.getRuleRegistry().rules().size());
+            assertEquals(20, shm.getRuleRegistry().rules().size());
             assertEquals(6, shm.getAdvisorRegistry().advisors().size());
         } finally {
             mgr.shutdown();
