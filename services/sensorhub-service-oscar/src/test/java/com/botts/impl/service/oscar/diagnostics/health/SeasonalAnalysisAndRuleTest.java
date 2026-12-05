@@ -38,7 +38,11 @@ import org.junit.rules.TemporaryFolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -51,6 +55,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.*;
 
@@ -533,6 +540,273 @@ public class SeasonalAnalysisAndRuleTest {
         assertNotNull(resolvedInd);
         assertEquals("Pre-repair seasonal history must not immediately snap RESOLVED back to ACTIVE",
                 IndicatorState.RESOLVED.name(), resolvedInd.state);
+    }
+
+    // =========================================================================
+    // 8. Persistent disk-backed closed-month seasonal summary cache across restarts
+    // =========================================================================
+    @Test
+    public void closedMonthSeasonalSummaryCachePersistsAcrossRestartsAndInvalidatesModifiedOrDeletedShards() throws Exception {
+        Path stateDir = tempFolder.newFolder("seasonal-persist-restart").toPath();
+        Clock clock = Clock.fixed(NOW, UTC); // Current open UTC month = 2026-12
+        ZoneId nyZone = ZoneId.of("America/New_York");
+
+        SubsystemHealthStore coldStore = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+        List<YearMonth> closedMonths = List.of(
+                YearMonth.of(2025, 7),
+                YearMonth.of(2026, 7),
+                YearMonth.of(2026, 11)
+        );
+        for (YearMonth ym : closedMonths) {
+            double quietGamma = ym.getYear() == 2026 ? 115.0 : 100.0;
+            double peakGamma = quietGamma * 1.10;
+            double peakFano = ym.equals(YearMonth.of(2026, 7)) ? 1.80 : 1.05;
+            boolean injectRain = ym.equals(YearMonth.of(2026, 7));
+            List<LaneHourRollup> monthRows = buildHourlyMonthRollups(
+                    ym, nyZone, "lane-1", "Lane01", "RAPISCAN_RPM",
+                    quietGamma, peakGamma, 1.04, peakFano, injectRain);
+            coldStore.mergeBackfilledMonthRollups(ym.toString(), monthRows, List.of(), false, Set.of(), Set.of());
+        }
+        // Live current open month (2026-12)
+        for (LaneHourRollup r : buildHourlyMonthRollups(
+                YearMonth.of(2026, 12), nyZone, "lane-1", "Lane01", "RAPISCAN_RPM",
+                114.0, 120.0, 1.03, 1.06, false)) {
+            coldStore.upsertLaneRollup(r);
+        }
+        coldStore.flushDirtyRollups();
+
+        // Warm cache on first query: reads all 3 closed shards and persists seasonal-summary-cache.v1.json.gz ONCE!
+        Map<String, List<LaneMonthSeasonalSummary>> expected = coldStore.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals(3L, coldStore.seasonalMonthDiskReadCount());
+        assertEquals("Batching 3 closed months must persist seasonal cache strictly once",
+                1L, coldStore.seasonalCacheDiskWriteCount());
+        Path cacheFile = coldStore.seasonalCacheFile();
+        assertTrue("Persistent seasonal cache file must exist", Files.isRegularFile(cacheFile));
+        assertTrue("Persistent seasonal cache file must be non-empty", Files.size(cacheFile) > 0L);
+        try {
+            Set<PosixFilePermission> perms = Files.getPosixFilePermissions(cacheFile);
+            assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), perms);
+        } catch (UnsupportedOperationException ignored) {
+        }
+
+        // Repeat query on warm store performs 0 shard reads and 0 cache rewrites
+        coldStore.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals(3L, coldStore.seasonalMonthDiskReadCount());
+        assertEquals(1L, coldStore.seasonalCacheDiskWriteCount());
+
+        // Simulated restart: brand-new SubsystemHealthStore hydrates from seasonal-summary-cache.v1.json.gz
+        // and serves queryLaneMonthlySeasonalSummaries with 0 closed-shard disk reads and identical summaries!
+        SubsystemHealthStore restarted = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+        assertEquals("Cache hydration must not increment shard disk read count",
+                0L, restarted.seasonalMonthDiskReadCount());
+        Map<String, List<LaneMonthSeasonalSummary>> hydrated = restarted.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals("Restarted store must serve all closed months with 0 shard disk reads",
+                0L, restarted.seasonalMonthDiskReadCount());
+        assertEquals("Clean cache hit on restart must not rewrite cache file",
+                0L, restarted.seasonalCacheDiskWriteCount());
+        assertSeasonalSummaryListsEqual(expected.get("lane-1"), hydrated.get("lane-1"));
+
+        // Cache invalidation across restart: modify ONLY 2025-07 shard (contents + mtime), then restart
+        List<LaneHourRollup> updatedJul2025 = buildHourlyMonthRollups(
+                YearMonth.of(2025, 7), nyZone, "lane-1", "Lane01", "RAPISCAN_RPM",
+                92.0, 101.2, 1.02, 1.04, false);
+        restarted.mergeBackfilledMonthRollups("2025-07", updatedJul2025, List.of(), true, Set.of(), Set.of());
+        Path jul2025Shard = restarted.lanesRollupDir().resolve("2025-07" + SubsystemHealthStore.SHARD_EXT);
+        Files.setLastModifiedTime(jul2025Shard, FileTime.from(NOW.plusSeconds(5)));
+
+        SubsystemHealthStore afterModifyRestart = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+        Map<String, List<LaneMonthSeasonalSummary>> afterModify =
+                afterModifyRestart.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals("Modifying one closed shard across restart must re-read ONLY that 1 shard",
+                1L, afterModifyRestart.seasonalMonthDiskReadCount());
+        assertEquals("Updated cache must be persisted once after re-reading modified shard",
+                1L, afterModifyRestart.seasonalCacheDiskWriteCount());
+        assertEquals(92.0, afterModify.get("lane-1").get(0).quietGammaBgMedian(), 0.5);
+
+        // Subsequent restart sees the refreshed cache with 0 shard reads
+        SubsystemHealthStore afterRefreshRestart = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+        Map<String, List<LaneMonthSeasonalSummary>> afterRefresh =
+                afterRefreshRestart.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals(0L, afterRefreshRestart.seasonalMonthDiskReadCount());
+        assertEquals(92.0, afterRefresh.get("lane-1").get(0).quietGammaBgMedian(), 0.5);
+
+        // Deleting a closed shard before restart prunes it from cache cleanly with 0 shard reads
+        Files.delete(afterRefreshRestart.lanesRollupDir().resolve("2026-11" + SubsystemHealthStore.SHARD_EXT));
+        SubsystemHealthStore afterDeleteRestart = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+        Map<String, List<LaneMonthSeasonalSummary>> afterDelete =
+                afterDeleteRestart.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals(0L, afterDeleteRestart.seasonalMonthDiskReadCount());
+        assertEquals(1L, afterDeleteRestart.seasonalCacheDiskWriteCount());
+        assertEquals(3, afterDelete.get("lane-1").size()); // 2025-07, 2026-07, 2026-12
+
+        // Corrupt cache file fails safely during constructor and self-heals on next query
+        Files.write(cacheFile, "not-a-valid-gzip-payload".getBytes(StandardCharsets.UTF_8));
+        SubsystemHealthStore afterCorrupt = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+        assertEquals(0L, afterCorrupt.seasonalMonthDiskReadCount());
+        Map<String, List<LaneMonthSeasonalSummary>> healed =
+                afterCorrupt.queryLaneMonthlySeasonalSummaries(120, nyZone);
+        assertEquals("Corrupt cache must fall back to reading remaining 2 closed shards",
+                2L, afterCorrupt.seasonalMonthDiskReadCount());
+        assertEquals(1L, afterCorrupt.seasonalCacheDiskWriteCount());
+        assertSeasonalSummaryListsEqual(afterDelete.get("lane-1"), healed.get("lane-1"));
+
+        // Symlinked cache file is rejected via NOFOLLOW_LINKS without reading target
+        Path realTarget = tempFolder.newFile("external-seasonal-cache.json.gz").toPath();
+        Files.copy(cacheFile, realTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        Files.delete(cacheFile);
+        try {
+            Files.createSymbolicLink(cacheFile, realTarget);
+            SubsystemHealthStore afterSymlink = new SubsystemHealthStore(stateDir, 90, clock, LOG);
+            Map<String, List<LaneMonthSeasonalSummary>> symlinkRebuild =
+                    afterSymlink.queryLaneMonthlySeasonalSummaries(120, nyZone);
+            assertEquals("Symlinked seasonal cache must be ignored and rebuilt from 2 closed shards",
+                    2L, afterSymlink.seasonalMonthDiskReadCount());
+            assertFalse("Atomic cache rewrite must replace symlink with regular file", Files.isSymbolicLink(cacheFile));
+            assertTrue(Files.isRegularFile(cacheFile));
+            assertSeasonalSummaryListsEqual(afterDelete.get("lane-1"), symlinkRebuild.get("lane-1"));
+        } catch (UnsupportedOperationException | SecurityException | java.io.IOException ignored) {
+            // Non-symlink OS environments skip symlink assertion.
+        }
+    }
+
+    // =========================================================================
+    // 9. Non-blocking SubsystemHealthManager.start() schedules initial eval asynchronously
+    // =========================================================================
+    @Test
+    public void subsystemHealthManagerStartReturnsImmediatelyAndEvaluatesAsynchronously() throws Exception {
+        Path stateDir = tempFolder.newFolder("seasonal-async-start").toPath();
+        Thread callerThread = Thread.currentThread();
+        AtomicBoolean armCallerCheck = new AtomicBoolean(false);
+        AtomicBoolean evaluatedOnCallerThread = new AtomicBoolean(false);
+        CountDownLatch bgEvalEntered = new CountDownLatch(1);
+        CountDownLatch releaseBgEval = new CountDownLatch(1);
+
+        Clock gatedClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                if (armCallerCheck.get() && Thread.currentThread() == callerThread) {
+                    evaluatedOnCallerThread.set(true);
+                }
+                if ("OSCAR-subsystem-health".equals(Thread.currentThread().getName())
+                        && bgEvalEntered.getCount() > 0) {
+                    bgEvalEntered.countDown();
+                    try {
+                        releaseBgEval.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return NOW;
+            }
+        };
+
+        SubsystemDiagnosticsConfig cfg = new SubsystemDiagnosticsConfig();
+        cfg.backfillEnabled = false;
+        SubsystemHealthManager mgr = new SubsystemHealthManager(
+                null,
+                new OSCARServiceConfig(),
+                cfg,
+                stateDir,
+                new HostHealthStatusInspector(stateDir.resolve("missing-host.json"), gatedClock),
+                new UpsStatusInspector(stateDir.resolve("missing-ups.json"), gatedClock),
+                new GatewayTlsCertInspector(stateDir.resolve("missing-cert.pem"), gatedClock),
+                new EquipmentDiagnosticAdvisorRegistry(),
+                gatedClock,
+                LOG,
+                null
+        );
+        mgr.setSeasonalTimeZone(UTC);
+
+        // Seed 1 closed month so the async evaluation has real rollup data to process
+        List<LaneHourRollup> novRows = buildHourlyMonthRollups(
+                YearMonth.of(2026, 11), UTC, "lane-1", "Lane01", "RAPISCAN_RPM",
+                100.0, 105.0, 1.03, 1.05, false);
+        mgr.getStore().mergeBackfilledMonthRollups("2026-11", novRows, List.of(), false, Set.of(), Set.of());
+        assertNull("latestEvaluation must be null prior to start()", mgr.latestEvaluation());
+
+        try {
+            armCallerCheck.set(true);
+            long startNs = System.nanoTime();
+            mgr.start();
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            armCallerCheck.set(false);
+
+            assertFalse("start() must not run periodic evaluation synchronously on caller thread",
+                    evaluatedOnCallerThread.get());
+            assertTrue("start() must return promptly without waiting for evaluation (elapsed=" + elapsedMs + "ms)",
+                    elapsedMs < 2_000L);
+            assertTrue("Initial evaluation must start immediately on OSCAR-subsystem-health daemon thread",
+                    bgEvalEntered.await(5, TimeUnit.SECONDS));
+            assertNull("latestEvaluation must remain null until background evaluation completes",
+                    mgr.latestEvaluation());
+
+            releaseBgEval.countDown();
+
+            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            EvaluationResult eval = null;
+            while (System.nanoTime() < deadlineNs) {
+                eval = mgr.latestEvaluation();
+                if (eval != null) {
+                    break;
+                }
+                Thread.sleep(15L);
+            }
+            assertNotNull("latestEvaluation must be populated asynchronously after start()", eval);
+            assertNotNull(eval.fleetMatrix());
+            assertEquals("Initial async evaluation must persist closed-month seasonal cache",
+                    1L, mgr.getStore().seasonalCacheDiskWriteCount());
+        } finally {
+            releaseBgEval.countDown();
+            mgr.requestStop();
+            mgr.awaitStop(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void assertSeasonalSummaryListsEqual(
+            List<LaneMonthSeasonalSummary> expected,
+            List<LaneMonthSeasonalSummary> actual
+    ) {
+        assertNotNull(expected);
+        assertNotNull(actual);
+        assertEquals(expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            LaneMonthSeasonalSummary e = expected.get(i);
+            LaneMonthSeasonalSummary a = actual.get(i);
+            assertEquals(e.monthKey(), a.monthKey());
+            assertEquals(e.year(), a.year());
+            assertEquals(e.monthOfYear(), a.monthOfYear());
+            assertEquals(e.laneUid(), a.laneUid());
+            assertEquals(e.laneLabel(), a.laneLabel());
+            assertEquals(e.equipmentFamily(), a.equipmentFamily());
+            assertEquals(e.driverModel(), a.driverModel());
+            assertEquals(e.operationalView(), a.operationalView());
+            assertEquals(e.cleanHourCount(), a.cleanHourCount());
+            assertEquals(e.gammaBgMedian(), a.gammaBgMedian());
+            assertArrayEquals(e.gammaChannelMedians(), a.gammaChannelMedians(), 1e-9);
+            assertEquals(e.quietHourCount(), a.quietHourCount());
+            assertEquals(e.quietGammaBgMedian(), a.quietGammaBgMedian());
+            assertEquals(e.quietGammaFanoMedian(), a.quietGammaFanoMedian());
+            assertEquals(e.peakHourCount(), a.peakHourCount());
+            assertEquals(e.peakGammaBgMedian(), a.peakGammaBgMedian());
+            assertEquals(e.peakGammaFanoMedian(), a.peakGammaFanoMedian());
+            assertEquals(e.peakToQuietDeltaPct(), a.peakToQuietDeltaPct());
+            assertEquals(e.gammaFanoMedian(), a.gammaFanoMedian());
+            assertEquals(e.worstChannelFanoMedian(), a.worstChannelFanoMedian());
+            assertEquals(e.worstChannelIndex(), a.worstChannelIndex());
+            assertEquals(e.neutronHourCount(), a.neutronHourCount());
+            assertEquals(e.neutronBgMedian(), a.neutronBgMedian());
+            assertEquals(e.neutronFanoMedian(), a.neutronFanoMedian());
+        }
     }
 
     // =========================================================================
