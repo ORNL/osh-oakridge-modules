@@ -84,6 +84,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayDeque;
@@ -909,6 +910,7 @@ public final class SubsystemHealthManager {
         ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "OSCAR-subsystem-health");
             t.setDaemon(true);
+            t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
             return t;
         });
         if (exec instanceof java.util.concurrent.ScheduledThreadPoolExecutor stpe) {
@@ -978,6 +980,53 @@ public final class SubsystemHealthManager {
             evaluateAndFlushNow();
         } catch (Throwable t) {
             logger.warn("Periodic subsystem health evaluation tick failed: {}", t.getMessage());
+        }
+        warmOperationalAnalyticsCacheQuietly();
+    }
+
+    /**
+     * Background pre-warm of the persisted closed-month operational analytics summary cache
+     * ({@code operational-analytics-cache.v1.json.gz}) executed outside {@link #evalMutationLock}
+     * immediately after initial startup evaluation / seasonal warmup, on UTC month rollovers, and
+     * after historical backfill completes.
+     */
+    void warmOperationalAnalyticsCacheQuietly() {
+        if (stopRequested.get()) {
+            return;
+        }
+        try {
+            YearMonth lastClosedYm = YearMonth.from(clock.instant().atZone(ZoneOffset.UTC)).minusMonths(1);
+            long readsBefore = store.operationalMonthDiskReadCount();
+            long t0 = System.nanoTime();
+            store.queryLaneMonthlyOperationalSummaries(null, lastClosedYm, stopRequested::get);
+            long readsDelta = store.operationalMonthDiskReadCount() - readsBefore;
+            if (readsDelta > 0L) {
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                logger.info("Warmed operational analytics closed-month cache ({} shard(s) summarized in {} ms)",
+                        readsDelta, elapsedMs);
+            }
+        } catch (Throwable t) {
+            logger.warn("Background operational analytics cache warmup failed: {}", t.getMessage());
+        }
+    }
+
+    /**
+     * Pre-warms and persists a single newly backfilled closed UTC month in
+     * {@code operational-analytics-cache.v1.json.gz} without re-scanning already-cached months.
+     */
+    void warmOperationalAnalyticsMonthQuietly(String monthKey) {
+        if (stopRequested.get() || monthKey == null || monthKey.isBlank()) {
+            return;
+        }
+        try {
+            String currentUtcMonth = SubsystemHealthStore.monthKey(clock.instant().getEpochSecond());
+            if (monthKey.compareTo(currentUtcMonth) >= 0) {
+                return;
+            }
+            YearMonth ym = YearMonth.parse(monthKey);
+            store.queryLaneMonthlyOperationalSummaries(ym, ym, stopRequested::get);
+        } catch (Throwable t) {
+            logger.warn("Post-backfill operational analytics cache warmup failed for {}: {}", monthKey, t.getMessage());
         }
     }
 
