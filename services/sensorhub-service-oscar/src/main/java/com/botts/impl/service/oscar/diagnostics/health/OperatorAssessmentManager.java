@@ -45,8 +45,11 @@ import org.sensorhub.api.database.IObsSystemDatabase;
 import org.sensorhub.api.datastore.command.CommandFilter;
 import org.sensorhub.api.datastore.command.CommandStatusFilter;
 import org.sensorhub.api.datastore.command.CommandStreamFilter;
+import org.sensorhub.api.datastore.obs.DataStreamFilter;
 import org.sensorhub.api.datastore.obs.DataStreamKey;
+import org.sensorhub.api.datastore.obs.IDataStreamStore;
 import org.sensorhub.api.datastore.obs.IObsStore;
+import org.sensorhub.api.datastore.obs.ObsFilter;
 import org.sensorhub.api.module.IModule;
 import org.sensorhub.api.module.ModuleEvent;
 import org.sensorhub.api.security.ISecurityManager;
@@ -73,6 +76,7 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -113,6 +117,8 @@ public final class OperatorAssessmentManager {
     private static final int MAX_BURST_TRACKED_OPERATORS = 1_024;
     private static final int MAX_RECENT_STAMPS_PER_OPERATOR = 64;
     private static final int MAX_BACKFILL_MONTHS = 120;
+    private static final int BACKFILL_OCCUPANCY_BATCH_SIZE = 500;
+    private static final long BACKFILL_DAY_YIELD_MS = 15L;
 
     // Attention flag thresholds (evaluated strictly on human/unattributed actors)
     private static final long HIGH_BULK_MIN_ACTIONS = 5L;
@@ -1420,6 +1426,9 @@ public final class OperatorAssessmentManager {
             IdEncoder obsEncoder = hub != null && hub.getIdEncoders() != null
                     ? hub.getIdEncoders().getObsIdEncoder() : null;
             IObsStore obsStore = db.getObservationStore();
+            Map<BigId, DataComponent> dsStructCache = new HashMap<>();
+            Set<BigId> occStreamIds = discoverOccupancyDataStreamIds(db, dsStructCache);
+            AtomicBoolean selectEntriesSupported = new AtomicBoolean(false);
 
             for (YearMonth ym : months) {
                 if (stopRequested.get() || Thread.currentThread().isInterrupted()) {
@@ -1490,12 +1499,34 @@ public final class OperatorAssessmentManager {
                     }
 
                     dayRecords.sort(Comparator.comparingLong(ParsedHistoricalAdj::epochMs));
+                    Map<String, IObsData> dayOccupancies = batchLoadDayOccupancies(
+                            obsStore, obsEncoder, dayRecords, occStreamIds, selectEntriesSupported);
                     for (ParsedHistoricalAdj rec : dayRecords) {
                         applyHistoricalRecord(
-                                rec, obsStore, obsEncoder,
+                                rec, obsStore, dayOccupancies, dsStructCache,
                                 backfillTriage, backfillBursts,
                                 monthRollups, monthBatches);
                         monthRecordCount++;
+                    }
+
+                    // Brief cooperative yield between non-empty day batches so interactive queries
+                    // always acquire DuckDB permits immediately while backfill is active.
+                    if (stopRequested.get() || Thread.currentThread().isInterrupted()) {
+                        synchronized (backfillLock) {
+                            backfillStatus.state = BackfillState.IDLE.name();
+                            persistBackfillStateBestEffort();
+                        }
+                        return;
+                    }
+                    try {
+                        Thread.sleep(BACKFILL_DAY_YIELD_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        synchronized (backfillLock) {
+                            backfillStatus.state = BackfillState.IDLE.name();
+                            persistBackfillStateBestEffort();
+                        }
+                        return;
                     }
                 }
 
@@ -1545,10 +1576,198 @@ public final class OperatorAssessmentManager {
         }
     }
 
+    private static Set<BigId> discoverOccupancyDataStreamIds(
+            IObsSystemDatabase db,
+            Map<BigId, DataComponent> dsStructCache
+    ) {
+        Set<BigId> ids = new LinkedHashSet<>();
+        IDataStreamStore dsStore = db != null
+                ? (db.getDataStreamStore() != null
+                        ? db.getDataStreamStore()
+                        : (db.getObservationStore() != null ? db.getObservationStore().getDataStreams() : null))
+                : null;
+        if (dsStore == null) {
+            return ids;
+        }
+        DataStreamFilter filter = new DataStreamFilter.Builder()
+                .withObservedProperties(RADHelper.DEF_OCCUPANCY)
+                .build();
+        try (var stream = dsStore.selectEntries(filter)) {
+            if (stream != null) {
+                stream.forEach(entry -> {
+                    if (entry == null || entry.getKey() == null || entry.getKey().getInternalID() == null) {
+                        return;
+                    }
+                    BigId dsId = entry.getKey().getInternalID();
+                    ids.add(dsId);
+                    if (dsStructCache != null && entry.getValue() != null
+                            && entry.getValue().getRecordStructure() != null) {
+                        dsStructCache.putIfAbsent(dsId, entry.getValue().getRecordStructure());
+                    }
+                });
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return ids;
+    }
+
+    private static String bigIdLookupKey(BigId id) {
+        if (id == null) {
+            return "";
+        }
+        byte[] bytes = id.getIdAsBytes();
+        return id.getScope() + ":" + (bytes != null ? Base64.getEncoder().encodeToString(bytes) : "");
+    }
+
+    private static void putLoadedOccupancy(
+            BigId keyId,
+            IObsData obs,
+            Map<String, List<String>> encodedByBigIdKey,
+            Map<String, IObsData> target
+    ) {
+        if (keyId == null || obs == null) {
+            return;
+        }
+        List<String> matched = encodedByBigIdKey.get(bigIdLookupKey(keyId));
+        if (matched == null) {
+            byte[] bytes = keyId.getIdAsBytes();
+            if (bytes != null) {
+                matched = encodedByBigIdKey.get("0:" + Base64.getEncoder().encodeToString(bytes));
+            }
+        }
+        if (matched != null) {
+            for (String enc : matched) {
+                target.putIfAbsent(enc, obs);
+            }
+        }
+    }
+
+    /**
+     * Batch-loads all unique occupancy observations referenced by a single day's historical
+     * adjudications in chunks of up to {@value #BACKFILL_OCCUPANCY_BATCH_SIZE} IDs via
+     * {@code obsStore.selectEntries(...)} (scoped to occupancy datastreams when available so
+     * {@code OscarTieredObsStore} prunes directly to occupancy Parquet generations). Falls back
+     * cleanly to {@code obsStore.get(BigId)} only when {@code selectEntries} throws or for
+     * minimal test doubles that implement only {@code get(BigId)}.
+     */
+    private static Map<String, IObsData> batchLoadDayOccupancies(
+            IObsStore obsStore,
+            IdEncoder obsEncoder,
+            List<ParsedHistoricalAdj> dayRecords,
+            Set<BigId> occStreamIds,
+            AtomicBoolean selectEntriesSupported
+    ) {
+        if (obsStore == null || obsEncoder == null || dayRecords == null || dayRecords.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, BigId> decodedByEncodedId = new LinkedHashMap<>();
+        for (ParsedHistoricalAdj rec : dayRecords) {
+            if (rec == null || rec.occupancyObsId() == null || rec.occupancyObsId().isBlank()) {
+                continue;
+            }
+            String encId = rec.occupancyObsId();
+            if (decodedByEncodedId.containsKey(encId)) {
+                continue;
+            }
+            try {
+                BigId decoded = obsEncoder.decodeID(encId);
+                if (decoded != null) {
+                    decodedByEncodedId.put(encId, decoded);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (decodedByEncodedId.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<String, List<String>> encodedByBigIdKey = new LinkedHashMap<>(decodedByEncodedId.size() * 2);
+        Set<BigId> uniqueBigIds = new LinkedHashSet<>(decodedByEncodedId.size() * 2);
+        for (Map.Entry<String, BigId> e : decodedByEncodedId.entrySet()) {
+            uniqueBigIds.add(e.getValue());
+            encodedByBigIdKey
+                    .computeIfAbsent(bigIdLookupKey(e.getValue()), ignored -> new ArrayList<>(1))
+                    .add(e.getKey());
+        }
+
+        List<BigId> orderedIds = new ArrayList<>(uniqueBigIds);
+        orderedIds.sort(Comparator.naturalOrder());
+        Map<String, IObsData> loaded = new HashMap<>(decodedByEncodedId.size() * 2);
+
+        for (int offset = 0; offset < orderedIds.size(); offset += BACKFILL_OCCUPANCY_BATCH_SIZE) {
+            List<BigId> chunk = orderedIds.subList(
+                    offset, Math.min(orderedIds.size(), offset + BACKFILL_OCCUPANCY_BATCH_SIZE));
+            ObsFilter.Builder fb = new ObsFilter.Builder().withInternalIDs(chunk);
+            if (occStreamIds != null && !occStreamIds.isEmpty()) {
+                fb.withDataStreams(occStreamIds);
+            }
+            boolean fallbackToPointGet = false;
+            int loadedInChunk = 0;
+            try (var entries = obsStore.selectEntries(fb.build())) {
+                if (entries == null) {
+                    fallbackToPointGet = true;
+                } else {
+                    var it = entries.iterator();
+                    while (it.hasNext()) {
+                        var entry = it.next();
+                        if (entry == null || entry.getValue() == null || entry.getKey() == null) {
+                            continue;
+                        }
+                        int sizeBefore = loaded.size();
+                        putLoadedOccupancy(entry.getKey(), entry.getValue(), encodedByBigIdKey, loaded);
+                        if (loaded.size() > sizeBefore) {
+                            loadedInChunk++;
+                        }
+                    }
+                }
+            } catch (RuntimeException e) {
+                fallbackToPointGet = true;
+            }
+
+            if (loadedInChunk > 0 && selectEntriesSupported != null) {
+                selectEntriesSupported.set(true);
+            }
+
+            if (fallbackToPointGet) {
+                for (BigId id : chunk) {
+                    try {
+                        IObsData obs = obsStore.get(id);
+                        if (obs != null) {
+                            putLoadedOccupancy(id, obs, encodedByBigIdKey, loaded);
+                        }
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            } else if (loadedInChunk == 0
+                    && (selectEntriesSupported == null || !selectEntriesSupported.get())) {
+                // Probe at most one ID via get(BigId) to accommodate minimal test doubles
+                // (e.g., EmptyObsStore subclasses) that only override get(BigId) without throwing
+                // on selectEntries, without issuing N point queries for legitimately purged days.
+                try {
+                    BigId probeId = chunk.get(0);
+                    IObsData probed = obsStore.get(probeId);
+                    if (probed != null) {
+                        putLoadedOccupancy(probeId, probed, encodedByBigIdKey, loaded);
+                        for (int i = 1; i < chunk.size(); i++) {
+                            BigId id = chunk.get(i);
+                            IObsData obs = obsStore.get(id);
+                            if (obs != null) {
+                                putLoadedOccupancy(id, obs, encodedByBigIdKey, loaded);
+                            }
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        return loaded;
+    }
+
     private void applyHistoricalRecord(
             ParsedHistoricalAdj rec,
             IObsStore obsStore,
-            IdEncoder obsEncoder,
+            Map<String, IObsData> dayOccupancies,
+            Map<BigId, DataComponent> dsStructCache,
             Map<String, OccupancyTriageState> triageMap,
             Map<String, OperatorBurstTracker> bursts,
             Map<String, OperatorDailyRollup> monthRollups,
@@ -1565,29 +1784,35 @@ public final class OperatorAssessmentManager {
         Double dwellSec = provenance.dwellSec();
         boolean isAutomated = isAutomatedActor(username, mode);
 
-        // Point lookup occupancy (O(1) key lookup, gracefully null if purged)
+        // Read occupancy from per-day batch-loaded map (gracefully null if purged)
         Instant occEndTime = null;
         boolean hasGamma = false;
         boolean hasNeutron = false;
-        if (obsStore != null && obsEncoder != null && rec.occupancyObsId() != null && !rec.occupancyObsId().isBlank()) {
+        if (dayOccupancies != null && rec.occupancyObsId() != null && !rec.occupancyObsId().isBlank()) {
             try {
-                BigId occBigId = obsEncoder.decodeID(rec.occupancyObsId());
-                if (occBigId != null) {
-                    IObsData obs = obsStore.get(occBigId);
-                    if (obs != null && obs.getResult() != null) {
-                        var ds = obsStore.getDataStreams() != null
-                                ? obsStore.getDataStreams().get(new DataStreamKey(obs.getDataStreamID()))
-                                : null;
-                        DataComponent struct = ds != null ? ds.getRecordStructure() : null;
-                        Occupancy occ = struct != null
-                                ? OccupancyExtended.readOccupancy(struct, obs.getResult())
-                                : Occupancy.toOccupancy(obs.getResult());
-                        if (occ != null) {
-                            hasGamma = occ.hasGammaAlarm();
-                            hasNeutron = occ.hasNeutronAlarm();
-                            Instant fallback = obs.getResultTime() != null ? obs.getResultTime() : obs.getPhenomenonTime();
-                            occEndTime = epochSecToInstant(occ.getEndTime(), fallback);
+                IObsData obs = dayOccupancies.get(rec.occupancyObsId());
+                if (obs != null && obs.getResult() != null) {
+                    DataComponent struct = null;
+                    BigId obsDsId = obs.getDataStreamID();
+                    if (obsDsId != null) {
+                        if (dsStructCache != null && dsStructCache.containsKey(obsDsId)) {
+                            struct = dsStructCache.get(obsDsId);
+                        } else if (obsStore != null && obsStore.getDataStreams() != null) {
+                            var ds = obsStore.getDataStreams().get(new DataStreamKey(obsDsId));
+                            struct = ds != null ? ds.getRecordStructure() : null;
+                            if (dsStructCache != null) {
+                                dsStructCache.put(obsDsId, struct);
+                            }
                         }
+                    }
+                    Occupancy occ = struct != null
+                            ? OccupancyExtended.readOccupancy(struct, obs.getResult())
+                            : Occupancy.toOccupancy(obs.getResult());
+                    if (occ != null) {
+                        hasGamma = occ.hasGammaAlarm();
+                        hasNeutron = occ.hasNeutronAlarm();
+                        Instant fallback = obs.getResultTime() != null ? obs.getResultTime() : obs.getPhenomenonTime();
+                        occEndTime = epochSecToInstant(occ.getEndTime(), fallback);
                     }
                 }
             } catch (Exception ignored) {
