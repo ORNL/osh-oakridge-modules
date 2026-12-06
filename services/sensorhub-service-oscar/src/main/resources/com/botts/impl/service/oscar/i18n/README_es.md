@@ -7,6 +7,13 @@ La interfaz de administración selecciona automáticamente la versión del manua
 - [English](README.md)
 - [Français](README_fr.md)
 - [Ελληνικά](README_el.md)
+- [中文](README_zh.md)
+- [हिन्दी](README_hi.md)
+- [العربية](README_ar.md)
+- [বাংলা](README_bn.md)
+- [Português](README_pt.md)
+- [Русский](README_ru.md)
+- [اردو](README_ur.md)
 
 > **Alcance y seguridad.** Los valores de las capturas son ejemplos. Utilice el nombre de host, las coordenadas, direcciones, puertos, usuarios, contraseñas, política de retención y base de datos del sitio real. Los cambios requieren una cuenta administradora de OSCAR. Verifique la huella del certificado con el administrador del despliegue antes de confiar en él. No importe certificados sin verificar ni reutilice las credenciales de ejemplo.
 
