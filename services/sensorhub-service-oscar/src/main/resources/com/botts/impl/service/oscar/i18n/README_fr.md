@@ -155,7 +155,7 @@ Ouvrez `https://<hote-oscar>/sensorhub/admin` et saisissez les identifiants cré
 
 ### 3.1 Langue
 
-Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 37 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
+Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 40 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
 
 ### 3.2 Trois actions différentes
 
@@ -959,14 +959,14 @@ OSCAR normalise chaque voie par rapport à la médiane horaire du site dès que 
 
 Pour les formules complètes, les garde-fous contre les faux positifs, les bornes réglables `[min, max]` et les modèles `ServiceLoader` de couches 1 et 2, consultez le [Guide développeur de santé prédictive des sous-systèmes](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md). OSCAR valide en continu ces règles intégrées en CI via un **Vérificateur Monte Carlo de Poisson de vérité terrain** sur 24 voies simulées et 9 archétypes de pannes (`100%` de rappel des défauts injectés et `0` faux positif sur les voies saines).
 
-![Onglet Problèmes de maintenance dans État de santé affichant des titres localisés en langage clair, des explications détaillées et les commandes de tri groupé par sélection multiple](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
+![Onglet Problèmes de maintenance dans État de santé affichant les commandes de tri groupé, une carte détaillée de dérive du bruit de fond gamma avec la pastille Amélioration vérifiée et le tableau de vérification avant/après maintenance](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
 
-![Onglet Matrice de flotte et mobiles affichant la carte thermique de santé sur 50 voies](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
+![Onglet Matrice de flotte et mobiles affichant la matrice de santé sur 50 voies sur 14 jours](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
 
-![Onglet Hôte, alimentation et règles affichant la télémétrie matérielle en lecture seule, l’indexation historique et les Règles d’évaluation](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
+![Onglet Hôte, alimentation et règles affichant la télémétrie matérielle et de stockage en lecture seule, l’état du certificat HTTPS et la Console d’administration hôte sans SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Guide vidéo (#37) : Trier la santé prédictive des sous-systèmes, la matrice de flotte et la télémétrie</summary>
+  <summary>Guide vidéo (#37, 71s) : Trier la santé prédictive des sous-systèmes, la vérification après maintenance et la matrice de flotte</summary>
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
     <track kind="captions" src="/video-guides/captions/37-predictive-subsystem-health.vtt" srclang="en" label="English">
@@ -1071,8 +1071,37 @@ Sur la page **National** (`/national-view`, repérée par l’**icône de résea
 
 Les plages prédéfinies sont mises en cache et rechargées après actualisation. Les résultats dépendent du calendrier, des données conservées, des horloges et du réseau de chaque nœud.
 
-- **Panneau de supervision local et de Vue nationale :** Les administrateurs et comptes de service de fédération autorisés peuvent consulter la latence de tri initial par opérateur, la répartition des décisions, les garde-fous d'adjudication groupée et les ré-adjudications ou revues de superviseurs sur les nœuds locaux et fédérés via `GET /sensorhub/oscar/diagnostics/operator-assessment`.
-- **Tendances normalisées de fiabilité de flotte et étalonnage hors ligne :** La charge `/sensorhub/oscar/diagnostics/national-summary` de chaque site inclut des tendances normalisées de fiabilité des équipements et micrologiciels mobiles, complétées par l'agrégation multi-sites hors ligne (`POST /sensorhub/oscar/diagnostics/fleet-benchmark/aggregate`, vérifiée par la porte de confidentialité).
+- **Onglet Analytique opérationnelle (`/national-view?tab=analytics`) :** Consultez jusqu'à `120` mois (`10` ans) de trafic, taux exclusifs d'alarmes, SLA de disponibilité RPM et caméras à 3 décimales (`99.x%`), cartes thermiques de postes `24×7` et conformité vitesse `> 8 kph` depuis les synthèses mensuelles clôturées en cache (export complet en Section 10).
+- **Onglet Supervision des opérateurs (`/national-view?tab=oversight`) :** Les administrateurs et comptes de service de fédération autorisés consultent la synthèse par port, six cartes KPI (dont les **Validations groupées de neutrons**), la latence de tri initial par opérateur, les comptes actifs et historiques, les garde-fous d'adjudication groupée et les indicateurs d'attention via `GET /sensorhub/oscar/diagnostics/operator-assessment`.
+- **Onglet Comparaison de flotte (`/national-view?tab=benchmark`) :** La charge `/sensorhub/oscar/diagnostics/national-summary` de chaque site inclut des tendances normalisées de fiabilité des équipements et micrologiciels mobiles, complétées par l'agrégation multi-sites volontaire hors ligne (`POST /sensorhub/oscar/diagnostics/fleet-benchmark/aggregate`, vérifiée par la porte d'anonymisation zéro PII).
+
+![Onglet Supervision des opérateurs dans Vue nationale affichant la synthèse de supervision par port, six cartes KPI dont les validations groupées de neutrons et le tableau de bord par opérateur avec comptes actifs et historiques et indicateurs d’attention](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/65-operator-assessment-oversight.png)
+
+<details class="oscar-video-guide">
+  <summary>Guide vidéo (#38, 44s) : Auditer l’évaluation des opérateurs, les garde-fous d’adjudication groupée et les rapports de supervision</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/38-operator-assessment-and-bulk-oversight.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/38-operator-assessment-and-bulk-oversight.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/38-operator-assessment-and-bulk-oversight.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/38-operator-assessment-and-bulk-oversight.vtt" srclang="fr" label="Français" default>
+    <track kind="captions" src="/video-guides/captions/el/38-operator-assessment-and-bulk-oversight.vtt" srclang="el" label="Ελληνικά">
+  </video>
+</details>
+
+![Onglet Analytique opérationnelle dans Vue nationale affichant la vue sur 10 ans (120 mois) avec le total des occupations et le taux d’alarmes, les SLA de disponibilité RPM et caméras, ainsi que le graphique d’évolution du trafic et du taux d’alarmes (2017-01 à 2026-12)](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/66-operational-analytics-multi-year.png)
+
+![Onglet Comparaison de flotte dans Vue nationale affichant le chargement volontaire hors ligne de fichiers JSON pairs validé par la porte d’anonymisation zéro PII et les tableaux comparatifs de fiabilité par modèle de portique et micrologiciel mobile pour 1 000 heures](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/67-fleet-benchmark-cross-site.png)
+
+<details class="oscar-video-guide">
+  <summary>Guide vidéo (#39, 51.5s) : Analyser l’analytique opérationnelle pluriannuelle, les SLA de disponibilité et les comparaisons de flotte inter-sites</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/39-multi-year-operational-analytics-and-fleet-benchmarking.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="fr" label="Français" default>
+    <track kind="captions" src="/video-guides/captions/el/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="el" label="Ελληνικά">
+  </video>
+</details>
 
 ## 10. Génération de rapports
 
@@ -1234,7 +1263,7 @@ Avant de modifier conservation, base, chemins, mode de sauvegarde ou **Supprimer
 
 Ouvrez **Sauvegardes USB** (`/usb-backups`, repéré par l'**icône de trident USB**) pour gérer les sauvegardes USB NVMe continues et occasionnelles ainsi que l'éjection sécurisée. Ouvrez **Extensions d'exécution** (`/extensions`, **icône de pièce de puzzle**) pour gérer les packs OCR, fonds de carte `.pmtiles` dans **Carte** (`/map`, **icône d'épingle de carte**), partages Fret NII et packs `.json` ou plugins SPI `.jar`/`.zip` de **Maintenance prédictive**. Vous pouvez aussi régler visuellement les 20 règles dans l'**Éditeur visuel des seuils des 20 règles** (`/extensions?tab=diagnostics`, conservé dans `/var/lib/oscar/extensions/diagnostics/` avec réinitialisation en un clic).
 
-**Administration hôte sans SSH (`/sensorhub/oscar/host-admin/*`) :** Lorsque l'agent hôte détaché (`oscar-host-admin.sh` sous Ubuntu 24.04/26.04 LTS ou `oscar-host-admin.ps1` sous Windows 11 + WSL 2) est activé, les administrateurs exécutent **19 opérations hôte sur liste blanche** depuis OSCAR Viewer sans SSH et avec **zéro accès à `docker.sock`**. Elles couvrent la politique et l'essai UPS (`ups-status`, `ups-configure`, `ups-disable`, `ups-dry-run`), le téléchargement CA racine TLS et le renouvellement SAN (`tls-refresh`), ainsi que la vérification d'archive et les gels légaux (`archive-status`, `archive-verify`, `archive-hold-list`, `archive-hold-create`, `archive-hold-release`). Elles incluent aussi le pré-contrôle et la santé hôte (`host-check`, `host-health-refresh`), les journaux expurgés (`container-logs`), la découverte capteurs en lecture seule (`discover-devices`), l'enrôlement Hub Zero-Trust (`remote-access-status`, `remote-access-enroll` avec isolation éphémère `0600`) et le pilotage du proxy RPM CAS (`rpm-proxy-status`, `rpm-proxy-restart`, `rpm-proxy-stop`). Les opérations destructives ou d'amorçage restent strictement réservées à la CLI hôte.
+**Administration hôte sans SSH (`/health?tab=infrastructure` et `/sensorhub/oscar/host-admin/*`) :** Lorsque l'agent hôte détaché (`oscar-host-admin.sh` sous Ubuntu 24.04/26.04 LTS ou `oscar-host-admin.ps1` sous Windows 11 + WSL 2) est activé, les administrateurs exécutent **19 opérations hôte sur liste blanche** directement depuis **État de santé -> Hôte, alimentation et règles** sans SSH et avec **zéro accès à `docker.sock`**. Elles couvrent la politique et l'essai UPS (`ups-status`, `ups-configure`, `ups-disable`, `ups-dry-run`), le téléchargement CA racine TLS et le renouvellement SAN (`tls-refresh`), ainsi que la vérification d'archive et les gels légaux (`archive-status`, `archive-verify`, `archive-hold-list`, `archive-hold-create`, `archive-hold-release`). Elles incluent aussi le pré-contrôle et la santé hôte (`host-check`, `host-health-refresh`), les journaux expurgés (`container-logs`), la découverte capteurs en lecture seule (`discover-devices`), l'enrôlement Hub Zero-Trust (`remote-access-status`, `remote-access-enroll` avec isolation éphémère `0600`) et le pilotage du proxy RPM CAS (`rpm-proxy-status`, `rpm-proxy-restart`, `rpm-proxy-stop`). Les opérations destructives ou d'amorçage restent strictement réservées à la CLI hôte.
 
 ![Gestionnaire de sauvegardes USB NVMe continues et occasionnelles](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/45-usb-backups-manager.png)
 
@@ -1261,6 +1290,21 @@ Ouvrez **Sauvegardes USB** (`/usb-backups`, repéré par l'**icône de trident U
     <track kind="captions" src="/video-guides/captions/es/25-pluggable-runtime-extensions-and-pmtiles.vtt" srclang="es" label="Español">
     <track kind="captions" src="/video-guides/captions/fr/25-pluggable-runtime-extensions-and-pmtiles.vtt" srclang="fr" label="Français" default>
     <track kind="captions" src="/video-guides/captions/el/25-pluggable-runtime-extensions-and-pmtiles.vtt" srclang="el" label="Ελληνικά">
+  </video>
+</details>
+
+![Éditeur visuel des règles et seuils de maintenance prédictive dans Extensions d’exécution affichant les 20 règles intégrées, les commutateurs d’activation par règle et les champs de paramètres bornés](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/68-diagnostics-visual-rule-editor.png)
+
+![Console d’administration hôte sans SSH dans État de santé affichant le badge Connecté du pont, l’indicateur zéro docker.sock dans les conteneurs, les six sections d’administration autorisées et les tâches récentes](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
+
+<details class="oscar-video-guide">
+  <summary>Guide vidéo (#40, 57s) : Régler visuellement les règles de maintenance prédictive et exécuter l’administration hôte sans SSH</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="fr" label="Français" default>
+    <track kind="captions" src="/video-guides/captions/el/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="el" label="Ελληνικά">
   </video>
 </details>
 
@@ -1352,7 +1396,7 @@ Sur les sites équipés de scanners rayons X NII (`UFF 2.0` ou `UFF 3.0.0`) :
 
 ### Parcours guidé de révision (`:443`) et bac à sable éphémère de formation pratique (`:8444`)
 
-- **Mode révision en lecture seule (`:443`) :** Tout utilisateur connecté peut cliquer sur **Parcours guidé** (**icône de toque universitaire** dans la barre supérieure, ou dans **Aide (`?`)**, **icône de point d'interrogation cerclé (`?`)**) sur la console opérationnelle sans créer de fausses alarmes ni modifier les données réelles. Il propose les **23 ateliers par rôle** en `en`, `es`, `fr` et `el` (avec glossaire, points d'attention, guide des rôles et suivi d'avancement), les **37 guides vidéo hors ligne `1080p` à `30 i/s`** avec sous-titres automatiques, des captures annotées et des boutons **Mettre l'icône en évidence** pour repérer **État de santé** ou tout contrôle à l'écran.
+- **Mode révision en lecture seule (`:443`) :** Tout utilisateur connecté peut cliquer sur **Parcours guidé** (**icône de toque universitaire** dans la barre supérieure, ou dans **Aide (`?`)**, **icône de point d'interrogation cerclé (`?`)**) sur la console opérationnelle sans créer de fausses alarmes ni modifier les données réelles. Il propose les **23 ateliers par rôle** en `en`, `es`, `fr` et `el` (avec glossaire, points d'attention, guide des rôles et suivi d'avancement), les **40 guides vidéo hors ligne `1080p` à `30 i/s`** avec sous-titres automatiques, des captures annotées et des boutons **Mettre l'icône en évidence** pour repérer **État de santé** ou tout contrôle à l'écran.
 - **Lancer le Bac à sable de formation pratique (`oscar-sandbox`, `:8444`) :** Entraînez-vous à injecter des alarmes, téléverser des échantillons ou configurer des voies sans toucher aux capteurs réels. Lancez-le en 1 clic depuis **Parcours guidé** / **Aide (`?`)** (lorsque `sudo bash oscar.sh sandbox enable-ui-bridge` est activé sous Ubuntu) ou via CLI (tout utilisateur connecté peut le démarrer ; `stop`/`reset` anticipé est réservé aux **Administrateurs**) :
   - **Ubuntu Server 24.04 / 26.04 LTS :** `sudo bash oscar.sh sandbox start` (arrêt et purge avec `sudo bash oscar.sh sandbox stop`).
   - **Windows 11 + WSL 2 :** `.\oscar.bat sandbox start` (arrêt et purge avec `.\oscar.bat sandbox stop`).

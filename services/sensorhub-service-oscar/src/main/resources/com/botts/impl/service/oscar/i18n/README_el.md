@@ -155,7 +155,7 @@
 
 ### 3.1 Γλώσσα
 
-Χρησιμοποιήστε τον επιλογέα γλώσσας (ή τις **Ρυθμίσεις**, που επισημαίνονται με το **εικονίδιο γραναζιού**) στην κορυφή της διαχείρισης ή του OSCAR Viewer. Υποστηρίζονται αγγλικά, ισπανικά, γαλλικά και ελληνικά. Η επιλογή είναι κοινή στις δύο διεπαφές και εφαρμόζεται κατά τη φόρτωση ή ανανέωση. Η καρτέλα README ανοίγει αυτόματα το αντίστοιχο εγχειρίδιο, ενώ και οι 37 ενσωματωμένοι βιντεοοδηγοί εκτός σύνδεσης `1080p` στα `30 fps` διαθέτουν εγγενείς υπότιτλους στα αγγλικά (`en`), ισπανικά (`es`), γαλλικά (`fr`) και ελληνικά (`el`) που εναλλάσσονται αυτόματα ανάλογα με την επιλεγμένη γλώσσα. Μετά από κάθε αναβάθμιση του OSCAR, ανοίξτε **Βοήθεια (`?`) → Τι νέο υπάρχει** για να δείτε ενημερωμένους ελέγχους και άμεσους συνδέσμους προς τη βοήθεια και τους βιντεοοδηγούς.
+Χρησιμοποιήστε τον επιλογέα γλώσσας (ή τις **Ρυθμίσεις**, που επισημαίνονται με το **εικονίδιο γραναζιού**) στην κορυφή της διαχείρισης ή του OSCAR Viewer. Υποστηρίζονται αγγλικά, ισπανικά, γαλλικά και ελληνικά. Η επιλογή είναι κοινή στις δύο διεπαφές και εφαρμόζεται κατά τη φόρτωση ή ανανέωση. Η καρτέλα README ανοίγει αυτόματα το αντίστοιχο εγχειρίδιο, ενώ και οι 40 ενσωματωμένοι βιντεοοδηγοί εκτός σύνδεσης `1080p` στα `30 fps` διαθέτουν εγγενείς υπότιτλους στα αγγλικά (`en`), ισπανικά (`es`), γαλλικά (`fr`) και ελληνικά (`el`) που εναλλάσσονται αυτόματα ανάλογα με την επιλεγμένη γλώσσα. Μετά από κάθε αναβάθμιση του OSCAR, ανοίξτε **Βοήθεια (`?`) → Τι νέο υπάρχει** για να δείτε ενημερωμένους ελέγχους και άμεσους συνδέσμους προς τη βοήθεια και τους βιντεοοδηγούς.
 
 ### 3.2 Τρεις διαφορετικές ενέργειες
 
@@ -959,14 +959,14 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 Για πλήρεις τύπους, μηχανισμούς καταστολής ψευδών θετικών, ρυθμιζόμενα όρια `[min, max]` και πρότυπα `ServiceLoader` Επιπέδου 1 και Επιπέδου 2, δείτε τον [Οδηγό προγραμματιστών προγνωστικής υγείας υποσυστημάτων](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md). Το OSCAR επαληθεύει συνεχώς αυτούς τους ενσωματωμένους κανόνες στο CI με έναν πολυ-σπόρο **Επαληθευτή αναφοράς Monte Carlo Poisson** σε 24 προσομοιωμένες λωρίδες και 9 αρχέτυπα βλαβών (`100%` ανάκληση εγχυμένων βλαβών και `0` ψευδή θετικά σε υγιείς λωρίδες).
 
-![Καρτέλα Θέματα συντήρησης στην Κατάσταση υγείας με μεταφρασμένους τίτλους σε απλή γλώσσα, αναπτυγμένες επεξηγήσεις και στοιχεία μαζικής διαχείρισης πολλαπλής επιλογής](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
+![Καρτέλα Θέματα συντήρησης στην Κατάσταση υγείας με στοιχεία μαζικής διαχείρισης, αναπτυγμένη κάρτα ολίσθησης υποβάθρου γάμμα με ένδειξη Επαληθευμένη βελτίωση και τον πίνακα σύγκρισης τηλεμετρίας πριν και μετά τη συντήρηση](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/62-predictive-subsystem-health-issues.png)
 
-![Καρτέλα Πίνακας στόλου & κινητές μονάδες με θερμικό χάρτη υγείας για 50 λωρίδες](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
+![Καρτέλα Πίνακας στόλου & κινητές μονάδες με τον πίνακα υγείας στόλου 50 λωρίδων για 14 ημέρες](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/63-predictive-subsystem-health-fleet-matrix.png)
 
-![Καρτέλα Διακομιστής, ισχύς & κανόνες με τηλεμετρία υλικού μόνο ανάγνωσης, ιστορική ευρετηρίαση και Κανόνες αξιολόγησης](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
+![Καρτέλα Διακομιστής, ισχύς & κανόνες με τηλεμετρία υλικού και αποθήκευσης μόνο ανάγνωσης, κατάσταση πιστοποιητικού HTTPS και την Κονσόλα διαχείρισης συστήματος χωρίς SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Βιντεοοδηγός (#37): Αξιολόγηση προγνωστικής υγείας υποσυστημάτων, πίνακα στόλου &amp; τηλεμετρίας</summary>
+  <summary>Βιντεοοδηγός (#37, 71s): Αξιολόγηση προγνωστικής υγείας υποσυστημάτων, επαλήθευση μετά τη συντήρηση &amp; πίνακας στόλου</summary>
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
     <track kind="captions" src="/video-guides/captions/37-predictive-subsystem-health.vtt" srclang="en" label="English">
@@ -1071,8 +1071,37 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 Τα προκαθορισμένα εύρη αποθηκεύονται προσωρινά και επαναφορτώνονται μετά την ανανέωση. Τα αποτελέσματα εξαρτώνται από πρόγραμμα, διατηρημένα δεδομένα, ρολόγια και δίκτυο κάθε κόμβου.
 
-- **Πλαίσιο εποπτείας τοπικής &amp; Εθνικής προβολής:** Διαχειριστές και εξουσιοδοτημένοι λογαριασμοί υπηρεσίας ομοσπονδίας μπορούν να ελέγχουν τον χρόνο αρχικής διαλογής ανά χειριστή, την κατανομή κρίσεων, τις δικλίδες μαζικής κρίσης και τις επαναξιολογήσεις ή επιθεωρήσεις εποπτών σε τοπικούς και ομοσπονδιακούς κόμβους μέσω `GET /sensorhub/oscar/diagnostics/operator-assessment`.
-- **Κανονικοποιημένες τάσεις αξιοπιστίας στόλου &amp; συγκριτική αξιολόγηση εκτός σύνδεσης:** Το `/sensorhub/oscar/diagnostics/national-summary` κάθε σταθμού περιλαμβάνει κανονικοποιημένες τάσεις αξιοπιστίας εξοπλισμού και υλικολογισμικού φορητών μονάδων μαζί με τη συγκριτική αξιολόγηση πολλών σταθμών εκτός σύνδεσης (`POST /sensorhub/oscar/diagnostics/fleet-benchmark/aggregate`, με έλεγχο πύλης απορρήτου).
+- **Καρτέλα Λειτουργική αναλυτική (`/national-view?tab=analytics`):** Επιθεωρήστε έως `120` μήνες (`10` έτη) όγκου κίνησης, αποκλειστικών ποσοστών συναγερμών, SLA διαθεσιμότητας RPM και καμερών 3 δεκαδικών (`99.x%`), θερμικών χαρτών βαρδιών `24×7` και συμμόρφωσης ταχύτητας `> 8 kph` από αποθηκευμένες μηνιαίες συνόψεις (εξαγωγή πλήρων αναφορών στην Ενότητα 10).
+- **Καρτέλα Εποπτεία χειριστών (`/national-view?tab=oversight`):** Διαχειριστές και εξουσιοδοτημένοι λογαριασμοί υπηρεσίας ομοσπονδίας ελέγχουν τη σύνοψη εποπτείας ανά λιμένα, έξι κάρτες KPI (συμπεριλαμβανομένων των **Μαζικών αποδεσμεύσεων νετρονίων**), τον χρόνο αρχικής διαλογής ανά χειριστή, ενεργούς και ιστορικούς λογαριασμούς, δικλίδες μαζικής κρίσης και ενδείξεις προσοχής μέσω `GET /sensorhub/oscar/diagnostics/operator-assessment`.
+- **Καρτέλα Συγκριτική αξιολόγηση στόλου (`/national-view?tab=benchmark`):** Το `/sensorhub/oscar/diagnostics/national-summary` κάθε σταθμού περιλαμβάνει κανονικοποιημένες τάσεις αξιοπιστίας εξοπλισμού και υλικολογισμικού φορητών μονάδων μαζί με την εθελοντική συγκριτική αξιολόγηση πολλών σταθμών εκτός σύνδεσης (`POST /sensorhub/oscar/diagnostics/fleet-benchmark/aggregate`, με έλεγχο της πύλης απόκρυψης απορρήτου μηδενικών PII).
+
+![Καρτέλα Εποπτεία χειριστών στην Εθνική προβολή με τη σύνοψη εποπτείας ανά λιμένα, έξι κάρτες KPI συμπεριλαμβανομένων των μαζικών αποδεσμεύσεων νετρονίων και τον πίνακα αξιολόγησης ανά χειριστή με ενεργούς και ιστορικούς λογαριασμούς και ενδείξεις προσοχής](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/65-operator-assessment-oversight.png)
+
+<details class="oscar-video-guide">
+  <summary>Βιντεοοδηγός (#38, 44s): Έλεγχος αξιολόγησης χειριστών, δικλίδων μαζικής κρίσης &amp; αναφορών εποπτείας</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/38-operator-assessment-and-bulk-oversight.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/38-operator-assessment-and-bulk-oversight.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/38-operator-assessment-and-bulk-oversight.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/38-operator-assessment-and-bulk-oversight.vtt" srclang="fr" label="Français">
+    <track kind="captions" src="/video-guides/captions/el/38-operator-assessment-and-bulk-oversight.vtt" srclang="el" label="Ελληνικά" default>
+  </video>
+</details>
+
+![Καρτέλα Λειτουργική αναλυτική στην Εθνική προβολή με δεκαετή προβολή 120 μηνών, συνολικές διελεύσεις και ποσοστό συναγερμών, SLA διαθεσιμότητας RPM και καμερών, και το γράφημα τάσης κίνησης και ποσοστού συναγερμών (2017-01 έως 2026-12)](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/66-operational-analytics-multi-year.png)
+
+![Καρτέλα Συγκριτική αξιολόγηση στόλου στην Εθνική προβολή με εθελοντική μεταφόρτωση αρχείων JSON εκτός σύνδεσης που περνά την πύλη απόκρυψης απορρήτου μηδενικών PII και συγκρίνει την αξιοπιστία ανά 1.000 ώρες για μοντέλα πυλών και υλικολογισμικό φορητών μονάδων](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/67-fleet-benchmark-cross-site.png)
+
+<details class="oscar-video-guide">
+  <summary>Βιντεοοδηγός (#39, 51.5s): Ανάλυση πολυετούς λειτουργικής αναλυτικής, SLA διαθεσιμότητας &amp; διασταθμικής αξιολόγησης στόλου</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/39-multi-year-operational-analytics-and-fleet-benchmarking.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="fr" label="Français">
+    <track kind="captions" src="/video-guides/captions/el/39-multi-year-operational-analytics-and-fleet-benchmarking.vtt" srclang="el" label="Ελληνικά" default>
+  </video>
+</details>
 
 ## 10. Δημιουργία αναφορών
 
@@ -1234,7 +1263,7 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 Ανοίξτε τα **Αντίγραφα USB** (`/usb-backups`, με το **εικονίδιο τρίαινας USB**) για έλεγχο των συνεχών και περιστασιακών μονάδων USB NVMe και ασφαλή εξαγωγή. Ανοίξτε τις **Επεκτάσεις εκτέλεσης** (`/extensions`, **εικονίδιο κομματιού παζλ**) για πακέτα OCR, τοπικούς χάρτες `.pmtiles` στον **Χάρτη** (`/map`, **εικονίδιο πινέζας χάρτη**), κοινόχρηστους πόρους Φορτίου NII και πακέτα `.json` ή πρόσθετα SPI `.jar`/`.zip` **Προγνωστικής συντήρησης**. Μπορείτε επίσης να ρυθμίσετε οπτικά τους 20 κανόνες στον **Οπτικό επεξεργαστή κατωφλιών των 20 κανόνων** (`/extensions?tab=diagnostics`, αποθηκευμένο στο `/var/lib/oscar/extensions/diagnostics/` με επαναφορά 1 κλικ).
 
-**Διαχείριση συστήματος χωρίς SSH (`/sensorhub/oscar/host-admin/*`):** Όταν είναι ενεργός ο αποσυνδεδεμένος πράκτορας συστήματος (`oscar-host-admin.sh` σε Ubuntu 24.04/26.04 LTS ή `oscar-host-admin.ps1` σε Windows 11 + WSL 2), οι διαχειριστές εκτελούν **19 εγκεκριμένες λειτουργίες συστήματος** από το OSCAR Viewer χωρίς SSH και με **μηδενική πρόσβαση σε `docker.sock`**. Καλύπτουν πολιτική &amp; δοκιμή UPS (`ups-status`, `ups-configure`, `ups-disable`, `ups-dry-run`), λήψη ριζικής CA TLS &amp; ανανέωση SAN (`tls-refresh`), καθώς και επαλήθευση αρχείου και νομικές δεσμεύσεις (`archive-status`, `archive-verify`, `archive-hold-list`, `archive-hold-create`, `archive-hold-release`). Περιλαμβάνουν επίσης ετοιμότητα &amp; υγεία συστήματος (`host-check`, `host-health-refresh`), αποκαθαρμένα αρχεία καταγραφής (`container-logs`), ανακάλυψη αισθητήρων μόνο ανάγνωσης (`discover-devices`), εγγραφή σε Zero-Trust Hub (`remote-access-status`, `remote-access-enroll` με εφήμερη απομόνωση κλειδιού `0600`) και έλεγχο CAS RPM Proxy (`rpm-proxy-status`, `rpm-proxy-restart`, `rpm-proxy-stop`). Οι καταστροφικές ενέργειες ή ενέργειες αρχικοποίησης παραμένουν αυστηρά στη CLI του κεντρικού υπολογιστή.
+**Διαχείριση συστήματος χωρίς SSH (`/health?tab=infrastructure` &amp; `/sensorhub/oscar/host-admin/*`):** Όταν είναι ενεργός ο αποσυνδεδεμένος πράκτορας συστήματος (`oscar-host-admin.sh` σε Ubuntu 24.04/26.04 LTS ή `oscar-host-admin.ps1` σε Windows 11 + WSL 2), οι διαχειριστές εκτελούν **19 εγκεκριμένες λειτουργίες συστήματος** απευθείας από **Κατάσταση υγείας -> Διακομιστής, ισχύς &amp; κανόνες** χωρίς SSH και με **μηδενική πρόσβαση σε `docker.sock`**. Καλύπτουν πολιτική &amp; δοκιμή UPS (`ups-status`, `ups-configure`, `ups-disable`, `ups-dry-run`), λήψη ριζικής CA TLS &amp; ανανέωση SAN (`tls-refresh`), καθώς και επαλήθευση αρχείου και νομικές δεσμεύσεις (`archive-status`, `archive-verify`, `archive-hold-list`, `archive-hold-create`, `archive-hold-release`). Περιλαμβάνουν επίσης ετοιμότητα &amp; υγεία συστήματος (`host-check`, `host-health-refresh`), αποκαθαρμένα αρχεία καταγραφής (`container-logs`), ανακάλυψη αισθητήρων μόνο ανάγνωσης (`discover-devices`), εγγραφή σε Zero-Trust Hub (`remote-access-status`, `remote-access-enroll` με εφήμερη απομόνωση κλειδιού `0600`) και έλεγχο CAS RPM Proxy (`rpm-proxy-status`, `rpm-proxy-restart`, `rpm-proxy-stop`). Οι καταστροφικές ενέργειες ή ενέργειες αρχικοποίησης παραμένουν αυστηρά στη CLI του κεντρικού υπολογιστή.
 
 ![Διαχείριση συνεχών &amp; περιστασιακών αντιγράφων ασφαλείας USB NVMe](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/45-usb-backups-manager.png)
 
@@ -1261,6 +1290,21 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
     <track kind="captions" src="/video-guides/captions/es/25-pluggable-runtime-extensions-and-pmtiles.vtt" srclang="es" label="Español">
     <track kind="captions" src="/video-guides/captions/fr/25-pluggable-runtime-extensions-and-pmtiles.vtt" srclang="fr" label="Français">
     <track kind="captions" src="/video-guides/captions/el/25-pluggable-runtime-extensions-and-pmtiles.vtt" srclang="el" label="Ελληνικά" default>
+  </video>
+</details>
+
+![Οπτικός επεξεργαστής κανόνων και κατωφλιών προγνωστικής συντήρησης στις Επεκτάσεις εκτέλεσης με τους 20 ενσωματωμένους κανόνες, διακόπτες ενεργοποίησης ανά κανόνα και πεδία παραμέτρων με όρια](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/68-diagnostics-visual-rule-editor.png)
+
+![Κονσόλα διαχείρισης συστήματος χωρίς SSH στην Κατάσταση υγείας με την ένδειξη Συνδεδεμένο της γέφυρας, τη σήμανση μηδενικού docker.sock εντός κοντέινερ, τις έξι εγκεκριμένες ενότητες διαχείρισης και τις πρόσφατες εργασίες](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
+
+<details class="oscar-video-guide">
+  <summary>Βιντεοοδηγός (#40, 57s): Οπτική ρύθμιση κανόνων προγνωστικής συντήρησης &amp; εκτέλεση διαχείρισης συστήματος χωρίς SSH</summary>
+  <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
+    <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
+    <track kind="captions" src="/video-guides/captions/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="en" label="English">
+    <track kind="captions" src="/video-guides/captions/es/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="es" label="Español">
+    <track kind="captions" src="/video-guides/captions/fr/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="fr" label="Français">
+    <track kind="captions" src="/video-guides/captions/el/40-visual-diagnostic-rule-editor-and-host-admin-console.vtt" srclang="el" label="Ελληνικά" default>
   </video>
 </details>
 
@@ -1352,7 +1396,7 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 ### Καθοδηγούμενη περιήγηση επανάληψης (`:443`) και προσωρινό περιβάλλον πρακτικής εκπαίδευσης (`:8444`)
 
-- **Λειτουργία επανάληψης μόνο για ανάγνωση (`:443`):** Κάθε συνδεδεμένος χρήστης μπορεί να πατήσει **Καθοδηγούμενη περιήγηση** (**εικονίδιο καπέλου αποφοίτησης** στην επάνω γραμμή, ή μέσα στη **Βοήθεια (`?`)**, **εικονίδιο ερωτηματικού σε κύκλο (`?`)**) στην επιχειρησιακή κονσόλα χωρίς να δημιουργεί εικονικούς συναγερμούς ή να αλλοιώνει δεδομένα. Περιλαμβάνει και τις **23 ασκήσεις ανά ρόλο** σε `en`, `es`, `fr` και `el` (με βασικούς όρους, συχνές παγίδες, οδηγό ρόλων και μπάρες προόδου), όλους τους **37 ενσωματωμένους βιντεοοδηγούς εκτός σύνδεσης `1080p` στα `30 fps`** με αυτόματους υπότιτλους, εικόνες αναφοράς και κουμπιά **Επισήμανση εικονιδίου** για την **Κατάσταση υγείας** και κάθε εργαλείο στην οθόνη.
+- **Λειτουργία επανάληψης μόνο για ανάγνωση (`:443`):** Κάθε συνδεδεμένος χρήστης μπορεί να πατήσει **Καθοδηγούμενη περιήγηση** (**εικονίδιο καπέλου αποφοίτησης** στην επάνω γραμμή, ή μέσα στη **Βοήθεια (`?`)**, **εικονίδιο ερωτηματικού σε κύκλο (`?`)**) στην επιχειρησιακή κονσόλα χωρίς να δημιουργεί εικονικούς συναγερμούς ή να αλλοιώνει δεδομένα. Περιλαμβάνει και τις **23 ασκήσεις ανά ρόλο** σε `en`, `es`, `fr` και `el` (με βασικούς όρους, συχνές παγίδες, οδηγό ρόλων και μπάρες προόδου), όλους τους **40 ενσωματωμένους βιντεοοδηγούς εκτός σύνδεσης `1080p` στα `30 fps`** με αυτόματους υπότιτλους, εικόνες αναφοράς και κουμπιά **Επισήμανση εικονιδίου** για την **Κατάσταση υγείας** και κάθε εργαλείο στην οθόνη.
 - **Εκκίνηση Περιβάλλοντος πρακτικής εκπαίδευσης (`oscar-sandbox`, `:8444`):** Εξασκηθείτε με ασφάλεια σε εικονικούς συναγερμούς, δείγματα αρχείων ή ρυθμίσεις λωρίδων πριν τροποποιήσετε ενεργούς αισθητήρες. Εκκινήστε το με 1 κλικ από **Καθοδηγούμενη περιήγηση** / **Βοήθεια (`?`)** (όταν είναι ενεργό το `sudo bash oscar.sh sandbox enable-ui-bridge` σε Ubuntu) ή μέσω CLI (κάθε συνδεδεμένος χρήστης μπορεί να το ξεκινήσει· ο πρόωρος τερματισμός `stop`/`reset` απαιτεί **Διαχειριστή**):
   - **Ubuntu Server 24.04 / 26.04 LTS:** `sudo bash oscar.sh sandbox start` (τερματισμός και εκκαθάριση με `sudo bash oscar.sh sandbox stop`).
   - **Windows 11 + WSL 2:** `.\oscar.bat sandbox start` (τερματισμός και εκκαθάριση με `.\oscar.bat sandbox stop`).
