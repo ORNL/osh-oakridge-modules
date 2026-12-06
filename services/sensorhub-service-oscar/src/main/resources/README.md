@@ -9,7 +9,7 @@ The detailed OSCAR 4.2.0 manual (`OSCAR 4.2.0 (Ramen)`) is maintained beside `OS
 - [Français](com/botts/impl/service/oscar/i18n/README_fr.md)
 - [Ελληνικά](com/botts/impl/service/oscar/i18n/README_el.md)
 
-Keep those four files synchronized whenever configuration or operator workflows change. All 37 bundled offline `1080p` `30 fps` workflow video guides with native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the active UI language are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides).
+Keep those four files synchronized whenever configuration or operator workflows change. All 40 bundled offline `1080p` `30 fps` workflow video guides with native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the active UI language are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides).
 
 ## Purpose
 This module provides core OSCAR 4.2.0 (Ramen) site configuration, multi-year reporting, retained media, Cargo UFF indexing, predictive subsystem health, operator assessment, operational analytics, fleet reliability benchmarking, runtime extensions, zero-SSH host administration, and diagnostics services.
