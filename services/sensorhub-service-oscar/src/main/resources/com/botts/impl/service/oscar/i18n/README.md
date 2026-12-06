@@ -2,11 +2,18 @@
 
 This manual covers the complete first-use and operations workflow including certificate trust, sign-in, site-diagram georeferencing, lane import/manual creation, alarm adjudication and evidence, event review, national statistics, reports, and node federation.
 
-The screenshots show the English interface. OSCAR also supplies Spanish, French, and Greek versions of this manual, selected automatically by the administration interface:
+The screenshots show the English interface. OSCAR supplies localized versions of this manual in 11 languages, selected automatically by the administration interface:
 
 - [Español](README_es.md)
 - [Français](README_fr.md)
 - [Ελληνικά](README_el.md)
+- [中文](README_zh.md)
+- [हिन्दी](README_hi.md)
+- [العربية](README_ar.md)
+- [বাংলা](README_bn.md)
+- [Português](README_pt.md)
+- [Русский](README_ru.md)
+- [اردو](README_ur.md)
 
 > **Scope and safety.** The values visible in the screenshots are examples. Use the hostname, coordinates, device addresses, ports, usernames, passwords, retention policy, and database selected for the actual site. Configuration changes require an OSCAR administrator. Verify a certificate fingerprint with the deployment administrator before trusting it. Never import an unverified certificate or reuse the example credentials.
 

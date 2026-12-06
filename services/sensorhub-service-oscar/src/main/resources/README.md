@@ -8,8 +8,15 @@ The detailed OSCAR 4.3.0 manual (`OSCAR 4.3.0 (Ramen)`) is maintained beside `OS
 - [Español](com/botts/impl/service/oscar/i18n/README_es.md)
 - [Français](com/botts/impl/service/oscar/i18n/README_fr.md)
 - [Ελληνικά](com/botts/impl/service/oscar/i18n/README_el.md)
+- [中文](com/botts/impl/service/oscar/i18n/README_zh.md)
+- [हिन्दी](com/botts/impl/service/oscar/i18n/README_hi.md)
+- [العربية](com/botts/impl/service/oscar/i18n/README_ar.md)
+- [বাংলা](com/botts/impl/service/oscar/i18n/README_bn.md)
+- [Português](com/botts/impl/service/oscar/i18n/README_pt.md)
+- [Русский](com/botts/impl/service/oscar/i18n/README_ru.md)
+- [اردو](com/botts/impl/service/oscar/i18n/README_ur.md)
 
-Keep those four files synchronized whenever configuration or operator workflows change. All 40 bundled offline `1080p` `30 fps` workflow video guides with native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the active UI language are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides).
+Keep all eleven localized manuals synchronized whenever configuration or operator workflows change. All 40 bundled offline `1080p` `30 fps` workflow video guides with localized subtitle tracks that switch automatically with the active UI language are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides).
 
 ## Purpose
 This module provides core OSCAR 4.3.0 (Ramen) site configuration, multi-year reporting, retained media, Cargo UFF indexing, predictive subsystem health, operator assessment, operational analytics, fleet reliability benchmarking, runtime extensions, zero-SSH host administration, ephemeral Training Sandbox / Multi-Tenant OSCAR Academy support, and diagnostics services.

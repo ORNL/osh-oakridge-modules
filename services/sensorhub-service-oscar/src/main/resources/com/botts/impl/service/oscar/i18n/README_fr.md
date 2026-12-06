@@ -7,6 +7,13 @@ L'interface d'administration sélectionne automatiquement le manuel correspondan
 - [English](README.md)
 - [Español](README_es.md)
 - [Ελληνικά](README_el.md)
+- [中文](README_zh.md)
+- [हिन्दी](README_hi.md)
+- [العربية](README_ar.md)
+- [বাংলা](README_bn.md)
+- [Português](README_pt.md)
+- [Русский](README_ru.md)
+- [اردو](README_ur.md)
 
 > **Portée et sécurité.** Les valeurs visibles dans les captures ne sont que des exemples. Utilisez le nom d'hôte, les coordonnées, adresses, ports, identifiants, mots de passe, règles de conservation et base de données du site réel. Les changements nécessitent un compte administrateur OSCAR. Vérifiez l'empreinte du certificat auprès de l'administrateur du déploiement avant de lui faire confiance. N'importez jamais un certificat non vérifié et ne réutilisez pas les identifiants d'exemple.
 
