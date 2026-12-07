@@ -711,7 +711,7 @@ public final class SubsystemHealthEvaluator {
                 continue;
             }
             MobileHourRollup latest = series.get(series.size() - 1);
-            String label = BuiltInRuleHelpers.safeLabel(latest.label, deviceUid);
+            String label = BuiltInRuleHelpers.resolveMobileLabel(series, deviceUid);
             String model = latest.deviceModel != null ? latest.deviceModel : "RS-350";
             String fw = latest.firmwareVersion != null ? latest.firmwareVersion : "unknown";
 
@@ -1187,7 +1187,7 @@ public final class SubsystemHealthEvaluator {
             ind.severity = trig.severity().name();
             ind.subsystemType = trig.code().subsystemType().name();
             ind.targetUid = trig.targetUid();
-            ind.targetLabel = trig.targetLabel();
+            ind.targetLabel = BuiltInRuleHelpers.safeLabel(trig.targetLabel(), trig.targetUid());
             ind.operationalView = trig.operationalView();
             ind.equipmentFamily = trig.equipmentFamily();
             ind.ruleId = trig.ruleId();
@@ -1205,7 +1205,7 @@ public final class SubsystemHealthEvaluator {
                     ? new ArrayList<>(trig.recentFaultTimestamps())
                     : new ArrayList<>();
             ind.drilldownLinks = buildDrilldownLinks(
-                    trig.code().domain(), trig.code().subsystemType(), trig.targetUid(), trig.targetLabel());
+                    trig.code().domain(), trig.code().subsystemType(), trig.targetUid(), ind.targetLabel);
 
             // Layer 2 Modular Advisor Enrichment (honoring optional rule-suggested advisorId)
             EquipmentProfile profile = new EquipmentProfile(
@@ -1214,7 +1214,7 @@ public final class SubsystemHealthEvaluator {
                     trig.driverModel(),
                     trig.code().subsystemType().name(),
                     trig.targetUid(),
-                    trig.targetLabel()
+                    ind.targetLabel
             );
             DiagnosticContext diagCtx = new DiagnosticContext(
                     trig.code().code(),
@@ -1289,8 +1289,16 @@ public final class SubsystemHealthEvaluator {
             if (prev.metrics == null) {
                 prev.metrics = new LinkedHashMap<>();
             }
+            if (prev.targetLabel == null || prev.targetLabel.isBlank() || BuiltInRuleHelpers.isUrnLabel(prev.targetLabel)) {
+                prev.targetLabel = BuiltInRuleHelpers.safeLabel(prev.targetLabel, prev.targetUid);
+            }
             if (!isPerLaneSensorTarget(prev.domain, prev.subsystemType, prev.targetUid, prev.targetLabel)) {
                 prev.drilldownLinks = new DrilldownLinks(null, null);
+            } else if (prev.drilldownLinks == null || prev.drilldownLinks.laneView() == null
+                    || prev.drilldownLinks.laneView().contains("urn%3A")
+                    || prev.drilldownLinks.laneView().contains("urn:")) {
+                String enc = URLEncoder.encode(prev.targetLabel, StandardCharsets.UTF_8);
+                prev.drilldownLinks = new DrilldownLinks("/lane-view?name=" + enc, "/event-log?lane=" + enc + "&status=Fault");
             }
             if (IndicatorState.RESOLVED.name().equals(prev.state)) {
                 Instant resAt = parseInstantOrNull(prev.resolvedAt);
@@ -1370,7 +1378,7 @@ public final class SubsystemHealthEvaluator {
             }
             rows.add(new FleetMatrixRow(
                     uid,
-                    BuiltInRuleHelpers.safeLabel(latest.laneLabel, uid),
+                    BuiltInRuleHelpers.resolveLaneLabel(series, uid),
                     DiagnosticDomain.SENSORS.name(),
                     BuiltInRuleHelpers.safeFamily(latest.equipmentFamily),
                     latest.operationalView,
@@ -1390,7 +1398,7 @@ public final class SubsystemHealthEvaluator {
             }
             rows.add(new FleetMatrixRow(
                     uid,
-                    BuiltInRuleHelpers.safeLabel(latest.label, uid),
+                    BuiltInRuleHelpers.resolveMobileLabel(series, uid),
                     DiagnosticDomain.SENSORS.name(),
                     latest.equipmentFamily != null ? latest.equipmentFamily : "MOBILE_SPECTROSCOPIC",
                     null,

@@ -140,7 +140,7 @@ public final class OccupancySpeedAnomalyRule implements SubsystemAssessmentRule 
                 continue;
             }
             LaneHourRollup latest = series.get(series.size() - 1);
-            String laneLabel = BuiltInRuleHelpers.safeLabel(latest.laneLabel, laneUid);
+            String laneLabel = BuiltInRuleHelpers.resolveLaneLabel(series, laneUid);
             String family = BuiltInRuleHelpers.safeFamily(latest.equipmentFamily);
             String driverModel = latest.driverModel;
             String opView = latest.operationalView;

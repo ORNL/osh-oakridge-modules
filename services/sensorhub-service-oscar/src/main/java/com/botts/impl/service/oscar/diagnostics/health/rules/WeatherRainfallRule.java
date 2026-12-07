@@ -133,7 +133,7 @@ public final class WeatherRainfallRule implements SubsystemAssessmentRule {
                 rainAffectedLanes++;
                 rainSingleLaneUid = laneUid;
                 LaneHourRollup latest = series.get(series.size() - 1);
-                rainSingleLaneLabel = BuiltInRuleHelpers.safeLabel(latest.laneLabel, laneUid);
+                rainSingleLaneLabel = BuiltInRuleHelpers.resolveLaneLabel(series, laneUid);
                 rainSingleFamily = BuiltInRuleHelpers.safeFamily(latest.equipmentFamily);
 
                 int n = series.size();

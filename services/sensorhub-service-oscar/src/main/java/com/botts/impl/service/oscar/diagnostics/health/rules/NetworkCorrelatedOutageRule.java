@@ -40,16 +40,29 @@ import java.util.Map;
 /**
  * Built-in Rule #16 ({@code DIAG-NET-CORRELATED-DROP}): Correlated Multi-Lane Network Outage
  * &amp; Uplink Health.
+ *
+ * <p>On Linux, {@code /sys/class/net/<iface>/statistics/rx_dropped} includes benign kernel-dropped
+ * multicast, broadcast, VLAN, and unknown-protocol frames (commonly {@code ~50,000-100,000/day}
+ * across tens of billions of packets on healthy 1 GbE LAN NICs with zero hardware errors and zero
+ * correlated lane drops). Accordingly, software RX drops only flag a NIC issue when correlated with
+ * a multi-lane outage burst or physical NIC degradation (hardware RX/TX errors, carrier flaps, or
+ * link-speed downgrade), or when they reach an unmistakable sustained catastrophic flood
+ * ({@code >= max(500,000, 5,000 * nicErrors24hThreshold)} drops in 24h across {@code >= 2} high-drop
+ * hours or a single-hour flood).
  */
 public final class NetworkCorrelatedOutageRule implements SubsystemAssessmentRule {
 
     private static final long CORRELATED_DROP_WINDOW_MS = 3_000L;
+    private static final long MIN_STANDALONE_RX_DROP_FLOOD_24H = 500_000L;
+    private static final long STANDALONE_RX_DROP_FLOOD_MULTIPLIER = 5_000L;
+    private static final long MIN_HIGH_RX_DROP_HOUR_RATE = 50_000L;
+    private static final int MIN_SUSTAINED_HIGH_DROP_HOURS = 2;
     private static final List<String> SUPPORTED_FAMILIES = List.of("NETWORK_SWITCH", "HOST_SERVER", "*");
 
     private static final List<RuleParameterDescriptor> PARAMETERS = List.of(
             RuleParameterDescriptor.ofInt(
                     "nicErrors24hThreshold", 100, 10, 100000, "packets",
-                    "Host NIC hardware RX/TX errors in 24h (also paired with RX drops during correlated bursts)"),
+                    "Host NIC hardware RX/TX errors in 24h (also paired with RX drops during correlated bursts or physical NIC faults; standalone RX-drop floods require >=5000x/24h at >=500k min across >=2 high-drop hours or a single-hour flood)"),
             RuleParameterDescriptor.ofDouble(
                     "ntpOffsetMsThreshold", 500.0, 50.0, 10000.0, "ms",
                     "Maximum host NTP clock offset (ms) before flagging synchronization drift"),
@@ -177,12 +190,20 @@ public final class NetworkCorrelatedOutageRule implements SubsystemAssessmentRul
         Integer latestNicSpeed = hostSnapshot != null ? hostSnapshot.nicLinkSpeedMbps() : null;
         long nicRxTxErrors24h = 0L;
         long nicRxDropped24h = 0L;
+        long maxHourlyNicRxDropped24h = 0L;
+        int highDropHours24h = 0;
         long nicCarrierChanges24h = 0L;
         double maxNtpOffsetMs = hostSnapshot != null && hostSnapshot.ntpOffsetMs() != null
                 ? Math.abs(hostSnapshot.ntpOffsetMs()) : 0.0;
         int uffErrors24h = 0;
         double maxUffLatencyMs = 0.0;
         int tunnelDrops24h = 0;
+
+        long catastrophicDropFloor24h = Math.max(
+                MIN_STANDALONE_RX_DROP_FLOOD_24H,
+                (long) nicErrors24hThr * STANDALONE_RX_DROP_FLOOD_MULTIPLIER
+        );
+        long highDropHourFloor = Math.max(MIN_HIGH_RX_DROP_HOUR_RATE, catastrophicDropFloor24h / 10L);
 
         for (HostHourRollup r : hostRollups) {
             if (r.nicLinkSpeedMbps != null && r.nicLinkSpeedMbps > maxPriorNicSpeed) {
@@ -193,7 +214,14 @@ public final class NetworkCorrelatedOutageRule implements SubsystemAssessmentRul
                     latestNicSpeed = r.nicLinkSpeedMbps;
                 }
                 nicRxTxErrors24h += Math.max(0L, r.nicRxTxErrorsDelta);
-                nicRxDropped24h += Math.max(0L, r.nicRxDroppedDelta);
+                long hrDrops = Math.max(0L, r.nicRxDroppedDelta);
+                nicRxDropped24h += hrDrops;
+                if (hrDrops > maxHourlyNicRxDropped24h) {
+                    maxHourlyNicRxDropped24h = hrDrops;
+                }
+                if (hrDrops >= highDropHourFloor) {
+                    highDropHours24h++;
+                }
                 nicCarrierChanges24h += Math.max(0L, r.nicCarrierChangesDelta);
                 if (r.ntpMaxOffsetMs != null && Math.abs(r.ntpMaxOffsetMs) > maxNtpOffsetMs) {
                     maxNtpOffsetMs = Math.abs(r.ntpMaxOffsetMs);
@@ -210,9 +238,13 @@ public final class NetworkCorrelatedOutageRule implements SubsystemAssessmentRul
                 && latestNicSpeed > 0 && latestNicSpeed <= 100;
         boolean nicHardwareErrors = nicRxTxErrors24h >= nicErrors24hThr;
         boolean nicCarrierFlaps = nicCarrierChanges24h >= 3L;
-        boolean nicMassiveDrops = nicRxDropped24h >= Math.max(50_000L, (long) nicErrors24hThr * 500L)
-                || (correlatedBurst && nicRxDropped24h >= nicErrors24hThr);
-        boolean nicDowngrade = linkSpeedDowngraded || nicHardwareErrors || nicCarrierFlaps || nicMassiveDrops;
+        boolean nicPhysicalFault = linkSpeedDowngraded || nicHardwareErrors || nicCarrierFlaps;
+        boolean standaloneCatastrophicDropFlood = nicRxDropped24h >= catastrophicDropFloor24h
+                && (highDropHours24h >= MIN_SUSTAINED_HIGH_DROP_HOURS
+                || maxHourlyNicRxDropped24h >= catastrophicDropFloor24h);
+        boolean nicMassiveDrops = standaloneCatastrophicDropFlood
+                || ((correlatedBurst || nicPhysicalFault) && nicRxDropped24h >= nicErrors24hThr);
+        boolean nicDowngrade = nicPhysicalFault || nicMassiveDrops;
         boolean ntpDrift = maxNtpOffsetMs > ntpOffsetMsThr;
         boolean uffSmbIssue = uffErrors24h >= 5 || maxUffLatencyMs > uffLatencyMsThr;
         boolean tunnelChurn = tunnelDrops24h >= tunnelDrops24hThr;
