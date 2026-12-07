@@ -95,6 +95,7 @@ jobs:
           ./gradlew --no-parallel \
             :sensorhub-driver-ffmpeg:test \
             --tests org.sensorhub.impl.sensor.ffmpeg.controls.FileControlPublicationTest \
+            --tests org.sensorhub.impl.sensor.ffmpeg.controls.HLSControlHandlerRegistryTest \
             --tests org.sensorhub.impl.sensor.ffmpeg.MediaMtxSidecarManagerTest \
             --tests org.sensorhub.impl.sensor.ffmpeg.FFMPEGSensorReconnectTest \
             --tests org.sensorhub.impl.sensor.ffmpeg.controls.hls.HlsStreamHandlerTest \

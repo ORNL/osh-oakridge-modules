@@ -18,14 +18,16 @@ public class FileOutputHlsOptionsTest {
         int deleteThreshold = Integer.parseInt(options.get("hls_delete_threshold"));
         int segmentTime = Integer.parseInt(options.get("hls_time"));
 
-        assertTrue("RFC 8216 live playlist must keep >= 6 segments to prevent WAN segment skips", listSize >= 6);
-        assertTrue("hls_delete_threshold must retain >= 4 grace segments on disk for slow downloads", deleteThreshold >= 4);
+        assertEquals("Cellular/WAN HLS playlist must retain 12 segments (12s live window)", 12, listSize);
+        assertEquals("hls_delete_threshold must retain 6 grace segments (18s total retention)", 6, deleteThreshold);
         assertEquals(1, segmentTime);
         assertEquals("mpegts", options.get("hls_segment_type"));
 
         String flags = options.get("hls_flags");
         assertTrue(flags.contains("delete_segments"));
         assertTrue(flags.contains("independent_segments"));
+        assertTrue("program_date_time is required so hls.js and iOS Safari align ABR variants by wall-clock time",
+                flags.contains("program_date_time"));
         assertTrue(flags.contains("temp_file"));
         assertFalse("append_list must stay omitted so restarted streams do not serve stale media",
                 flags.contains("append_list"));
