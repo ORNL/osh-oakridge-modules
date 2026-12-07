@@ -18,7 +18,7 @@ The `images` directory contains all **69** shared, ordered training screenshots 
 
 Companion bite-sized `1080p` `30 fps` workflow screen recordings are maintained in [`ORNL/oscar-video-guides`](https://github.com/ORNL/oscar-video-guides). All **40** bundled offline video guides ship with native subtitle tracks that switch automatically with the operator's selected UI language.
 
-All eleven localized manuals cover the full **OSCAR 4.3.2 (Ramen)** operator and administrator suite, including Operator Assessment & Oversight (`OPERATOR_ASSESSMENT`), Instant Multi-Year Operational Analytics (`OPERATIONAL_ANALYTICS`), Automated Post-Maintenance Before/After Verification, Cross-Site Equipment & Firmware Reliability Benchmarking, Monte Carlo Poisson Ground-Truth Verification, the Visual 20-Rule Threshold Editor (`/extensions?tab=diagnostics`), Zero-SSH Host Administration (`/sensorhub/oscar/host-admin/*`), shared `:8444` Training Sandbox presence awareness, and opt-in Multi-Tenant OSCAR Academy classrooms.
+All eleven localized manuals cover the full **OSCAR 4.3.2 (Ramen)** operator and administrator suite, including Operator Assessment & Oversight (`OPERATOR_ASSESSMENT`), Instant Multi-Year Operational Analytics (`OPERATIONAL_ANALYTICS`), Automated Post-Maintenance Before/After Verification, Cross-Site Equipment & Firmware Reliability Benchmarking, Monte Carlo Poisson Ground-Truth Verification, the Visual 20-Rule Threshold Editor (`/extensions?tab=diagnostics`), Zero-SSH Host Administration (`/sensorhub/oscar/host-admin/*`), shared `:8444` Training Sandbox presence awareness, and opt-in Multi-Tenant OSCAR Academy classrooms. They also cover optional dual-stream Adaptive Bitrate (ABR) camera substreams (`LowBitrateStreamPath0` / **Low-Bandwidth Substream Path (Optional)**), the live **Video quality** (`Auto / High / Low`) selector, non-blocking **Buffering live video…** cellular recovery, and the compact mobile top-bar language selector.
 
 ## Deployment methods
 
@@ -47,6 +47,7 @@ When introducing an OSCAR Viewer page or toolbar/lane action in the manuals, alw
 | **Guided Walkthrough / Training Coach** | Top bar & Help (`?`) | Graduation-cap icon |
 | **Operator Help (`?`)** | Top bar | Circled question-mark (`?`) icon |
 | **Settings** | Top bar / navigation | Gear icon |
+| **Language selector** | Top bar (dropdown on desktop; compact globe + language code on phones) & **Settings** | Globe icon |
 | **Lights & Sound (`WebRelay-Quad`)** | `/health` & `/lane-view` | Megaphone speaker icon |
 
 ## Optional side-by-side CAS Rapiscan RPM Edge Proxy (`oscar-rpm-proxy`)

@@ -32,6 +32,7 @@ O **Sistema de Sensores de Faixa** cria um contêiner de faixa pai para um Monit
 - **Configuração inicial de câmeras**:
   - Adicione até **4** câmeras **Sony**, **Axis** ou **Personalizada** por faixa.
   - Para câmeras **Axis**, selecione o codec de transmissão (`H.264`). Para câmeras **Personalizada**, informe o caminho de fluxo RTSP/HTTP após o host e a porta.
+  - **Caminho do subfluxo de baixa largura de banda (opcional)** (`lowBitrateStreamPath`): Informe um caminho RTSP relativo (por exemplo, `/cam_01_low` ou `/Streaming/Channels/102`), uma URL `rtsp://` completa ou a 7.ª coluna CSV opcional `LowBitrateStreamPath0` / `SubstreamPath0`. Ativa o HLS ao vivo adaptável para redes móveis/celulares (**Qualidade do vídeo**: `Auto / Alta / Baixa` no Viewer) usando o subfluxo H.264 nativo de baixa taxa de bits da câmera, sem soquetes ociosos e sem transcodificação por software no servidor.
 - Clique em **Aplicar** e **Salvar** na barra de ferramentas superior para que o SensorHub crie e inicie os módulos filhos de RPM, processo de ocupação e câmeras.
 
 <details class="oscar-video-guide">
