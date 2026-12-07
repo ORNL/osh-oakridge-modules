@@ -37,6 +37,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractSensorControl<FFMPEGSensorBase<FFmpegConfigType>> implements FFmpegControl, IStreamingControlInterfaceWithResult, HlsStreamHandler.MasterPlaylistRenderer {
     public static final String SENSOR_CONTROL_NAME = "ffmpegHlsControl";
@@ -47,10 +48,16 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
     //public static final String VIDEO_BUCKET = Constants.VIDEO_BUCKET;
     public static final String VIDEO_BUCKET = "videos";
     public static final String PRIMARY_PLAYLIST_NAME = HlsStreamHandler.PRIMARY_PLAYLIST_NAME;
-    public static final String LOW_PLAYLIST_NAME = "low.m3u8";
+    public static final String LOW_PLAYLIST_NAME = HlsStreamHandler.LOW_PLAYLIST_NAME;
     public static final String MASTER_PLAYLIST_NAME = HlsStreamHandler.MASTER_PLAYLIST_NAME;
 
-    static final long SUBSTREAM_GRACE_WINDOW_MS = 3_000L;
+    /**
+     * Maximum duration a {@code GET .../low.m3u8} request will wait for an on-demand ABR substream
+     * to connect, probe, and publish its first keyframe-aligned segment (covering hardware IP
+     * cameras with 4+ second substream GOP intervals while aborting immediately on failure/stop).
+     */
+    public static final long SUBSTREAM_PLAYLIST_WAIT_MS = 6_500L;
+    private static final long SUBSTREAM_PLAYLIST_POLL_INTERVAL_MS = 50L;
     static final long DEFAULT_HIGH_BANDWIDTH_BPS = 2_500_000L;
     static final long DEFAULT_LOW_BANDWIDTH_BPS = 450_000L;
     private static final long MIN_SUBSTREAM_CONNECT_TIMEOUT_MS = 2_000L;
@@ -66,11 +73,11 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
     String fileName = "";
     Path filePath = Paths.get(VIDEO_BUCKET);
     private final FileOutput<?> fileOutput;
+    private final Object substreamStateLock = new Object();
     private volatile boolean forceStopPending = false;
     private volatile String primaryPlaylistKey = "";
     private volatile String lowPlaylistKey = "";
     private volatile boolean dualStreamActive = false;
-    private volatile long streamStartedAtMillis = 0L;
     private volatile SubstreamSession activeSubstream = null;
 
     private static final Logger logger = LoggerFactory.getLogger(HLSControl.class);
@@ -207,14 +214,12 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
         boolean lowReady = sub != null
                 && sub.isHealthy()
                 && isPlaylistReady(bucketStore, VIDEO_BUCKET, lKey);
-        boolean substreamPending = sub != null && !sub.isFailed() && !sub.isStopped();
+        boolean substreamPending = sub != null && sub.isPending() && !lowReady;
 
         return renderMasterPlaylistState(
                 true,
                 lowReady,
                 substreamPending,
-                this.streamStartedAtMillis,
-                nowMillis,
                 fileOutput.getEstimatedBitrateBps(),
                 fileOutput.getVideoWidth(),
                 fileOutput.getVideoHeight(),
@@ -223,12 +228,84 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
                 sub != null ? sub.getVideoHeight() : 0);
     }
 
+    @Override
+    public boolean isSubstreamPending() {
+        SubstreamSession sub = this.activeSubstream;
+        if (!dualStreamActive || sub == null || !sub.isPending()) {
+            return false;
+        }
+        return !isPlaylistReady(bucketStore, VIDEO_BUCKET, this.lowPlaylistKey);
+    }
+
+    @Override
+    public boolean awaitSubstreamPlaylistReady(long maxWaitMs) {
+        return awaitSubstreamPlaylistReady(
+                substreamStateLock,
+                () -> isPlaylistReady(bucketStore, VIDEO_BUCKET, this.lowPlaylistKey),
+                this::isSubstreamActiveForWait,
+                maxWaitMs,
+                SUBSTREAM_PLAYLIST_POLL_INTERVAL_MS);
+    }
+
+    private boolean isSubstreamActiveForWait() {
+        SubstreamSession sub = this.activeSubstream;
+        return dualStreamActive && sub != null && sub.isPending();
+    }
+
+    static boolean awaitSubstreamPlaylistReady(
+            Object stateLock,
+            BooleanSupplier playlistReady,
+            BooleanSupplier substreamActive,
+            long maxWaitMs,
+            long pollIntervalMs) {
+        if (playlistReady.getAsBoolean()) {
+            return true;
+        }
+        if (maxWaitMs <= 0L || !substreamActive.getAsBoolean()) {
+            return false;
+        }
+        long clampedPollMs = Math.max(1L, Math.min(pollIntervalMs, 100L));
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+        while (true) {
+            if (playlistReady.getAsBoolean()) {
+                return true;
+            }
+            if (!substreamActive.getAsBoolean()) {
+                return false;
+            }
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                return false;
+            }
+            long waitMs = Math.min(clampedPollMs, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+            boolean activeInsideLock;
+            synchronized (stateLock) {
+                activeInsideLock = substreamActive.getAsBoolean();
+                if (activeInsideLock) {
+                    try {
+                        stateLock.wait(waitMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            if (!activeInsideLock) {
+                return false;
+            }
+        }
+    }
+
+    private void notifySubstreamStateChanged() {
+        synchronized (substreamStateLock) {
+            substreamStateLock.notifyAll();
+        }
+    }
+
     static String renderMasterPlaylistState(
             boolean primaryReady,
             boolean lowReady,
             boolean substreamPending,
-            long streamStartedAtMillis,
-            long nowMillis,
             long highBitrateBps,
             int highWidth,
             int highHeight,
@@ -238,14 +315,11 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
         if (!primaryReady) {
             return null;
         }
-        if (!lowReady && substreamPending && (nowMillis - streamStartedAtMillis) < SUBSTREAM_GRACE_WINDOW_MS) {
-            return null;
-        }
         return formatMasterPlaylist(
                 highBitrateBps,
                 highWidth,
                 highHeight,
-                lowReady,
+                lowReady || substreamPending,
                 lowBitrateBps,
                 lowWidth,
                 lowHeight);
@@ -308,12 +382,13 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
         primaryPlaylistKey = "";
         lowPlaylistKey = "";
         dualStreamActive = false;
-        streamStartedAtMillis = 0L;
+        notifySubstreamStateChanged();
     }
 
     private void stopSubstreamSession() {
         SubstreamSession session = this.activeSubstream;
         this.activeSubstream = null;
+        notifySubstreamStateChanged();
         if (session != null) {
             session.stop();
         }
@@ -384,7 +459,6 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
                             this.primaryPlaylistKey = primaryKey;
                             this.lowPlaylistKey = useDualStream ? lowKey : "";
                             this.dualStreamActive = useDualStream;
-                            this.streamStartedAtMillis = System.currentTimeMillis();
 
                             if (useDualStream) {
                                 launchSubstreamBestEffort(lowBitrateUrl, lowKey);
@@ -482,8 +556,10 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
             SubstreamSession session = new SubstreamSession(
                     lowBitrateUrl, lowKey, lowUri, useTcp, connectTimeoutMs, parentSensor);
             this.activeSubstream = session;
+            notifySubstreamStateChanged();
             session.startAsync();
         } catch (Exception e) {
+            notifySubstreamStateChanged();
             logger.warn("Unable to launch low-bandwidth HLS substream for {} ({}); continuing with primary stream only",
                     lowKey, MediaMtxSidecarManager.redactCredentials(lowBitrateUrl), e);
         }
@@ -706,6 +782,7 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
                     failed = true;
                 }
                 initFinished.countDown();
+                notifySubstreamStateChanged();
                 if (!keepRunning) {
                     // Clear interrupt status if stop() cancelled startupFuture so join/cleanup completes cleanly.
                     Thread.interrupted();
@@ -716,6 +793,7 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
 
         void stop() {
             stopped = true;
+            notifySubstreamStateChanged();
             boolean claimedBeforeStart = startupClaimed.compareAndSet(false, true);
             MpegTsProcessor proc = this.processor;
             if (proc != null) {
@@ -817,6 +895,13 @@ public class HLSControl<FFmpegConfigType extends FFMPEGConfig> extends AbstractS
 
         boolean isStopped() {
             return stopped;
+        }
+
+        boolean isPending() {
+            if (failed || stopped) {
+                return false;
+            }
+            return !started || isHealthy();
         }
 
         int getVideoWidth() {
