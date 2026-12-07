@@ -33,7 +33,10 @@ import org.vast.swe.SWEHelper;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -621,21 +624,38 @@ public class FileOutput<FFMPEGConfigType extends FFMPEGConfig> extends AbstractS
         return options;
     }
 
-    private static AVDictionary hlsOptions() {
-        AVDictionary options = new AVDictionary();
-        av_dict_set(options, "hls_list_size", "2", 0);
-        av_dict_set(options, "hls_time", "1", 0);
-        //avutil.av_dict_set(options, "hls_segment_type", "ts", 0);
-        //avutil.av_dict_set(options, "movflags", "faststart+default_base_moof", 0);
+    static final int HLS_LIST_SIZE = 6;
+    static final int HLS_DELETE_THRESHOLD = 4;
+    static final int HLS_SEGMENT_TIME_SECONDS = 1;
+
+    static Map<String, String> hlsMuxerOptionValues() {
+        Map<String, String> values = new LinkedHashMap<>();
+        // RFC 8216 requires at least 3 segments in a sliding live playlist. Keeping 6 listed
+        // segments plus a 4-segment delete threshold keeps segments reachable for ~10s so remote
+        // WAN / Zero-Trust tunnel viewers do not skip segments or hit MediaSource holes under
+        // network jitter or high-bitrate frames.
+        values.put("hls_list_size", Integer.toString(HLS_LIST_SIZE));
+        values.put("hls_delete_threshold", Integer.toString(HLS_DELETE_THRESHOLD));
+        values.put("hls_time", Integer.toString(HLS_SEGMENT_TIME_SECONDS));
         // Publish only complete playlists/segments and promise independent segments only after
         // FileOutput has admitted the first keyframe. Removing append_list also prevents a stale
         // manifest from carrying media into a restarted stream.
-        av_dict_set(options, "hls_flags", "delete_segments+independent_segments+temp_file", 0);
-        av_dict_set(options, "hls_segment_type", "mpegts", 0);
-        av_dict_set(options, "use_localtime", "1", 0);
-        av_dict_set(options, "max_delay", "0", 0);
-        av_dict_set(options, "muxdelay", "0", 0);
-        av_dict_set(options, "muxpreload", "0", 0);
+        values.put("hls_flags", "delete_segments+independent_segments+temp_file");
+        values.put("hls_segment_type", "mpegts");
+        values.put("use_localtime", "1");
+        values.put("max_delay", "0");
+        values.put("muxdelay", "0");
+        values.put("muxpreload", "0");
+        return Collections.unmodifiableMap(values);
+    }
+
+    private static AVDictionary hlsOptions() {
+        AVDictionary options = new AVDictionary();
+        //avutil.av_dict_set(options, "hls_segment_type", "ts", 0);
+        //avutil.av_dict_set(options, "movflags", "faststart+default_base_moof", 0);
+        for (Map.Entry<String, String> entry : hlsMuxerOptionValues().entrySet()) {
+            av_dict_set(options, entry.getKey(), entry.getValue(), 0);
+        }
         //av_dict_set(options, "hls_fmp4_init_filename", "init.mp4", 0);
         return options;
     }

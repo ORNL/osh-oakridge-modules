@@ -127,7 +127,10 @@ public class HlsStreamHandler extends DefaultObjectHandler {
             throw ServiceErrors.internalError(IBucketStore.UNABLE_DETERMINE_MIME_TYPE + objectKey);
 
         try {
-            if (manifestRequest) {
+            // Both playlists (.m3u8) and transport segments (.ts) must bypass browser and proxy
+            // caches: FFmpeg resets segment numbering (live0.ts, live1.ts, ...) on every stream
+            // restart, so a cached segment from a prior session has mismatched PTS/DTS timestamps.
+            if (manifestRequest || objectKey.endsWith(TS_SUFFIX)) {
                 ctx.getResponse().setHeader("Cache-Control", "no-store");
             }
             ctx.getResponse().setContentType(mimeType);
