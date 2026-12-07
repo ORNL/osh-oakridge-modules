@@ -162,7 +162,7 @@ Open `https://<oscar-host>/sensorhub/admin` and enter the administrator credenti
 
 ### 3.1 Language
 
-Use the language selector (or **Settings**, marked by the **gear icon**) at the top of the administration interface or OSCAR Viewer. English, Spanish, French, and Greek are supported. The choice is shared between the two interfaces and takes effect when the destination interface loads or reloads. This README tab automatically opens the matching localized manual, and all 40 bundled offline `1080p` `30 fps` video guides include native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected language. After any OSCAR upgrade, open **Help (`?`) → What's New** to review user-impacting control updates and jump directly to updated Help tabs and video guides.
+Use the language selector (or **Settings**, marked by the **gear icon**) at the top of the administration interface or OSCAR Viewer. On narrow phone screens (`< 900 px`), the OSCAR Viewer top bar renders a compact globe and language-code button (for example, `EN`) that opens the full language menu, while keeping the selector available in the navigation drawer and **Settings**. English, Spanish, French, and Greek are supported. The choice is shared between the two interfaces and takes effect when the destination interface loads or reloads. This README tab automatically opens the matching localized manual, and all 40 bundled offline `1080p` `30 fps` video guides include native English (`en`), Spanish (`es`), French (`fr`), and Greek (`el`) subtitle tracks that switch automatically with the operator's selected language. After any OSCAR upgrade, open **Help (`?`) → What's New** to review user-impacting control updates and jump directly to updated Help tabs and video guides.
 
 ### 3.2 Three actions that are easy to confuse
 
@@ -450,6 +450,8 @@ CameraType0,CameraHost0,CameraPath0,Codec0,Username0,Password0
 CameraType1,CameraHost1,CameraPath1,Codec1,Username1,Password1
 ```
 
+Each camera group may also include an optional 7th column, `LowBitrateStreamPath0` (or alias `SubstreamPath0`, incrementing sequentially per camera), to enable dual-stream adaptive bitrate (ABR) HLS. CSV exports include this column only when at least one lane camera configures a substream.
+
 The CSV parser imposes no fixed limit on sequential camera groups, but the host must be sized for the total site stream count. The five-frame retained-media gallery caps each event at `8` cameras, `120` megapixels, and `64 MiB` across all five frames per camera (up to `8` cameras per lane at `1080p`, `4` at `5 MP` `3072×1728`, or `2` at `4K` `3840×2160`). Each data row must have exactly the same number of cells as the header. The importer uses a simple comma delimiter: do not put commas or line breaks inside values, even inside quotes. Use unquoted empty cells.
 
 ### 6.3 Lane and RPM columns
@@ -478,6 +480,7 @@ The CSV parser imposes no fixed limit on sequential camera groups, but the host 
 | `CameraPathN` | Used only by Custom. Start with `/`, for example `/stream1`. Sony and Axis generate their paths. |
 | `CodecN` | Used only by Axis. `H264`/`H.264` selects H.264; `MJPEG`/`JPEG` selects Motion JPEG. |
 | `UsernameN` / `PasswordN` | Camera credentials when required. Protect the CSV and delete unsecured copies after import. |
+| `LowBitrateStreamPathN` (optional; alias `SubstreamPathN`) | Optional 7th column for a camera's native low-bitrate H.264 RTSP substream path (for example, `/cam_01_low` or `/Streaming/Channels/102`) or full `rtsp://` URL. Enables on-demand dual-stream ABR HLS with zero idle sockets and zero server-side software transcoding; leave empty or omit for single-stream cameras. |
 
 The CSV schema does not expose **Camera Video Buffer Length**; cameras imported through CSV use its default value of `0`. Adjust that value later in the camera child configuration if the site requires a buffer.
 
@@ -629,6 +632,7 @@ Every camera type exposes:
 - **Remote Host**: IP/DNS name and, when needed, `:port`;
 - **Username** and **Password**: credentials required by the camera; and
 - **Camera Video Buffer Length**: FFmpeg input-buffer setting; default `0`. Leave the default unless testing shows the site needs buffering, because a larger buffer can increase memory use and latency.
+- **Low-Bandwidth Substream Path (Optional)**: Optional relative RTSP path (for example, `/cam_01_low` or `/Streaming/Channels/102`) or full `rtsp://` URL for the camera's native low-bitrate H.264 substream. Enables on-demand dual-stream ABR HLS on constrained cellular or WAN links with zero idle connections, zero server-side software transcoding, and automatic fallback to the primary stream if unreachable; leave blank for single-stream cameras.
 
 Manufacturer-specific behavior:
 
@@ -1041,6 +1045,8 @@ Operational views separate workstation presentation; they are not an authorizati
 Open **Lane Details** for a lane with a configured camera. The panel initially shows **Preparing live video… waiting for a keyframe.** while OSCAR creates a decodable HLS playlist (seeded immediately from a bounded keyframe-aligned GOP cache when an upstream stream is already warm). With a compliant camera, playback normally begins within the camera's keyframe interval—one to two seconds—plus ordinary network and browser latency. Beside the live video, you can toggle **Show Individual Detectors** to view all non-summed gamma detectors (`G1`–`G4+`) on one combined chart and all non-summed neutron detectors (`N1`–`N4+`) on a second chart, or enable **Separate Plots (Accessibility)** to split each detector into its own chart for color-blind accessibility.
 
 The camera must provide H.264 with a closed GOP and an IDR/keyframe every one to two seconds. A longer or open GOP can delay startup or prevent the first segment from decoding independently.
+
+When a camera exposes a configured low-bandwidth substream, the live player displays a **Video quality** selector (**Auto** / **High** / **Low**). **Auto** adapts seamlessly between the primary stream and low-bitrate substream on weak cellular or WAN links with zero server-side software transcoding, and falls back automatically to the primary stream if the substream is unreachable. During transient cellular or WAN stalls, OSCAR keeps the last video frame visible beneath a non-blocking **Buffering live video…** badge rather than blanking the player.
 
 Alarm recording uses the same keyframe requirement. An `OPEN` command remains pending for no more than five seconds, until the current recording generation has successfully muxed its first keyframe; packets from the middle of a GOP are discarded. A `CLOSE` for a very short occupancy waits behind that `OPEN` and, when needed, for OSCAR's bounded alarm/save decision. The per-camera command watchdog starts only after both waits finish and the camera operation is actually submitted; neither waiting period is treated as a camera failure. If the keyframe does not arrive, or the recorder stops or fails, OSCAR cancels that generation and removes its hidden partial file instead of attaching an empty or undecodable MP4 to the event. Check for an H.264 keyframe interval of five seconds or less when an alarm has no video.
 

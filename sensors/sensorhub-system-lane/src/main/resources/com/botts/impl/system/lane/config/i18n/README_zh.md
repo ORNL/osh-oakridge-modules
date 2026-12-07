@@ -32,6 +32,7 @@
 - **初始摄像头配置**：
   - 每条通道最多可添加 **4** 台 **Sony**、**Axis** 或**自定义**摄像头。
   - 对于 **Axis** 摄像头，请选择视频流编码（`H.264`）；对于**自定义**摄像头，请填写位于主机和端口之后的 RTSP/HTTP 视频流路径。
+  - **低带宽子码流路径（可选）**（`lowBitrateStreamPath`）：可填写相对 RTSP 路径（如 `/cam_01_low` 或 `/Streaming/Channels/102`）、完整 `rtsp://` URL，或通过可选第 7 列 CSV（`LowBitrateStreamPath0` / `SubstreamPath0`）配置。使用摄像头原生低码率 H.264 子码流为移动/蜂窝网络启用自适应实时 HLS（Viewer 中显示**视频画质**：`自动 / 高 / 低`），零空闲套接字且零服务端软件转码。
 - 点击顶部工具栏中的**应用（Apply）**和**保存（Save）**，由 SensorHub 自动创建并启动子 RPM、占用处理及摄像头模块。
 
 <details class="oscar-video-guide">

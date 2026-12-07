@@ -162,7 +162,7 @@ Ouvrez `https://<hote-oscar>/sensorhub/admin` et saisissez les identifiants cré
 
 ### 3.1 Langue
 
-Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 40 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
+Utilisez le sélecteur de langue (ou **Paramètres**, repéré par l’**icône d’engrenage**) en haut de l’administration ou d’OSCAR Viewer. Sur les écrans de téléphone étroits (`< 900 px`), la barre supérieure d’OSCAR Viewer affiche un bouton compact associant globe et code langue (par exemple `FR`) pour ouvrir le menu complet, tout en conservant le sélecteur dans le tiroir de navigation et dans **Paramètres**. Anglais, espagnol, français et grec sont pris en charge. Le choix est partagé entre les deux interfaces et s’applique au chargement ou rechargement. Cet onglet README ouvre automatiquement le manuel localisé, et les 40 guides vidéo hors ligne `1080p` à `30 i/s` intègrent des pistes natives de sous-titres en anglais (`en`), espagnol (`es`), français (`fr`) et grec (`el`) qui basculent automatiquement selon la langue choisie par l’opérateur. Après toute mise à niveau d’OSCAR, ouvrez **Aide (`?`) → Nouveautés** pour consulter les changements de commandes et accéder directement aux rubriques d’aide et guides vidéo mis à jour.
 
 ### 3.2 Trois actions différentes
 
@@ -452,6 +452,8 @@ CameraType0,CameraHost0,CameraPath0,Codec0,Username0,Password0
 CameraType1,CameraHost1,CameraPath1,Codec1,Username1,Password1
 ```
 
+Chaque groupe de caméra peut également comporter une 7e colonne optionnelle, `LowBitrateStreamPath0` (ou son alias `SubstreamPath0`, avec indexation séquentielle par caméra), pour activer le HLS à débit adaptatif (ABR) double flux. Les exports CSV n'incluent cette colonne que lorsqu'au moins une caméra configure un sous-flux.
+
 L'analyseur CSV n'impose pas de nombre maximal de groupes séquentiels, mais l'hôte doit être dimensionné pour le nombre total de flux du site. La galerie de médias conservés à cinq images plafonne chaque événement à `8` caméras, `120` mégapixels et `64 MiB` pour les cinq images par caméra (jusqu'à `8` caméras par voie en `1080p`, `4` en `5 MP` `3072×1728` ou `2` en `4K` `3840×2160`). Chaque ligne doit comporter exactement autant de cellules que l'en-tête. L'analyseur sépare simplement sur les virgules : n'insérez ni virgule ni saut de ligne dans une valeur, même entre guillemets. Utilisez des cellules vides non citées.
 
 ### 6.3 Colonnes de voie et RPM
@@ -480,6 +482,7 @@ L'analyseur CSV n'impose pas de nombre maximal de groupes séquentiels, mais l'h
 | `CameraPathN` | Custom uniquement. Commence par `/`, par exemple `/stream1`. Sony et Axis génèrent leur chemin. |
 | `CodecN` | Axis uniquement. `H264`/`H.264` choisit H.264 ; `MJPEG`/`JPEG` choisit Motion JPEG. |
 | `UsernameN` / `PasswordN` | Identifiants de caméra. Protégez le CSV et supprimez les copies non sécurisées. |
+| `LowBitrateStreamPathN` (optionnel ; alias `SubstreamPathN`) | 7e colonne optionnelle indiquant le chemin RTSP du sous-flux H.264 bas débit natif de la caméra (par exemple `/cam_01_low` ou `/Streaming/Channels/102`) ou une URL `rtsp://` complète. Active le HLS ABR à la demande sans connexion inactive ni transcodage logiciel serveur ; laissez vide ou omettez-la pour les caméras mono-flux. |
 
 Le CSV n'expose pas la **Longueur du tampon vidéo** ; les caméras importées utilisent `0`. Modifiez ensuite le module enfant si nécessaire.
 
@@ -621,7 +624,7 @@ Ne devinez pas le port ni la plage Aspect. La panne d'un RPM ne doit pas arrête
 
 #### Types de caméra
 
-Tous exposent **Hôte distant**, **Nom d'utilisateur**, **Mot de passe** et **Longueur du tampon vidéo** (défaut `0`). Conservez zéro sauf tests concluants : augmenter le tampon peut consommer de la mémoire et ajouter de la latence.
+Tous exposent **Hôte distant**, **Nom d'utilisateur**, **Mot de passe**, **Longueur du tampon vidéo** (défaut `0`) et **Chemin du sous-flux bas débit (optionnel)**. Conservez zéro pour le tampon sauf tests concluants : l'augmenter peut consommer de la mémoire et ajouter de la latence. Renseignez **Chemin du sous-flux bas débit (optionnel)** avec un chemin RTSP relatif (par exemple `/cam_01_low` ou `/Streaming/Channels/102`) ou une URL `rtsp://` complète pour activer le HLS ABR double flux à la demande sur liaisons cellulaires ou WAN, sans connexion inactive, sans transcodage logiciel serveur et avec repli automatique sur le flux principal s'il est inaccessible.
 
 | Type | Comportement du flux |
 | --- | --- |
@@ -1028,6 +1031,8 @@ Les vues opérationnelles séparent la présentation des postes; elles ne consti
 Ouvrez les **Détails de la voie** pour une voie dotée d'une caméra configurée. Le panneau affiche d'abord **Préparation de la vidéo en direct… en attente d’une image clé.** pendant qu'OSCAR crée une liste de lecture HLS décodable (amorcée immédiatement depuis un cache GOP aligné sur image clé lorsque le flux amont est déjà actif). Avec une caméra conforme, la lecture commence normalement dans l'intervalle entre images clés de la caméra — une à deux secondes — auquel s'ajoute la latence normale du réseau et du navigateur. À côté de la vidéo en direct, vous pouvez activer **Afficher les détecteurs individuels** pour combiner les détecteurs gamma (`G1`–`G4+`) sur un graphique et les détecteurs neutrons (`N1`–`N4+`) sur un second, ou activer **Graphiques séparés (Accessibilité)** pour séparer chaque détecteur.
 
 La caméra doit fournir une vidéo H.264 avec un GOP fermé et une image IDR/clé toutes les une à deux secondes. Un GOP ouvert ou plus long peut retarder le démarrage ou empêcher le décodage indépendant du premier segment.
+
+Lorsqu'une caméra expose un sous-flux bas débit configuré, le lecteur en direct affiche le sélecteur **Qualité vidéo** (**Auto** / **Élevée** / **Basse**). **Auto** bascule de manière fluide entre le flux principal et le sous-flux sur les liaisons cellulaires ou WAN faibles sans transcodage logiciel serveur, et revient automatiquement au flux principal si le sous-flux est inaccessible. Lors des micro-coupures cellulaires ou WAN, OSCAR conserve la dernière image affichée sous le badge non bloquant **Mise en mémoire tampon de la vidéo en direct…** au lieu d'effacer le lecteur.
 
 L'enregistrement d'une alarme applique la même exigence d'image clé. Une commande `OPEN` reste en attente pendant cinq secondes au maximum, jusqu'à ce que la génération d'enregistrement courante ait correctement multiplexé sa première image clé ; les paquets commençant au milieu d'un GOP sont rejetés. Une commande `CLOSE` pour une occupation très courte attend derrière cette commande `OPEN` et, si nécessaire, la décision limitée d'alarme/enregistrement d'OSCAR. Le délai de surveillance des commandes de chaque caméra ne commence qu'après ces deux attentes et l'envoi effectif de l'opération à la caméra ; aucune de ces périodes d'attente n'est considérée comme une panne de caméra. Si l'image clé n'arrive pas, ou si l'enregistreur s'arrête ou échoue, OSCAR annule cette génération et supprime son fichier partiel caché au lieu d'associer à l'événement un MP4 vide ou indécodable. Lorsqu'une alarme n'a pas de vidéo, vérifiez que l'intervalle d'images clés H.264 ne dépasse pas cinq secondes.
 

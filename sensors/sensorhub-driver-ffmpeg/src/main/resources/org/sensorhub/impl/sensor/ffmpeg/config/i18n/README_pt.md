@@ -13,6 +13,7 @@ O **Driver de Vídeo FFmpeg** conecta-se a um fluxo de câmera IP (RTSP/HTTP) ou
 ## Conexão
 
 - **String de conexão** / **Caminho do arquivo**: Defina **String de conexão** para um fluxo de câmera RTSP/HTTP ao vivo ou **Caminho do arquivo** para reprodução de vídeo gravado.
+- **URL de subfluxo de baixa largura de banda (opcional)** (`lowBitrateConnectionString`): Subfluxo RTSP H.264 secundário opcional (tipicamente `480×360` ou `640×360`, `10–15 fps`, `300–450 kbps`, GOP fechado de 1 segundo) usado sob demanda para HLS com taxa de bits adaptável (ABR) (`master.m3u8` → `live.m3u8` + `low.m3u8`) em enlaces móveis ou celulares fracos. Mantém zero soquetes ociosos de subfluxo, dispensa transcodificação por software no servidor e recorre automaticamente ao fluxo principal se ficar inacessível.
 - **Usar TCP**: Ative o transporte TCP para câmeras RTSP em redes com perda de pacotes ou protegidas por firewall; caso contrário, UDP é utilizado.
 - **Ignorar carimbos de data/hora dos dados**: Ative quando o relógio interno da câmera não estiver ajustado ou não for confiável, para que o OSCAR marque os quadros usando o relógio do servidor.
 

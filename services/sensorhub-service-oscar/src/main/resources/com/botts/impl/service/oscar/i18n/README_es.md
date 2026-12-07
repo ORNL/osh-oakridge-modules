@@ -162,7 +162,7 @@ Abra `https://<host-oscar>/sensorhub/admin` e introduzca las credenciales creada
 
 ### 3.1 Idioma
 
-Use el selector de idioma (o **Configuración**, identificada por el **icono de engranaje**) de la parte superior de la administración o de OSCAR Viewer. Se admiten inglés, español, francés y griego. La preferencia se comparte entre ambas interfaces y se aplica al cargar o recargar la otra interfaz. Esta pestaña README abre automáticamente el manual localizado, y las 40 videoguías sin conexión `1080p` a `30 fps` incluyen pistas nativas de subtítulos en inglés (`en`), español (`es`), francés (`fr`) y griego (`el`) que cambian automáticamente según el idioma seleccionado por el operador. Tras cada actualización de OSCAR, abra **Ayuda (`?`) → Novedades** para revisar cambios en controles y enlaces directos a la ayuda y videoguías actualizadas.
+Use el selector de idioma (o **Configuración**, identificada por el **icono de engranaje**) de la parte superior de la administración o de OSCAR Viewer. En pantallas estrechas de teléfono (`< 900 px`), la barra superior de OSCAR Viewer muestra un botón compacto con globo y código de idioma (por ejemplo, `ES`) que abre el menú completo, manteniéndolo también disponible en el menú lateral y en **Configuración**. Se admiten inglés, español, francés y griego. La preferencia se comparte entre ambas interfaces y se aplica al cargar o recargar la otra interfaz. Esta pestaña README abre automáticamente el manual localizado, y las 40 videoguías sin conexión `1080p` a `30 fps` incluyen pistas nativas de subtítulos en inglés (`en`), español (`es`), francés (`fr`) y griego (`el`) que cambian automáticamente según el idioma seleccionado por el operador. Tras cada actualización de OSCAR, abra **Ayuda (`?`) → Novedades** para revisar cambios en controles y enlaces directos a la ayuda y videoguías actualizadas.
 
 ### 3.2 Tres acciones distintas
 
@@ -452,6 +452,8 @@ CameraType0,CameraHost0,CameraPath0,Codec0,Username0,Password0
 CameraType1,CameraHost1,CameraPath1,Codec1,Username1,Password1
 ```
 
+Cada grupo de cámara admite además una 7.ª columna opcional, `LowBitrateStreamPath0` (o su alias `SubstreamPath0`, incrementando el índice por cámara), para habilitar HLS con tasa de bits adaptable (ABR) de doble flujo. Las exportaciones CSV solo incluyen esta columna cuando al menos una cámara define un subflujo.
+
 El analizador CSV no fija un máximo de grupos secuenciales, pero el servidor debe dimensionarse para el total de flujos del sitio. La galería de medios retenidos de cinco fotogramas limita cada evento a `8` cámaras, `120` megapíxeles y `64 MiB` en los cinco fotogramas por cámara (hasta `8` cámaras por carril en `1080p`, `4` en `5 MP` `3072×1728` o `2` en `4K` `3840×2160`). Cada fila debe tener el mismo número de celdas que el encabezado. El analizador usa una separación simple por comas: no incluya comas ni saltos de línea dentro de valores, aunque estén entre comillas. Use celdas vacías sin comillas.
 
 ### 6.3 Columnas de carril y RPM
@@ -480,6 +482,7 @@ El analizador CSV no fija un máximo de grupos secuenciales, pero el servidor de
 | `CameraPathN` | Solo Custom. Debe comenzar por `/`, por ejemplo `/stream1`. Sony y Axis generan la ruta. |
 | `CodecN` | Solo Axis. `H264`/`H.264` selecciona H.264; `MJPEG`/`JPEG`, Motion JPEG. |
 | `UsernameN` / `PasswordN` | Credenciales cuando sean necesarias. Proteja el archivo y elimine copias inseguras. |
+| `LowBitrateStreamPathN` (opcional; alias `SubstreamPathN`) | 7.ª columna opcional para la ruta RTSP del subflujo H.264 nativo de bajo ancho de banda (por ejemplo, `/cam_01_low` o `/Streaming/Channels/102`) o una URL `rtsp://` completa. Habilita HLS ABR bajo demanda sin conexiones inactivas ni transcodificación por software en el servidor; déjela vacía u omítala en cámaras de un solo flujo. |
 
 El esquema no incluye **Longitud del búfer de vídeo**; la importación usa `0`. Ajuste el valor después en el hijo de cámara si se necesita.
 
@@ -621,7 +624,7 @@ No adivine puertos ni rango Aspect. Un fallo de RPM no debe detener carriles ind
 
 #### Tipos de cámara
 
-Todos muestran **Host remoto**, **Usuario**, **Contraseña** y **Longitud del búfer de vídeo** (predeterminado `0`). Deje el búfer en cero salvo pruebas justificadas: aumentarlo puede consumir memoria y añadir latencia.
+Todos muestran **Host remoto**, **Usuario**, **Contraseña**, **Longitud del búfer de vídeo** (predeterminado `0`) y **Ruta de subflujo de bajo ancho de banda (opcional)**. Deje el búfer en cero salvo pruebas justificadas: aumentarlo puede consumir memoria y añadir latencia. Rellene **Ruta de subflujo de bajo ancho de banda (opcional)** con una ruta RTSP relativa (por ejemplo, `/cam_01_low` o `/Streaming/Channels/102`) o una URL `rtsp://` completa para habilitar HLS ABR de doble flujo bajo demanda en enlaces celulares o WAN, sin conexiones inactivas, sin transcodificación por software y con retorno automático al flujo principal si no está disponible.
 
 | Tipo | Comportamiento de flujo |
 | --- | --- |
@@ -1029,6 +1032,8 @@ Las vistas operativas separan la presentación de estaciones; no son un límite 
 Abra **Detalles del carril** para un carril que tenga una cámara configurada. Al principio, el panel muestra **Preparando el vídeo en directo… esperando un fotograma clave.** mientras OSCAR crea una lista de reproducción HLS decodificable (iniciada inmediatamente desde una caché GOP alineada por fotograma clave cuando el flujo ya está activo). Con una cámara compatible, la reproducción suele comenzar dentro del intervalo entre fotogramas clave de la cámara —de uno a dos segundos— más la latencia normal de la red y del navegador. Junto al vídeo en directo, puede activar **Mostrar detectores individuales** para ver los detectores gamma (`G1`–`G4+`) combinados en un gráfico y los de neutrones (`N1`–`N4+`) en otro, o activar **Gráficos separados (Accesibilidad)** para dividir cada detector en su propio gráfico.
 
 La cámara debe proporcionar vídeo H.264 con un GOP cerrado y un fotograma IDR/clave cada uno o dos segundos. Un GOP abierto o más largo puede retrasar el inicio o impedir que el primer segmento se decodifique de forma independiente.
+
+Cuando una cámara dispone de un subflujo de bajo ancho de banda configurado, el reproductor en directo muestra el selector **Calidad del vídeo** (**Auto** / **Alta** / **Baja**). **Auto** se adapta sin interrupciones entre el flujo principal y el subflujo en enlaces celulares o WAN débiles sin transcodificación por software en el servidor, y vuelve automáticamente al flujo principal si el subflujo es inaccesible. Durante breves pausas en redes celulares o WAN, OSCAR mantiene visible el último fotograma bajo la insignia no bloqueante **Almacenando en búfer el vídeo en directo…** en lugar de vaciar el reproductor.
 
 La grabación de alarmas aplica el mismo requisito de fotograma clave. Un comando `OPEN` queda pendiente durante cinco segundos como máximo, hasta que la generación de grabación actual haya multiplexado correctamente su primer fotograma clave; los paquetes que comienzan en medio de un GOP se descartan. Un `CLOSE` de una ocupación muy breve espera detrás de ese `OPEN` y, cuando corresponde, la decisión acotada de alarma/guardado de OSCAR. El temporizador de vigilancia de comandos de cada cámara comienza solo después de que finalicen ambas esperas y se envíe realmente la operación a la cámara; ninguno de esos periodos de espera se considera una falla de la cámara. Si el fotograma clave no llega, o la grabadora se detiene o falla, OSCAR cancela esa generación y elimina su archivo parcial oculto en vez de adjuntar al evento un MP4 vacío o no decodificable. Si una alarma no tiene vídeo, compruebe que el intervalo entre fotogramas clave H.264 sea de cinco segundos o menos.
 

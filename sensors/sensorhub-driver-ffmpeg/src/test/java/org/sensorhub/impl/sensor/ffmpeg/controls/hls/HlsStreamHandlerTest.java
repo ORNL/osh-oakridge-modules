@@ -234,6 +234,122 @@ public class HlsStreamHandlerTest {
         handler.doGet(context("videos", "streams/camera/live0.ts", headerCapturingResponse(segmentHeaders)));
         assertEquals("Live .ts segments must send Cache-Control: no-store to prevent stale restart collisions",
                 "no-store", segmentHeaders.get("Cache-Control"));
+
+        java.util.Map<String, String> lowManifestHeaders = new java.util.HashMap<>();
+        store.data = new CloseTrackingInputStream("#EXTM3U\n".getBytes());
+        handler.doGet(context("videos", "streams/camera/low.m3u8", headerCapturingResponse(lowManifestHeaders)));
+        assertEquals("Low-bitrate substream manifest must send Cache-Control: no-store",
+                "no-store", lowManifestHeaders.get("Cache-Control"));
+
+        java.util.Map<String, String> lowSegmentHeaders = new java.util.HashMap<>();
+        store.data = new CloseTrackingInputStream(new byte[]{0x47, 0x40, 0x00, 0x10});
+        handler.doGet(context("videos", "streams/camera/low0.ts", headerCapturingResponse(lowSegmentHeaders)));
+        assertEquals("Low-bitrate .ts segments must send Cache-Control: no-store",
+                "no-store", lowSegmentHeaders.get("Cache-Control"));
+    }
+
+    @Test
+    public void servesDynamicMasterPlaylistForDualStreamAndGracefulSingleStreamFallback() throws Exception {
+        String masterKey = "streams/camera/master.m3u8";
+        TestStore store = new TestStore();
+        store.exists = false;
+        TestBucketService service = service(store);
+        TestableHlsStreamHandler handler = new TestableHlsStreamHandler(service, "videos");
+        service.shutdown();
+
+        java.util.concurrent.atomic.AtomicReference<String> renderedPlaylist =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        handler.addControl(masterKey, null, now -> renderedPlaylist.get());
+        assertTrue(handler.refreshManifestActivity("videos", masterKey, 1L));
+
+        // 1. Not ready yet (primary waiting for keyframe or within 3s substream grace window) -> 404,
+        //    but activity & viewer lease are still refreshed so hls.js retries keep the stream alive.
+        InvalidRequestException notReady = expectInvalidRequest(() ->
+                handler.doGet(contextWithHeaders("videos", masterKey, acceptingResponse(),
+                        java.util.Map.of(HlsStreamHandler.VIEWER_ID_HEADER, "viewer-abr"))));
+        assertEquals(InvalidRequestException.ErrorCode.NOT_FOUND, notReady.getErrorCode());
+        assertTrue(handler.getLastAccessMillis(masterKey) > 1L);
+        assertTrue(handler.hasActiveViewers(masterKey, System.currentTimeMillis()));
+
+        // 2. Dual-stream master playlist ready -> served dynamically with no-store & HLS MIME type.
+        String dualMaster = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+                + "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,NAME=\"High\"\nlive.m3u8\n"
+                + "#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=640x360,NAME=\"Low\"\nlow.m3u8\n";
+        renderedPlaylist.set(dualMaster);
+        java.util.Map<String, String> dualHeaders = new java.util.HashMap<>();
+        java.io.ByteArrayOutputStream dualBody = new java.io.ByteArrayOutputStream();
+        handler.doGet(context("videos", masterKey, bodyAndHeaderCapturingResponse(dualHeaders, dualBody)));
+        assertEquals("no-store", dualHeaders.get("Cache-Control"));
+        assertEquals(HlsStreamHandler.HLS_PLAYLIST_MIME_TYPE, dualHeaders.get("Content-Type"));
+        assertEquals(dualMaster, dualBody.toString(java.nio.charset.StandardCharsets.UTF_8));
+
+        // 3. Graceful single-stream fallback when substream fails -> serves High-only master playlist.
+        String highOnlyMaster = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+                + "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,NAME=\"High\"\nlive.m3u8\n";
+        renderedPlaylist.set(highOnlyMaster);
+        java.util.Map<String, String> fallbackHeaders = new java.util.HashMap<>();
+        java.io.ByteArrayOutputStream fallbackBody = new java.io.ByteArrayOutputStream();
+        handler.doGet(context("videos", masterKey, bodyAndHeaderCapturingResponse(fallbackHeaders, fallbackBody)));
+        assertEquals("no-store", fallbackHeaders.get("Cache-Control"));
+        assertEquals(HlsStreamHandler.HLS_PLAYLIST_MIME_TYPE, fallbackHeaders.get("Content-Type"));
+        assertEquals(highOnlyMaster, fallbackBody.toString(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void refreshesViewerLeaseAndInactivityAcrossAbrVariantPlaylistsAndSegments() throws Exception {
+        String masterKey = "streams/camera/master.m3u8";
+        String liveKey = "streams/camera/live.m3u8";
+        String lowKey = "streams/camera/low.m3u8";
+        String liveSeg = "streams/camera/live0.ts";
+        String lowSeg = "streams/camera/low0.ts";
+
+        TestStore store = new TestStore();
+        store.exists = true;
+        store.data = new CloseTrackingInputStream("#EXTM3U\n".getBytes());
+        TestBucketService service = service(store);
+        TestableHlsStreamHandler handler = new TestableHlsStreamHandler(service, "videos");
+        service.shutdown();
+
+        handler.addControl(masterKey, null, now -> "#EXTM3U\n");
+        assertEquals(masterKey, handler.resolveStreamKey("videos", masterKey));
+        assertEquals(masterKey, handler.resolveStreamKey("videos", liveKey));
+        assertEquals(masterKey, handler.resolveStreamKey("videos", lowKey));
+        assertEquals(masterKey, handler.resolveStreamKey("videos", liveSeg));
+        assertEquals(masterKey, handler.resolveStreamKey("videos", lowSeg));
+        assertEquals(masterKey, handler.resolveStreamKey("videos", "streams\\camera\\low42.ts"));
+
+        // Rewind canonical access time, then switch client to low.m3u8 and low0.ts.
+        assertTrue(handler.refreshManifestActivity("videos", masterKey, 1L));
+        assertEquals(1L, handler.getLastAccessMillis(masterKey));
+
+        store.data = new CloseTrackingInputStream("#EXTM3U\n".getBytes());
+        handler.doGet(contextWithHeaders("videos", lowKey, acceptingResponse(),
+                java.util.Map.of(HlsStreamHandler.VIEWER_ID_HEADER, "viewer-cellular")));
+        long afterLowManifest = handler.getLastAccessMillis(masterKey);
+        assertTrue("Fetching low.m3u8 must refresh canonical master.m3u8 activity timer",
+                afterLowManifest > 1L);
+        assertTrue("Fetching low.m3u8 must record viewer lease on canonical master.m3u8 key",
+                handler.hasActiveViewers(masterKey, System.currentTimeMillis()));
+
+        // Rewind again and verify low0.ts segment fetch refreshes BOTH inactivity timer & viewer lease.
+        assertTrue(handler.refreshManifestActivity("videos", masterKey, 2L));
+        store.data = new CloseTrackingInputStream(new byte[]{0x47, 0x40, 0x00, 0x10});
+        handler.doGet(contextWithHeaders("videos", lowSeg, acceptingResponse(),
+                java.util.Map.of(HlsStreamHandler.VIEWER_ID_HEADER, "viewer-cellular-2")));
+        assertTrue("Fetching low0.ts must refresh canonical master.m3u8 activity timer",
+                handler.getLastAccessMillis(masterKey) > 2L);
+
+        // Closing first viewer on live.m3u8 leaves second viewer active on canonical master stream.
+        handler.doGet(contextWithHeaders("videos", liveKey, acceptingResponse(),
+                java.util.Map.of(HlsStreamHandler.VIEWER_ID_HEADER, "viewer-cellular",
+                        HlsStreamHandler.VIEWER_STATE_HEADER, HlsStreamHandler.VIEWER_STATE_CLOSING)));
+        assertTrue(handler.hasActiveViewers(masterKey, System.currentTimeMillis()));
+
+        // Closing second viewer on low.m3u8 releases the final lease immediately.
+        handler.doGet(contextWithHeaders("videos", lowKey, acceptingResponse(),
+                java.util.Map.of(HlsStreamHandler.VIEWER_ID_HEADER, "viewer-cellular-2",
+                        HlsStreamHandler.VIEWER_STATE_HEADER, HlsStreamHandler.VIEWER_STATE_CLOSING)));
+        assertFalse(handler.hasActiveViewers(masterKey, System.currentTimeMillis()));
     }
 
     private TestBucketService service(TestStore store) {
@@ -310,9 +426,21 @@ public class HlsStreamHandlerTest {
     }
 
     private static HttpServletResponse headerCapturingResponse(java.util.Map<String, String> capturedHeaders) {
+        return bodyAndHeaderCapturingResponse(capturedHeaders, new java.io.ByteArrayOutputStream());
+    }
+
+    private static HttpServletResponse bodyAndHeaderCapturingResponse(
+            java.util.Map<String, String> capturedHeaders,
+            java.io.ByteArrayOutputStream capturedBody) {
         ServletOutputStream output = new ServletOutputStream() {
             @Override
             public void write(int value) {
+                capturedBody.write(value);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                capturedBody.write(b, off, len);
             }
 
             @Override
@@ -333,6 +461,14 @@ public class HlsStreamHandlerTest {
                     }
                     if ("setHeader".equals(method.getName()) && args != null && args.length == 2) {
                         capturedHeaders.put(String.valueOf(args[0]), String.valueOf(args[1]));
+                        return null;
+                    }
+                    if ("setContentType".equals(method.getName()) && args != null && args.length == 1) {
+                        capturedHeaders.put("Content-Type", String.valueOf(args[0]));
+                        return null;
+                    }
+                    if ("setContentLength".equals(method.getName()) && args != null && args.length == 1) {
+                        capturedHeaders.put("Content-Length", String.valueOf(args[0]));
                         return null;
                     }
                     return defaultValue(method.getReturnType());
