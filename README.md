@@ -1,5 +1,8 @@
 # osh-oakridge-modules
 
+> [!IMPORTANT]
+> **Active Development Notice:** This repository is part of [ORNL/oscar](https://github.com/ORNL/oscar), an open-source research and development project from Oak Ridge National Laboratory (ORNL) that is **still under active development**. Features, APIs, workflows, and configuration defaults may evolve between releases; please evaluate releases in a non-operational test environment before field use and report issues via [ORNL/oscar Issues](https://github.com/ORNL/oscar/issues).
+
 OpenSensorHub sensor, lane, adjudication, retained-media, and daily-journal modules for [ORNL/oscar](https://github.com/ORNL/oscar).
 
 ## OSCAR operator documentation
