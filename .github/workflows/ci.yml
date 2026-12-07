@@ -98,6 +98,7 @@ jobs:
             --tests org.sensorhub.impl.sensor.ffmpeg.MediaMtxSidecarManagerTest \
             --tests org.sensorhub.impl.sensor.ffmpeg.FFMPEGSensorReconnectTest \
             --tests org.sensorhub.impl.sensor.ffmpeg.controls.hls.HlsStreamHandlerTest \
+            --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputHlsOptionsTest \
             --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputTimestampNormalizerTest \
             --tests org.sensorhub.mpegts.MpegTsProcessorTranscodeTimingTest
 

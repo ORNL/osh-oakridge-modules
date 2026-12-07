@@ -216,6 +216,26 @@ public class HlsStreamHandlerTest {
         assertFalse(handler.hasActiveViewers(STREAM_KEY, now + 50L));
     }
 
+    @Test
+    public void setsNoStoreCacheControlOnBothManifestsAndSegments() throws Exception {
+        TestStore store = new TestStore();
+        store.exists = true;
+        TestBucketService service = service(store);
+        TestableHlsStreamHandler handler = new TestableHlsStreamHandler(service, "videos");
+        service.shutdown();
+
+        java.util.Map<String, String> manifestHeaders = new java.util.HashMap<>();
+        store.data = new CloseTrackingInputStream("#EXTM3U\n".getBytes());
+        handler.doGet(context("videos", STREAM_KEY, headerCapturingResponse(manifestHeaders)));
+        assertEquals("no-store", manifestHeaders.get("Cache-Control"));
+
+        java.util.Map<String, String> segmentHeaders = new java.util.HashMap<>();
+        store.data = new CloseTrackingInputStream(new byte[]{0x47, 0x40, 0x00, 0x10});
+        handler.doGet(context("videos", "streams/camera/live0.ts", headerCapturingResponse(segmentHeaders)));
+        assertEquals("Live .ts segments must send Cache-Control: no-store to prevent stale restart collisions",
+                "no-store", segmentHeaders.get("Cache-Control"));
+    }
+
     private TestBucketService service(TestStore store) {
         TestBucketService service = new TestBucketService(store.proxy());
         services.add(service);
@@ -287,6 +307,36 @@ public class HlsStreamHandlerTest {
             public void setWriteListener(WriteListener listener) {
             }
         });
+    }
+
+    private static HttpServletResponse headerCapturingResponse(java.util.Map<String, String> capturedHeaders) {
+        ServletOutputStream output = new ServletOutputStream() {
+            @Override
+            public void write(int value) {
+            }
+
+            @Override
+            public boolean isReady() {
+                return true;
+            }
+
+            @Override
+            public void setWriteListener(WriteListener listener) {
+            }
+        };
+        return (HttpServletResponse) Proxy.newProxyInstance(
+                HttpServletResponse.class.getClassLoader(),
+                new Class<?>[]{HttpServletResponse.class},
+                (proxy, method, args) -> {
+                    if ("getOutputStream".equals(method.getName())) {
+                        return output;
+                    }
+                    if ("setHeader".equals(method.getName()) && args != null && args.length == 2) {
+                        capturedHeaders.put(String.valueOf(args[0]), String.valueOf(args[1]));
+                        return null;
+                    }
+                    return defaultValue(method.getReturnType());
+                });
     }
 
     private static HttpServletResponse response(ServletOutputStream output) {
