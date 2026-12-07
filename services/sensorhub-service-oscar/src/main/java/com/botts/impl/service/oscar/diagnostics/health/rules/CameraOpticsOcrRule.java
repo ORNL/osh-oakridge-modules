@@ -172,7 +172,7 @@ public final class CameraOpticsOcrRule implements SubsystemAssessmentRule {
                 continue;
             }
             LaneHourRollup latest = series.get(series.size() - 1);
-            String laneLabel = BuiltInRuleHelpers.safeLabel(latest.laneLabel, laneUid);
+            String laneLabel = BuiltInRuleHelpers.resolveLaneLabel(series, laneUid);
             String opView = latest.operationalView;
 
             int camDrops24h = 0;

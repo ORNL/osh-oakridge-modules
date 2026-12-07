@@ -37,11 +37,31 @@ import java.util.Map;
 /**
  * Built-in Rule #17 ({@code DIAG-HOST-STORAGE-THERMAL}): Host SMART Wear, Thermal Throttling,
  * Disk Burn &amp; TLS Expiry.
+ *
+ * <p>Disk exhaustion projection ({@link #computeProjectedDaysTo85PctDisk}) requires both a positive
+ * 30-day OLS slope and confirmation from the trailing recent window (7-day and 72-hour growth plus
+ * no recent {@code >= 5%} post-cleanup drop from the 7-day peak) so temporary spikes followed by
+ * pruning never generate stale exhaustion warnings.
+ *
+ * <p>CPU thermal throttling hours gate out routine Intel turbo power/package ceiling increments at
+ * benign temperatures (for example, {@code delta = 1..3} at {@code 74 C}): an hour is counted only
+ * when {@code cpuTempCMax >= 85.0 C} (or severe {@code cpuThermalThrottleDelta >= 20} even if the
+ * thermal sensor misreads), or when {@code cpuThermalThrottleDelta >= 5} if no CPU temperature
+ * telemetry is available.
  */
 public final class HostStorageThermalRule implements SubsystemAssessmentRule {
 
     private static final double MIN_DISK_PROJECTION_SPAN_DAYS = 3.0;
     private static final long DISK_PROJECTION_WINDOW_SECONDS = 30L * 86_400L;
+    private static final long DISK_RECENT_CONFIRM_WINDOW_SECONDS = 7L * 86_400L;
+    private static final long DISK_SHORT_CONFIRM_WINDOW_SECONDS = 3L * 86_400L;
+    private static final double MIN_RECENT_CONFIRM_SPAN_DAYS = 1.0;
+    private static final double MAX_RECENT_PEAK_DROP_PCT = 5.0;
+    private static final double MIN_POSITIVE_SLOPE_PCT_PER_DAY = 0.01;
+
+    static final double THERMAL_THROTTLE_MIN_TEMP_C = 85.0;
+    static final int THERMAL_THROTTLE_SEVERE_DELTA_FLOOR = 20;
+    static final int THERMAL_THROTTLE_NO_TEMP_DELTA_FLOOR = 5;
 
     private static final List<String> SUPPORTED_FAMILIES = List.of("HOST_SERVER", "*");
 
@@ -57,7 +77,7 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
                     "Projected days remaining until 85% disk utilization warning threshold"),
             RuleParameterDescriptor.ofInt(
                     "thermalThrottleHours24h", 3, 1, 24, "hours",
-                    "Hours with CPU thermal throttling in 24h"),
+                    "Hours with actionable CPU thermal throttling in 24h (CPU >=85C, >=20 ticks/hr, or >=5 ticks/hr without temp telemetry)"),
             RuleParameterDescriptor.ofInt(
                     "tlsExpiryDaysThreshold", 30, 3, 90, "days",
                     "Gateway HTTPS TLS certificate days remaining warning threshold")
@@ -109,20 +129,24 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
     }
 
     public static Double computeProjectedDaysTo85PctDisk(List<HostHourRollup> hostRollups, HostHealthStatus latestSnap) {
-        Double snapPct = latestSnap != null ? latestSnap.diskUsedPct() : null;
+        Double snapPct = latestSnap != null && latestSnap.diskUsedPct() != null
+                && Double.isFinite(latestSnap.diskUsedPct())
+                ? latestSnap.diskUsedPct() : null;
         if (snapPct != null && snapPct >= 85.0) {
             return 0.0;
         }
-        Double currentPct = snapPct;
+        Double latestRollupPct = null;
         long latestRollupSec = Long.MIN_VALUE;
         if (hostRollups != null && !hostRollups.isEmpty()) {
             for (HostHourRollup r : hostRollups) {
-                if (r != null && r.diskUsedPct != null && r.bucketHourEpochSec >= latestRollupSec) {
+                if (r != null && r.diskUsedPct != null && Double.isFinite(r.diskUsedPct)
+                        && r.bucketHourEpochSec >= latestRollupSec) {
                     latestRollupSec = r.bucketHourEpochSec;
-                    currentPct = r.diskUsedPct;
+                    latestRollupPct = r.diskUsedPct;
                 }
             }
         }
+        Double currentPct = snapPct != null ? snapPct : latestRollupPct;
         if (currentPct == null) {
             return null;
         }
@@ -133,9 +157,13 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
             return null;
         }
         long windowStartSec = latestRollupSec - DISK_PROJECTION_WINDOW_SECONDS;
+        long recent7dStartSec = latestRollupSec - DISK_RECENT_CONFIRM_WINDOW_SECONDS;
+        long recent72hStartSec = latestRollupSec - DISK_SHORT_CONFIRM_WINDOW_SECONDS;
+
         long t0 = Long.MAX_VALUE;
         for (HostHourRollup r : hostRollups) {
-            if (r != null && r.diskUsedPct != null && r.bucketHourEpochSec >= windowStartSec
+            if (r != null && r.diskUsedPct != null && Double.isFinite(r.diskUsedPct)
+                    && r.bucketHourEpochSec >= windowStartSec
                     && r.bucketHourEpochSec < t0) {
                 t0 = r.bucketHourEpochSec;
             }
@@ -143,22 +171,80 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
         if (t0 == Long.MAX_VALUE) {
             return null;
         }
-        List<double[]> points = new ArrayList<>(); // [dayOffset, diskUsedPct]
-        double minX = Double.POSITIVE_INFINITY;
-        double maxX = Double.NEGATIVE_INFINITY;
+
+        List<double[]> fullPoints = new ArrayList<>(); // [dayOffset, diskUsedPct]
+        List<double[]> recent7dPoints = new ArrayList<>();
+        List<double[]> recent72hPoints = new ArrayList<>();
+        double recent7dPeak = currentPct;
         for (HostHourRollup r : hostRollups) {
-            if (r != null && r.diskUsedPct != null && r.bucketHourEpochSec >= windowStartSec) {
+            if (r != null && r.diskUsedPct != null && Double.isFinite(r.diskUsedPct)
+                    && r.bucketHourEpochSec >= windowStartSec) {
                 double x = (r.bucketHourEpochSec - t0) / 86_400.0;
-                points.add(new double[]{x, r.diskUsedPct});
-                if (x < minX) minX = x;
-                if (x > maxX) maxX = x;
+                double[] pt = new double[]{x, r.diskUsedPct};
+                fullPoints.add(pt);
+                if (r.bucketHourEpochSec >= recent7dStartSec) {
+                    recent7dPoints.add(pt);
+                    if (r.diskUsedPct > recent7dPeak) {
+                        recent7dPeak = r.diskUsedPct;
+                    }
+                }
+                if (r.bucketHourEpochSec >= recent72hStartSec) {
+                    recent72hPoints.add(pt);
+                }
             }
         }
-        if (points.size() < 2) {
+
+        Double fullSlope = computeOlsSlopePctPerDay(fullPoints, MIN_DISK_PROJECTION_SPAN_DAYS);
+        if (fullSlope == null || fullSlope <= MIN_POSITIVE_SLOPE_PCT_PER_DAY) {
             return null;
         }
-        double spanDays = maxX - minX;
-        if (spanDays < MIN_DISK_PROJECTION_SPAN_DAYS) {
+
+        // Reject stale pre-cleanup trends when current utilization dropped >= 5% below the recent 7-day peak
+        if ((recent7dPeak - currentPct) >= MAX_RECENT_PEAK_DROP_PCT) {
+            return null;
+        }
+
+        // Confirm that disk usage is still actively growing in the trailing 7-day window (if >=24h span)
+        Double recent7dSlope = null;
+        if (hasMinimumSpan(recent7dPoints, MIN_RECENT_CONFIRM_SPAN_DAYS)) {
+            recent7dSlope = computeOlsSlopePctPerDay(recent7dPoints, MIN_RECENT_CONFIRM_SPAN_DAYS);
+            if (recent7dSlope == null || recent7dSlope <= MIN_POSITIVE_SLOPE_PCT_PER_DAY) {
+                return null;
+            }
+        }
+
+        // Confirm that disk usage is still actively growing in the trailing 72-hour window (if >=24h span)
+        if (hasMinimumSpan(recent72hPoints, MIN_RECENT_CONFIRM_SPAN_DAYS)) {
+            Double recent72hSlope = computeOlsSlopePctPerDay(recent72hPoints, MIN_RECENT_CONFIRM_SPAN_DAYS);
+            if (recent72hSlope == null || recent72hSlope <= MIN_POSITIVE_SLOPE_PCT_PER_DAY) {
+                return null;
+            }
+        }
+
+        // Use the conservative minimum of full-window and recent 7-day growth rates so an older
+        // temporary spike never inflates post-cleanup exhaustion projections.
+        double effectiveSlope = recent7dSlope != null ? Math.min(fullSlope, recent7dSlope) : fullSlope;
+        if (effectiveSlope <= MIN_POSITIVE_SLOPE_PCT_PER_DAY) {
+            return null;
+        }
+        return SubsystemHealthModels.round1((85.0 - currentPct) / effectiveSlope);
+    }
+
+    private static boolean hasMinimumSpan(List<double[]> points, double minSpanDays) {
+        if (points == null || points.size() < 2) {
+            return false;
+        }
+        double minX = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY;
+        for (double[] pt : points) {
+            if (pt[0] < minX) minX = pt[0];
+            if (pt[0] > maxX) maxX = pt[0];
+        }
+        return (maxX - minX) >= minSpanDays;
+    }
+
+    private static Double computeOlsSlopePctPerDay(List<double[]> points, double minSpanDays) {
+        if (!hasMinimumSpan(points, minSpanDays)) {
             return null;
         }
         double meanX = 0.0;
@@ -179,11 +265,71 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
         if (den <= 1e-9) {
             return null;
         }
-        double slopePctPerDay = num / den;
-        if (slopePctPerDay <= 0.01) {
-            return null;
+        return num / den;
+    }
+
+    static boolean isActionableThermalThrottleHour(HostHourRollup r) {
+        if (r == null || r.cpuThermalThrottleDelta <= 0) {
+            return false;
         }
-        return SubsystemHealthModels.round1((85.0 - currentPct) / slopePctPerDay);
+        if (r.cpuTempCMax != null && Double.isFinite(r.cpuTempCMax)) {
+            return r.cpuTempCMax >= THERMAL_THROTTLE_MIN_TEMP_C
+                    || r.cpuThermalThrottleDelta >= THERMAL_THROTTLE_SEVERE_DELTA_FLOOR;
+        }
+        return r.cpuThermalThrottleDelta >= THERMAL_THROTTLE_NO_TEMP_DELTA_FLOOR;
+    }
+
+    private static double computeActiveRateMetric(
+            boolean smartWear,
+            Double nvmeWear,
+            Double usbWear,
+            Double nvmeSpare,
+            Long nvmeMediaErrors,
+            double nvmeWearThrPct,
+            boolean thermalThrottle,
+            int throttleHours24h,
+            boolean diskBurn,
+            Double diskPct,
+            Double projectedDaysTo85,
+            double diskProjDaysThr,
+            boolean staleBackup,
+            Double backupAgeH,
+            boolean tlsExpiry,
+            Integer tlsDays,
+            int tlsExpiryDaysThr
+    ) {
+        double rate = 0.0;
+        if (smartWear) {
+            if (nvmeWear != null && Double.isFinite(nvmeWear) && nvmeWear >= nvmeWearThrPct) {
+                rate = Math.max(rate, nvmeWear);
+            }
+            if (usbWear != null && Double.isFinite(usbWear) && usbWear >= nvmeWearThrPct) {
+                rate = Math.max(rate, usbWear);
+            }
+            if (nvmeSpare != null && Double.isFinite(nvmeSpare) && nvmeSpare <= 15.0) {
+                rate = Math.max(rate, 100.0 - nvmeSpare);
+            }
+            if (nvmeMediaErrors != null && nvmeMediaErrors > 0L) {
+                rate = Math.max(rate, nvmeMediaErrors.doubleValue());
+            }
+        }
+        if (thermalThrottle) {
+            rate = Math.max(rate, throttleHours24h);
+        }
+        if (diskBurn) {
+            if (diskPct != null && Double.isFinite(diskPct)) {
+                rate = Math.max(rate, diskPct);
+            } else if (projectedDaysTo85 != null && Double.isFinite(projectedDaysTo85)) {
+                rate = Math.max(rate, Math.max(1.0, diskProjDaysThr - projectedDaysTo85 + 1.0));
+            }
+        }
+        if (staleBackup && backupAgeH != null && Double.isFinite(backupAgeH)) {
+            rate = Math.max(rate, backupAgeH);
+        }
+        if (tlsExpiry && tlsDays != null) {
+            rate = Math.max(rate, Math.max(1.0, (double) (tlsExpiryDaysThr - tlsDays + 1)));
+        }
+        return Math.max(1.0, SubsystemHealthModels.round2(rate));
     }
 
     public static List<TriggeredAssessment> evaluate(
@@ -216,7 +362,7 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
         int throttleHours24h = 0;
         for (HostHourRollup r : hostRollups) {
             if (r.bucketHourEpochSec >= window24hStart) {
-                if (r.cpuThermalThrottleDelta > 0) throttleHours24h++;
+                if (isActionableThermalThrottleHour(r)) throttleHours24h++;
                 if (nvmeWear == null && r.nvmeWearPctUsed != null) nvmeWear = r.nvmeWearPctUsed;
                 if (nvmeSpare == null && r.nvmeAvailableSparePct != null) nvmeSpare = r.nvmeAvailableSparePct;
                 if (nvmeMediaErrors == null && r.nvmeMediaErrors != null) nvmeMediaErrors = r.nvmeMediaErrors;
@@ -294,6 +440,14 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
             if (tlsDays != null) metrics.put("tlsDaysRemaining", tlsDays);
             metrics.put("detail", observed);
 
+            double currentRateMetric = computeActiveRateMetric(
+                    smartWear, nvmeWear, usbWear, nvmeSpare, nvmeMediaErrors, nvmeWearThrPct,
+                    thermalThrottle, throttleHours24h,
+                    diskBurn, diskPct, projectedDaysTo85, diskProjDaysThr,
+                    staleBackup, backupAgeH,
+                    tlsExpiry, tlsDays, tlsExpiryDaysThr
+            );
+
             return List.of(new TriggeredAssessment(
                     DtcCode.DIAG_HOST_STORAGE_THERMAL,
                     critical ? Severity.CRITICAL : Severity.MAINTENANCE,
@@ -304,7 +458,7 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
                     snap != null ? snap.osFamily() : null,
                     parts.size(),
                     30,
-                    nvmeWear != null ? nvmeWear : Math.max(throttleHours24h, diskPct != null ? diskPct : 1.0),
+                    currentRateMetric,
                     observed,
                     metrics,
                     null,

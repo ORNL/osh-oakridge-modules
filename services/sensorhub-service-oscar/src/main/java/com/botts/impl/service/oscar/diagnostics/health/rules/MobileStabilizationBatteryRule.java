@@ -131,7 +131,7 @@ public final class MobileStabilizationBatteryRule implements SubsystemAssessment
                 continue;
             }
             MobileHourRollup latest = series.get(series.size() - 1);
-            String label = BuiltInRuleHelpers.safeLabel(latest.label, deviceUid);
+            String label = BuiltInRuleHelpers.resolveMobileLabel(series, deviceUid);
             String model = latest.deviceModel != null ? latest.deviceModel : "RS-350";
             String fam = latest.equipmentFamily != null ? latest.equipmentFamily : "MOBILE_SPECTROSCOPIC";
 

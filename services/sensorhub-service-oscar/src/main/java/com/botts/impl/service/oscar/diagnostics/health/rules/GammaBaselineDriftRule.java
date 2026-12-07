@@ -133,7 +133,7 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
                 continue;
             }
             LaneHourRollup latest = series.get(series.size() - 1);
-            String laneLabel = BuiltInRuleHelpers.safeLabel(latest.laneLabel, laneUid);
+            String laneLabel = BuiltInRuleHelpers.resolveLaneLabel(series, laneUid);
             String family = BuiltInRuleHelpers.safeFamily(latest.equipmentFamily);
             String driverModel = latest.driverModel;
             String opView = latest.operationalView;
@@ -332,6 +332,7 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
 
         TreeMap<LocalDate, List<Double>> normByDay = new TreeMap<>();
         TreeMap<LocalDate, List<Double>> rawByDay = new TreeMap<>();
+        TreeMap<LocalDate, List<Double>> peerByDay = usePeerNorm ? new TreeMap<>() : null;
         int peerNormSamples = 0;
 
         for (LaneHourRollup r : series) {
@@ -342,11 +343,13 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
                 continue;
             }
             double val = r.gammaBgMean;
+            double peerP50 = Double.NaN;
             if (usePeerNorm) {
                 PeerBaselineNormalizer.PeerEnvelopePoint pt =
                         peerBaseline.siteEnvelopeByHour().get(r.bucketHourEpochSec);
                 if (pt != null && pt.laneCount() >= 2 && pt.p50() > 0.0) {
-                    val = r.gammaBgMean / pt.p50();
+                    peerP50 = pt.p50();
+                    val = r.gammaBgMean / peerP50;
                     peerNormSamples++;
                 } else {
                     continue;
@@ -355,6 +358,9 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
             LocalDate d = Instant.ofEpochSecond(r.bucketHourEpochSec).atZone(ZoneOffset.UTC).toLocalDate();
             normByDay.computeIfAbsent(d, k -> new ArrayList<>()).add(val);
             rawByDay.computeIfAbsent(d, k -> new ArrayList<>()).add(r.gammaBgMean);
+            if (peerByDay != null && Double.isFinite(peerP50)) {
+                peerByDay.computeIfAbsent(d, k -> new ArrayList<>()).add(peerP50);
+            }
         }
 
         if (normByDay.size() < minCleanDays) {
@@ -373,15 +379,23 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
         List<Double> lateNormVals = new ArrayList<>();
         List<Double> earlyRawVals = new ArrayList<>();
         List<Double> lateRawVals = new ArrayList<>();
+        List<Double> earlyPeerVals = peerByDay != null ? new ArrayList<>() : List.of();
+        List<Double> latePeerVals = peerByDay != null ? new ArrayList<>() : List.of();
         for (Map.Entry<LocalDate, List<Double>> e : normByDay.entrySet()) {
             LocalDate d = e.getKey();
             if (!d.isAfter(earlyEnd)) {
                 earlyNormVals.addAll(e.getValue());
                 earlyRawVals.addAll(rawByDay.getOrDefault(d, List.of()));
+                if (peerByDay != null) {
+                    earlyPeerVals.addAll(peerByDay.getOrDefault(d, List.of()));
+                }
             }
             if (!d.isBefore(lateStart)) {
                 lateNormVals.addAll(e.getValue());
                 lateRawVals.addAll(rawByDay.getOrDefault(d, List.of()));
+                if (peerByDay != null) {
+                    latePeerVals.addAll(peerByDay.getOrDefault(d, List.of()));
+                }
             }
         }
         if (earlyNormVals.size() < 3 || lateNormVals.size() < 3) {
@@ -465,10 +479,20 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
         String dirWord = signedShiftPct >= 0.0 ? "drifted upward" : "drifted downward";
         double earlyRawMed = PeerBaselineNormalizer.median(earlyRawVals);
         double lateRawMed = PeerBaselineNormalizer.median(lateRawVals);
-        String basisText = (usePeerNorm && peerNormSamples > 0) ? "peer-normalized gamma baseline" : "gamma baseline";
-        String observed = String.format(Locale.US,
-                "Gradual multi-month PMT/HV aging drift: %s %s by %.1f%% over %d clean days (%.1f to %.1f cps; %d/3 quartile trend intervals monotonic).",
-                basisText, dirWord, absShiftPct, normByDay.size(), earlyRawMed, lateRawMed, monotonicSteps);
+        boolean isPeerNormalized = usePeerNorm && peerNormSamples > 0
+                && !earlyPeerVals.isEmpty() && !latePeerVals.isEmpty();
+        double earlyPeerMed = isPeerNormalized ? PeerBaselineNormalizer.median(earlyPeerVals) : Double.NaN;
+        double latePeerMed = isPeerNormalized ? PeerBaselineNormalizer.median(latePeerVals) : Double.NaN;
+        String observed;
+        if (isPeerNormalized) {
+            observed = String.format(Locale.US,
+                    "Gradual multi-month PMT/HV aging drift: peer-normalized gamma baseline %s by %.1f%% relative to site peer median over %d clean days (lane raw %.1f to %.1f cps vs. peer median %.1f to %.1f cps; %d/3 quartile trend intervals monotonic).",
+                    dirWord, absShiftPct, normByDay.size(), earlyRawMed, lateRawMed, earlyPeerMed, latePeerMed, monotonicSteps);
+        } else {
+            observed = String.format(Locale.US,
+                    "Gradual multi-month PMT/HV aging drift: gamma baseline %s by %.1f%% over %d clean days (%.1f to %.1f cps; %d/3 quartile trend intervals monotonic).",
+                    dirWord, absShiftPct, normByDay.size(), earlyRawMed, lateRawMed, monotonicSteps);
+        }
 
         List<Double> fortMedList = new ArrayList<>(4);
         for (double v : fortMed) {
@@ -478,9 +502,13 @@ public final class GammaBaselineDriftRule implements SubsystemAssessmentRule {
         metrics.put("shiftPct", SubsystemHealthModels.round1(signedShiftPct));
         metrics.put("baselineMean", SubsystemHealthModels.round1(earlyRawMed));
         metrics.put("recentMean", SubsystemHealthModels.round1(lateRawMed));
+        if (isPeerNormalized) {
+            metrics.put("peerBaselineMean", SubsystemHealthModels.round1(earlyPeerMed));
+            metrics.put("peerRecentMean", SubsystemHealthModels.round1(latePeerMed));
+        }
         metrics.put("postTamper", false);
         metrics.put("longTermSlowRamp", true);
-        metrics.put("peerNormalized", usePeerNorm && peerNormSamples > 0);
+        metrics.put("peerNormalized", isPeerNormalized);
         metrics.put("cleanDays", normByDay.size());
         metrics.put("onsetUtc", earliestDay.atStartOfDay().toInstant(ZoneOffset.UTC).toString());
         metrics.put("monotonicFortnightlySteps", monotonicSteps);
