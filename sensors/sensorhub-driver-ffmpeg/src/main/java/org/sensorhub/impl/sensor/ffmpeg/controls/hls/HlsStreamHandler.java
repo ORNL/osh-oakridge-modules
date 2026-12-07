@@ -33,6 +33,7 @@ public class HlsStreamHandler extends DefaultObjectHandler {
     public static final String VIEWER_STATE_HEARTBEAT = "heartbeat";
     public static final String MASTER_PLAYLIST_NAME = "master.m3u8";
     public static final String PRIMARY_PLAYLIST_NAME = "live.m3u8";
+    public static final String LOW_PLAYLIST_NAME = "low.m3u8";
     public static final String HLS_PLAYLIST_MIME_TYPE = "application/vnd.apple.mpegurl";
 
     @FunctionalInterface
@@ -42,6 +43,22 @@ public class HlsStreamHandler extends DefaultObjectHandler {
          * while the stream is not yet ready (causing the handler to return HTTP 404).
          */
         String renderMasterPlaylist(long nowMillis);
+
+        /**
+         * Returns {@code true} when an on-demand low-bandwidth ABR substream is actively warming up
+         * and has not yet published its first {@code low.m3u8} media playlist.
+         */
+        default boolean isSubstreamPending() {
+            return false;
+        }
+
+        /**
+         * Waits up to {@code maxWaitMs} milliseconds for the substream's {@code low.m3u8} playlist
+         * to become ready, returning early as soon as the playlist appears or the substream fails/stops.
+         */
+        default boolean awaitSubstreamPlaylistReady(long maxWaitMs) {
+            return false;
+        }
     }
 
     private static final Pattern HLS_PATTERN = Pattern.compile(".*\\.(m3u8|ts)$");
@@ -133,18 +150,53 @@ public class HlsStreamHandler extends DefaultObjectHandler {
         }
 
         boolean objectExists = bucketStore.objectExists(bucketName, objectKey);
+        boolean playlistEmpty = false;
+        if (objectExists && manifestRequest) {
+            try {
+                playlistEmpty = bucketStore.getObjectSize(bucketName, objectKey) == 0;
+            } catch (DataStoreException e) {
+                throw ServiceErrors.internalError(IBucketStore.FAILED_GET_OBJECT + bucketName);
+            }
+        }
+
+        if ((!objectExists || playlistEmpty)
+                && manifestRequest
+                && streamBucketName.equals(bucketName)
+                && isLowPlaylistKey(objectKey)) {
+            String streamKey = resolveStreamKey(bucketName, objectKey);
+            ActiveStream active = streamKey != null ? activeStreams.get(streamKey) : null;
+            MasterPlaylistRenderer substreamWaiter = active != null
+                    ? (active.control() != null ? active.control() : active.masterRenderer())
+                    : null;
+            if (substreamWaiter != null && substreamWaiter.isSubstreamPending()) {
+                long beforeWait = System.currentTimeMillis();
+                refreshStreamActivity(bucketName, objectKey, beforeWait);
+                if (viewerId != null) {
+                    recordViewerLease(bucketName, objectKey, viewerId, beforeWait);
+                }
+                substreamWaiter.awaitSubstreamPlaylistReady(HLSControl.SUBSTREAM_PLAYLIST_WAIT_MS);
+                long afterWait = System.currentTimeMillis();
+                refreshStreamActivity(bucketName, objectKey, afterWait);
+                if (viewerId != null) {
+                    recordViewerLease(bucketName, objectKey, viewerId, afterWait);
+                }
+                objectExists = bucketStore.objectExists(bucketName, objectKey);
+                playlistEmpty = false;
+                if (objectExists) {
+                    try {
+                        playlistEmpty = bucketStore.getObjectSize(bucketName, objectKey) == 0;
+                    } catch (DataStoreException e) {
+                        throw ServiceErrors.internalError(IBucketStore.FAILED_GET_OBJECT + bucketName);
+                    }
+                }
+            }
+        }
 
         if (!objectExists)
             throw ServiceErrors.notFound(objectKey + " in bucket " + bucketName);
 
-        if (manifestRequest) {
-            try {
-                if (bucketStore.getObjectSize(bucketName, objectKey) == 0) {
-                    throw ServiceErrors.notFound(objectKey + " is not ready");
-                }
-            } catch (DataStoreException e) {
-                throw ServiceErrors.internalError(IBucketStore.FAILED_GET_OBJECT + bucketName);
-            }
+        if (manifestRequest && playlistEmpty) {
+            throw ServiceErrors.notFound(objectKey + " is not ready");
         }
 
         String mimeType;
@@ -224,6 +276,12 @@ public class HlsStreamHandler extends DefaultObjectHandler {
         return normalizedKey != null
                 && (MASTER_PLAYLIST_NAME.equals(normalizedKey)
                         || normalizedKey.endsWith("/" + MASTER_PLAYLIST_NAME));
+    }
+
+    static boolean isLowPlaylistKey(String normalizedKey) {
+        return normalizedKey != null
+                && (LOW_PLAYLIST_NAME.equals(normalizedKey)
+                        || normalizedKey.endsWith("/" + LOW_PLAYLIST_NAME));
     }
 
     String resolveStreamKey(String bucketName, String objectKey) {

@@ -16,6 +16,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
@@ -175,7 +176,7 @@ public class HLSControlHandlerRegistryTest {
     }
 
     @Test
-    public void formatsRfc8216MasterPlaylistAndEnforcesSubstreamGraceWindow() {
+    public void formatsRfc8216MasterPlaylistImmediatelyWithoutSubstreamHoldback() {
         // 1. Dual-stream RFC 8216 formatting with measured bitrates and dimensions
         String dual = HLSControl.formatMasterPlaylist(
                 3_200_000L, 1920, 1080,
@@ -202,36 +203,115 @@ public class HLSControlHandlerRegistryTest {
         assertFalse(highOnly.contains("low.m3u8"));
         assertFalse(highOnly.contains("NAME=\"Low\""));
 
-        // 4. Readiness & 3-second substream grace window state machine
-        long t0 = 10_000L;
+        // 4. Instant master playlist state machine (zero 404 holdback once primaryReady is true)
         assertNull("Primary not ready must return null (HTTP 404)",
-                HLSControl.renderMasterPlaylistState(false, false, true, t0, t0 + 500L,
+                HLSControl.renderMasterPlaylistState(false, false, true,
                         0L, 1920, 1080, 0L, 0, 0));
 
-        assertNull("Primary ready + pending substream within 3s grace window must wait (HTTP 404)",
-                HLSControl.renderMasterPlaylistState(true, false, true, t0, t0 + HLSControl.SUBSTREAM_GRACE_WINDOW_MS - 1L,
-                        0L, 1920, 1080, 0L, 0, 0));
-
-        String bothReadyEarly = HLSControl.renderMasterPlaylistState(true, true, true, t0, t0 + 400L,
-                2_400_000L, 1920, 1080, 420_000L, 640, 360);
-        assertNotNull("When both primary and substream are ready, serve dual-variant master immediately",
-                bothReadyEarly);
-        assertTrue(bothReadyEarly.contains("live.m3u8"));
-        assertTrue(bothReadyEarly.contains("low.m3u8"));
-
-        String failedSubstream = HLSControl.renderMasterPlaylistState(true, false, false, t0, t0 + 200L,
+        // Primary ready + warming substream (not yet probed) -> return immediately with High + Low
+        String warmingUnprobed = HLSControl.renderMasterPlaylistState(true, false, true,
                 2_400_000L, 1920, 1080, 0L, 0, 0);
-        assertNotNull("When substream fails within grace window, fall back immediately to High-only master",
+        assertNotNull("Primary ready + pending substream must return master.m3u8 immediately (0ms holdback)",
+                warmingUnprobed);
+        assertTrue(warmingUnprobed.contains("#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1920x1080,NAME=\"High\"\nlive.m3u8\n"));
+        assertTrue(warmingUnprobed.contains("#EXT-X-STREAM-INF:BANDWIDTH=450000,NAME=\"Low\"\nlow.m3u8\n"));
+
+        // Primary ready + warming substream with probed dimensions (e.g. slow-GOP 640x352 camera)
+        String warmingProbed = HLSControl.renderMasterPlaylistState(true, false, true,
+                2_400_000L, 1920, 1080, 0L, 640, 352);
+        assertNotNull(warmingProbed);
+        assertTrue(warmingProbed.contains("#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=640x352,NAME=\"Low\"\nlow.m3u8\n"));
+
+        // Both primary and substream ready -> High + Low with measured bitrates and dimensions
+        String bothReady = HLSControl.renderMasterPlaylistState(true, true, false,
+                2_400_000L, 1920, 1080, 168_000L, 640, 352);
+        assertNotNull(bothReady);
+        assertTrue(bothReady.contains("BANDWIDTH=2400000,RESOLUTION=1920x1080,NAME=\"High\"\nlive.m3u8\n"));
+        assertTrue(bothReady.contains("BANDWIDTH=168000,RESOLUTION=640x352,NAME=\"Low\"\nlow.m3u8\n"));
+
+        // Substream failed/stopped/unconfigured -> omit Low immediately, serve High only
+        String failedSubstream = HLSControl.renderMasterPlaylistState(true, false, false,
+                2_400_000L, 1920, 1080, 0L, 0, 0);
+        assertNotNull("When substream is not pending and not ready, serve High-only master immediately",
                 failedSubstream);
         assertTrue(failedSubstream.contains("live.m3u8"));
         assertFalse(failedSubstream.contains("low.m3u8"));
+        assertFalse(failedSubstream.contains("NAME=\"Low\""));
+    }
 
-        String graceExpired = HLSControl.renderMasterPlaylistState(true, false, true, t0, t0 + HLSControl.SUBSTREAM_GRACE_WINDOW_MS,
-                2_400_000L, 1920, 1080, 0L, 0, 0);
-        assertNotNull("After 3s grace window expires, serve High-only master instead of stalling playback",
-                graceExpired);
-        assertTrue(graceExpired.contains("live.m3u8"));
-        assertFalse(graceExpired.contains("low.m3u8"));
+    @Test
+    public void awaitSubstreamPlaylistReadyWaitsForSlowGopAndAbortsImmediatelyOnFailureOrInterrupt() throws Exception {
+        assertEquals(6_500L, HLSControl.SUBSTREAM_PLAYLIST_WAIT_MS);
+
+        Object stateLock = new Object();
+        AtomicBoolean ready = new AtomicBoolean(true);
+        AtomicBoolean active = new AtomicBoolean(true);
+
+        // 1. Already ready -> returns true immediately with 0 wait.
+        assertTrue(HLSControl.awaitSubstreamPlaylistReady(
+                stateLock, ready::get, active::get, HLSControl.SUBSTREAM_PLAYLIST_WAIT_MS, 50L));
+
+        // 2. Playlist arrives asynchronously during wait -> returns true promptly.
+        ready.set(false);
+        active.set(true);
+        Thread publisher = new Thread(() -> {
+            try {
+                Thread.sleep(120L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            ready.set(true);
+        });
+        publisher.start();
+        long publishStartNanos = System.nanoTime();
+        boolean becameReady = HLSControl.awaitSubstreamPlaylistReady(
+                stateLock, ready::get, active::get, HLSControl.SUBSTREAM_PLAYLIST_WAIT_MS, 50L);
+        long publishElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - publishStartNanos);
+        publisher.join(2_000L);
+        assertTrue("Expected wait to succeed as soon as low.m3u8 became ready", becameReady);
+        assertTrue("Expected prompt wakeup once playlist appeared, elapsed=" + publishElapsedMs + "ms",
+                publishElapsedMs < 1_500L);
+
+        // 3. Substream fails/stops during wait -> wakes via stateLock.notifyAll() and aborts immediately.
+        ready.set(false);
+        active.set(true);
+        Thread failer = new Thread(() -> {
+            try {
+                Thread.sleep(80L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            active.set(false);
+            synchronized (stateLock) {
+                stateLock.notifyAll();
+            }
+        });
+        failer.start();
+        long failStartNanos = System.nanoTime();
+        boolean afterFailure = HLSControl.awaitSubstreamPlaylistReady(
+                stateLock, ready::get, active::get, HLSControl.SUBSTREAM_PLAYLIST_WAIT_MS, 100L);
+        long failElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - failStartNanos);
+        failer.join(2_000L);
+        assertFalse("Expected wait to abort when substream failed", afterFailure);
+        assertTrue("Expected immediate abort on substream failure instead of full timeout, elapsed="
+                + failElapsedMs + "ms", failElapsedMs < 1_000L);
+
+        // 4. Timeout expiry when substream never publishes -> returns false cleanly.
+        ready.set(false);
+        active.set(true);
+        assertFalse(HLSControl.awaitSubstreamPlaylistReady(
+                stateLock, ready::get, active::get, 100L, 25L));
+
+        // 5. Thread interruption -> restores interrupt flag and returns false cleanly.
+        Thread.currentThread().interrupt();
+        try {
+            assertFalse(HLSControl.awaitSubstreamPlaylistReady(
+                    stateLock, ready::get, active::get, HLSControl.SUBSTREAM_PLAYLIST_WAIT_MS, 50L));
+            assertTrue("Interrupt flag must be restored when wait is interrupted",
+                    Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     private static final class TestBucketService implements IBucketService {
