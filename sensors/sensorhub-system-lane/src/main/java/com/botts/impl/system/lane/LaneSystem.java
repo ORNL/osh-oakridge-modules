@@ -134,6 +134,14 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
             } finally {
                 autoStartDispatchComplete = true;
             }
+            // Reconcile any child RPM / FFmpeg modules that reached STARTED
+            // synchronously during super.setState(STARTED) before the async
+            // EventBus subscription delivered their STATE_CHANGED events.
+            syncStartedMembersToOccupancyWrapper();
+            if (occupancyProducer != null
+                    && occupancyProducer.getCurrentState() == ModuleEvent.ModuleState.STARTED) {
+                reattachStrandedOccupancyHelpers();
+            }
         } else {
             super.setState(newState);
         }
@@ -156,7 +164,7 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
         validateExtendedOccupancyThreshold();
         cancelLaneEventSubscription();
         shutdownThreadPool();
-        threadPool = Executors.newSingleThreadExecutor();
+        ensureThreadPool();
         ffmpegConfigs = new HashMap<>();
         // Re-init replaces the wrapper, so cancel the outgoing one's event-bus
         // subscriptions first — dropping the reference alone would leave an
@@ -266,27 +274,7 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
             }
         }
 
-        final long generation;
-        synchronized (subscriptionLock) {
-            generation = ++subscriptionGeneration;
-        }
-
-        getParentHub().getEventBus().newSubscription()
-            // TODO: osh-core needs to use EventUtils for module topic IDs
-            .withTopicID(EventUtils.getSystemRegistryTopicID(), ModuleRegistry.EVENT_GROUP_ID)
-            .subscribe(this::handleLaneEvent)
-            .thenAccept(newSubscription -> {
-                synchronized (subscriptionLock) {
-                    if (generation != subscriptionGeneration) {
-                        newSubscription.cancel();
-                        return;
-                    }
-
-                    subscription = newSubscription;
-                    newSubscription.request(Long.MAX_VALUE);
-                    getLogger().info("Started module subscription to {}", getLocalID());
-                }
-            });
+        ensureLaneEventSubscription();
     }
 
     @Override
@@ -462,6 +450,11 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
 
     @Override
     protected void beforeStart() throws SensorHubException {
+        // Restore executor and EventBus lifecycle subscription on stop -> start
+        // transitions (which bypass doInit()) before child RPM/camera modules
+        // start so OccupancyWrapper receives child STARTED transitions.
+        ensureThreadPool();
+        ensureLaneEventSubscription();
         // Re-assert release on stop -> start transitions (which bypass doInit())
         // right before super.beforeStart() registers live control inputs on the EventBus.
         releaseOfflineAdjudicationFallback();
@@ -547,18 +540,15 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
         } else {
             occupancyProducer = existingRPMModule;
         }
+        if (occupancyWrapper != null) {
+            occupancyWrapper.stop();
+            occupancyWrapper = null;
+        }
         if (occupancyProducer != null) {
             occupancyWrapper = new OccupancyWrapper(getParentHub(), occupancyProducer, occupancyStatusOutput);
             occupancyWrapper.setExtendedOccupancyThresholdMinutes(getExtendedOccupancyThresholdMinutes());
             occupancyWrapper.setExtendedOccupancyMonitoringEnabled(isExtendedOccupancyMonitoringEnabled());
-            for (var member : getMembers().values()) {
-                if (member instanceof FFMPEGSensorBase<?> cam
-                        && cam.getCurrentState() == ModuleEvent.ModuleState.STARTED) {
-                    occupancyWrapper.addFFmpegSensor(cam);
-                }
-            }
-            if (occupancyProducer.getCurrentState() == ModuleEvent.ModuleState.STARTED)
-                occupancyWrapper.start();
+            syncStartedMembersToOccupancyWrapper();
             //occupancyWrapper.videoNamePrefix = BASE_VIDEO_DIRECTORY + "lane" + getConfiguration().groupID + "/";
         }
 
@@ -709,6 +699,7 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
         }
         if (occupancyWrapper != null) {
             occupancyWrapper.removeRpmSensor();
+            occupancyWrapper = null;
         }
     }
 
@@ -750,6 +741,62 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
 
     }
 
+    private void ensureLaneEventSubscription() {
+        if (!hasParentHub() || getParentHub().getEventBus() == null) {
+            return;
+        }
+        final long generation;
+        synchronized (subscriptionLock) {
+            if (subscription != null) {
+                return;
+            }
+            generation = ++subscriptionGeneration;
+        }
+
+        var future = getParentHub().getEventBus().newSubscription()
+            // TODO: osh-core needs to use EventUtils for module topic IDs
+            .withTopicID(EventUtils.getSystemRegistryTopicID(), ModuleRegistry.EVENT_GROUP_ID)
+            .subscribe(this::handleLaneEvent)
+            .thenAccept(newSubscription -> {
+                synchronized (subscriptionLock) {
+                    if (generation != subscriptionGeneration) {
+                        newSubscription.cancel();
+                        return;
+                    }
+
+                    subscription = newSubscription;
+                    newSubscription.request(Long.MAX_VALUE);
+                    getLogger().info("Started module subscription to {}", getLocalID());
+                }
+            });
+
+        try {
+            future.toCompletableFuture().get(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            getLogger().debug("Lane event subscription completing asynchronously for {}: {}",
+                    getLocalID(), e.getMessage());
+        }
+    }
+
+    private void syncStartedMembersToOccupancyWrapper() {
+        OccupancyWrapper wrapper = this.occupancyWrapper;
+        if (wrapper == null) {
+            return;
+        }
+        for (var member : getMembers().values()) {
+            if (member instanceof FFMPEGSensorBase<?> cam
+                    && cam.getCurrentState() == ModuleEvent.ModuleState.STARTED) {
+                wrapper.addFFmpegSensor(cam);
+            }
+        }
+        if (occupancyProducer != null
+                && occupancyProducer.getCurrentState() == ModuleEvent.ModuleState.STARTED) {
+            wrapper.start();
+        }
+    }
+
     private void cancelLaneEventSubscription() {
         synchronized (subscriptionLock) {
             subscriptionGeneration++;
@@ -774,7 +821,13 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
         }
     }
 
-    private void shutdownThreadPool() {
+    private synchronized void ensureThreadPool() {
+        if (threadPool == null || threadPool.isShutdown()) {
+            threadPool = Executors.newSingleThreadExecutor();
+        }
+    }
+
+    private synchronized void shutdownThreadPool() {
         if (threadPool != null) {
             threadPool.shutdownNow();
             threadPool = null;
