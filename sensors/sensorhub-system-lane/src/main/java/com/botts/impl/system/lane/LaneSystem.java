@@ -180,6 +180,10 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
             }
         }
 
+        // Synchronously detach any offline fallback receiver for this lane before
+        // live registration subscribes to adjudicationControl on the EventBus.
+        releaseOfflineAdjudicationFallback();
+
         // Ensure name is at most 12 characters
         if (config.name.length() > 12)
             throw new SensorHubException("Lane name must be 12 or less characters", new IllegalArgumentException("Module name must be 12 or less characters"));
@@ -458,8 +462,54 @@ public class LaneSystem extends SensorSystem implements IAutoStartDispatchStatus
 
     @Override
     protected void beforeStart() throws SensorHubException {
+        // Re-assert release on stop -> start transitions (which bypass doInit())
+        // right before super.beforeStart() registers live control inputs on the EventBus.
+        releaseOfflineAdjudicationFallback();
         removeOccupancyProcess();
         super.beforeStart();
+    }
+
+    /**
+     * Resolves the canonical lane system UID from a {@link SensorSystemConfig} before
+     * {@link #doInit()} has populated {@code uniqueID}.
+     */
+    public static String resolveConfiguredUniqueIdentifier(SensorSystemConfig config) {
+        if (config == null || config.uniqueID == null || config.uniqueID.isBlank() || AUTO_ID.equals(config.uniqueID)) {
+            return null;
+        }
+        return config.uniqueID.startsWith(URN_PREFIX)
+                ? config.uniqueID
+                : LANE_SYSTEM_PREFIX + config.uniqueID;
+    }
+
+    private void releaseOfflineAdjudicationFallback() {
+        if (!hasParentHub()) {
+            return;
+        }
+        String uid = getUniqueIdentifier();
+        if (uid == null || uid.isBlank()) {
+            uid = resolveConfiguredUniqueIdentifier(config);
+        }
+        if (uid == null || uid.isBlank()) {
+            return;
+        }
+        var hub = getParentHub();
+        AdjudicationControl.notifyOfflineReleaseHooks(hub, uid);
+        if (hub.getModuleRegistry() != null) {
+            var loaded = hub.getModuleRegistry().getLoadedModules();
+            if (loaded != null) {
+                for (var module : loaded) {
+                    if (module instanceof IOfflineAdjudicationController controller) {
+                        try {
+                            controller.releaseOfflineAdjudication(uid);
+                        } catch (Throwable t) {
+                            getLogger().debug("Ignoring offline adjudication controller release failure for {}: {}",
+                                    uid, t.getMessage());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void removeOccupancyProcess() throws SensorHubException {
