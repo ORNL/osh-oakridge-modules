@@ -44,14 +44,14 @@ jobs:
           fi
 
       - name: Checkout ORNL/oscar build root
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: ORNL/oscar
           ref: ${{ steps.oscar_ref.outputs.ref }}
           submodules: recursive
 
       - name: Overlay tested osh-oakridge-modules revision
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: include/osh-oakridge-modules
 
