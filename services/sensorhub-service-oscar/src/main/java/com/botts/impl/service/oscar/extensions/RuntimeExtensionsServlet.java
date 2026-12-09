@@ -172,7 +172,7 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
             if (!requireAuthenticatedUser(req, resp)) {
                 return;
             }
-            sendJson(resp, HttpServletResponse.SC_OK, manager.getSopPackManager().getActiveSop());
+            sendJson(resp, HttpServletResponse.SC_OK, manager.getActiveSopPack());
             return;
         }
         if ("/sop/template".equals(sub)) {
@@ -489,6 +489,9 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
         } catch (IllegalArgumentException iae) {
             logger.warn("Invalid runtime extension request on {}: {}", sub, iae.getMessage());
             sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST, iae.getMessage());
+        } catch (IllegalStateException ise) {
+            logger.warn("Runtime extension state rejected request on {}: {}", sub, ise.getMessage());
+            sendJsonError(resp, HttpServletResponse.SC_CONFLICT, ise.getMessage());
         } catch (Exception e) {
             logger.error("Runtime extension operation failed on {}: {}", sub, e.getMessage(), e);
             sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST,
@@ -505,6 +508,12 @@ public final class RuntimeExtensionsServlet extends HttpServlet {
             }
             try {
                 sendJson(resp, HttpServletResponse.SC_OK, manager.resetSopPack());
+            } catch (SecurityException se) {
+                logger.warn("Security policy rejected SOP reset on DELETE /sop: {}", se.getMessage());
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN, se.getMessage());
+            } catch (IllegalStateException ise) {
+                logger.warn("SOP reset rejected on DELETE /sop: {}", ise.getMessage());
+                sendJsonError(resp, HttpServletResponse.SC_CONFLICT, ise.getMessage());
             } catch (Exception e) {
                 logger.error("Failed resetting Organization SOP pack on DELETE /sop: {}", e.getMessage(), e);
                 sendJsonError(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,

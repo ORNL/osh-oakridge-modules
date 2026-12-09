@@ -18,9 +18,13 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.ReadOnlyFileSystemException;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -51,6 +55,8 @@ public final class SopPackManager {
     public static final String DEFAULT_PACK_ID = "default-standard-sop";
     public static final String DEFAULT_ORG_NAME = "Standard Radiation Portal SOP (Default)";
     public static final int MAX_SOP_BYTES = 256 * 1024; // 256 KiB
+    public static final String ENV_ORG_SOP_FILE = "OSCAR_ORG_SOP_FILE";
+    public static final String PROP_ORG_SOP_FILE = "oscar.org.sop.file";
 
     private static final String ACTIVE_FILE = "organization-sop.json";
     private static final String META_FILE = ".active-meta.json";
@@ -58,6 +64,16 @@ public final class SopPackManager {
     private static final int MAX_STEPS_PER_SCENARIO = 40;
     private static final int MAX_DISPOSITION_ENTRIES = 64;
     private static final int MAX_CONTACTS = 32;
+    private static final int MAX_HIDDEN_LABS = 22;
+    private static final int MAX_PROMOTED_LABS = 16;
+    private static final int MAX_SITE_NOTES_BY_LAB = 32;
+    private static final int MAX_SITE_NOTE_LENGTH = 500;
+    private static final Pattern LAB_ID_PATTERN = Pattern.compile("^[a-z0-9-]{2,64}$");
+
+    private static final String READ_ONLY_UPLOAD_MESSAGE =
+            "Organization SOP storage is read-only (managed by the host deployment) and cannot be overwritten from the web console.";
+    private static final String READ_ONLY_RESET_MESSAGE =
+            "Organization SOP storage is read-only (managed by the host deployment) and cannot be reset from the web console.";
 
     private static final Set<String> VALID_SEVERITIES = Set.of(
             "critical", "high", "medium", "low", "info", "warn", "warning", "error", "urgent"
@@ -81,9 +97,18 @@ public final class SopPackManager {
             String effectiveDate,
             int scenarioCount,
             int dispositionGuidanceCount,
+            boolean trainingFlowCustomized,
+            int hiddenLabCount,
+            int promotedLabCount,
             String filename,
             String sha256,
             String uploadedAt
+    ) {}
+
+    private record TrainingFlowSummary(
+            boolean customized,
+            int hiddenLabCount,
+            int promotedLabCount
     ) {}
 
     private final Path storageDir;
@@ -97,11 +122,13 @@ public final class SopPackManager {
         this.storageDir = storageDir.toAbsolutePath().normalize();
         this.logger = logger;
         this.defaultSopDocument = buildDefaultSopDocument();
-        try {
-            EmlArchiveExtractor.ensurePrivateDirectory(this.storageDir);
-        } catch (IOException e) {
-            if (logger != null) {
-                logger.warn("Unable to initialize SOP storage directory {}: {}", this.storageDir, e.getMessage());
+        if (!Files.exists(this.storageDir)) {
+            try {
+                EmlArchiveExtractor.ensurePrivateDirectory(this.storageDir);
+            } catch (IOException | ReadOnlyFileSystemException | SecurityException e) {
+                if (logger != null) {
+                    logger.warn("Unable to initialize SOP storage directory {}: {}", this.storageDir, e.getMessage());
+                }
             }
         }
     }
@@ -113,16 +140,29 @@ public final class SopPackManager {
     public void restoreActiveOnStartup() {
         synchronized (lock) {
             Path jsonFile = storageDir.resolve(ACTIVE_FILE);
-            if (!Files.isRegularFile(jsonFile)) {
+            if (Files.isRegularFile(jsonFile)) {
+                restoreFromFile(jsonFile, storageDir.resolve(META_FILE), false);
                 return;
             }
-            try {
-                byte[] bytes = Files.readAllBytes(jsonFile);
-                String origName = ACTIVE_FILE;
-                String uploadedAt = null;
-                Path meta = storageDir.resolve(META_FILE);
-                if (Files.isRegularFile(meta)) {
-                    JsonObject m = JsonParser.parseString(Files.readString(meta, StandardCharsets.UTF_8)).getAsJsonObject();
+            Path fallbackFile = resolveFallbackSopFile();
+            if (fallbackFile != null) {
+                if (Files.isRegularFile(fallbackFile)) {
+                    restoreFromFile(fallbackFile, null, true);
+                } else if (logger != null) {
+                    logger.warn("Configured Organization SOP fallback file is not a regular file; using shipped default SOP");
+                }
+            }
+        }
+    }
+
+    private void restoreFromFile(Path sourceFile, Path metaFile, boolean isReadOnlyFallback) {
+        try {
+            byte[] bytes = Files.readAllBytes(sourceFile);
+            String origName = resolveSafeDisplayFilename(sourceFile);
+            String uploadedAt = null;
+            if (metaFile != null && Files.isRegularFile(metaFile)) {
+                try {
+                    JsonObject m = JsonParser.parseString(Files.readString(metaFile, StandardCharsets.UTF_8)).getAsJsonObject();
                     if (m.has("filename") && m.get("filename").isJsonPrimitive()) {
                         origName = m.get("filename").getAsString();
                     } else if (m.has("fileName") && m.get("fileName").isJsonPrimitive()) {
@@ -131,23 +171,73 @@ public final class SopPackManager {
                     if (m.has("uploadedAt") && m.get("uploadedAt").isJsonPrimitive()) {
                         uploadedAt = m.get("uploadedAt").getAsString();
                     }
-                }
-                ActiveSopPack restored = parseAndValidate(origName, bytes, uploadedAt);
-                this.activeCustom = restored;
-                this.lastError = "";
-                if (logger != null) {
-                    logger.info("Restored custom Organization SOP pack '{}' (org='{}', scenarios={})",
-                            restored.packId(), restored.organizationName(), restored.scenarioCount());
-                }
-            } catch (Exception e) {
-                this.activeCustom = null;
-                this.lastError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                if (logger != null) {
-                    logger.warn("Failed to restore persisted Organization SOP pack (falling back to default): {}",
-                            e.getMessage());
+                } catch (Exception metaErr) {
+                    if (logger != null) {
+                        logger.debug("Ignoring unreadable SOP metadata sidecar: {}", metaErr.getMessage());
+                    }
                 }
             }
+            if (uploadedAt == null || uploadedAt.isBlank()) {
+                try {
+                    uploadedAt = Files.getLastModifiedTime(sourceFile).toInstant().toString();
+                } catch (Exception ignored) {
+                    uploadedAt = Instant.now().toString();
+                }
+            }
+            ActiveSopPack restored = parseAndValidate(origName, bytes, uploadedAt);
+            this.activeCustom = restored;
+            this.lastError = "";
+            if (logger != null) {
+                logger.info("Restored {} Organization SOP pack '{}' (org='{}', scenarios={}, trainingFlowCustomized={})",
+                        isReadOnlyFallback ? "read-only host-mounted" : "custom",
+                        restored.packId(),
+                        restored.organizationName(),
+                        restored.scenarioCount(),
+                        restored.trainingFlowCustomized());
+            }
+        } catch (IllegalArgumentException e) {
+            this.activeCustom = null;
+            this.lastError = e.getMessage() != null ? e.getMessage() : "Invalid Organization SOP pack";
+            if (logger != null) {
+                logger.warn("Failed to restore persisted Organization SOP pack (falling back to default): {}",
+                        e.getMessage());
+            }
+        } catch (Exception e) {
+            this.activeCustom = null;
+            // Never leak host filesystem paths from IOException / AccessDeniedException into user-facing state
+            this.lastError = "Unable to read configured Organization SOP pack (falling back to default)";
+            if (logger != null) {
+                logger.warn("Failed to restore persisted Organization SOP pack (falling back to default): {}",
+                        e.getClass().getSimpleName());
+            }
         }
+    }
+
+    private static Path resolveFallbackSopFile() {
+        String configured = System.getProperty(PROP_ORG_SOP_FILE);
+        if (configured == null || configured.isBlank()) {
+            configured = System.getenv(ENV_ORG_SOP_FILE);
+        }
+        if (configured == null || configured.isBlank()) {
+            return null;
+        }
+        try {
+            return Path.of(configured.trim()).toAbsolutePath().normalize();
+        } catch (InvalidPathException e) {
+            return null;
+        }
+    }
+
+    private static String resolveSafeDisplayFilename(Path sourceFile) {
+        Path fileNamePath = sourceFile != null ? sourceFile.getFileName() : null;
+        if (fileNamePath == null) {
+            return ACTIVE_FILE;
+        }
+        String candidate = EmlPluginHandler.sanitizeOrNull(fileNamePath.toString());
+        if (candidate == null || !candidate.toLowerCase(Locale.ROOT).endsWith(".json")) {
+            return ACTIVE_FILE;
+        }
+        return candidate;
     }
 
     public boolean isCustomActive() {
@@ -171,6 +261,7 @@ public final class SopPackManager {
             out.put("activeSource", isCustom ? "custom" : "builtin");
             out.put("customUploaded", isCustom);
             out.put("customActive", isCustom);
+            out.put("trainingFlowCustomized", isCustom && custom.trainingFlowCustomized());
             out.put("uploadedAt", isCustom ? custom.uploadedAt() : null);
             out.put("loadedAt", isCustom ? custom.uploadedAt() : null);
             out.put("filename", isCustom ? custom.filename() : null);
@@ -210,6 +301,9 @@ public final class SopPackManager {
             out.put("effectiveDate", isCustom ? custom.effectiveDate() : getOptString(doc, "effectiveDate", "2026-01-01"));
             out.put("scenarioCount", isCustom ? custom.scenarioCount() : arraySize(doc, "scenarios"));
             out.put("dispositionGuidanceCount", isCustom ? custom.dispositionGuidanceCount() : arraySize(doc, "dispositionGuidance"));
+            out.put("trainingFlowCustomized", isCustom && custom.trainingFlowCustomized());
+            out.put("hiddenLabCount", isCustom ? custom.hiddenLabCount() : 0);
+            out.put("promotedLabCount", isCustom ? custom.promotedLabCount() : 0);
             out.put("filename", isCustom ? custom.filename() : null);
             out.put("fileName", isCustom ? custom.filename() : null);
             out.put("sha256", isCustom ? custom.sha256() : null);
@@ -232,8 +326,8 @@ public final class SopPackManager {
         tpl.addProperty("revision", "1.0");
         tpl.addProperty("effectiveDate", Instant.now().toString().substring(0, 10));
         tpl.addProperty("notes",
-                "Customize contactEscalation, contacts, scenarios, doNot warnings, and dispositionGuidance examples, "
-                        + "then upload via Runtime Extensions -> Organization SOP.");
+                "Customize contactEscalation, contacts, scenarios, doNot warnings, dispositionGuidance examples, "
+                        + "and trainingFlow rules, then upload via Runtime Extensions -> Organization SOP.");
         return GSON.toJson(tpl) + "\n";
     }
 
@@ -253,29 +347,53 @@ public final class SopPackManager {
             }
 
             synchronized (lock) {
-                EmlArchiveExtractor.ensurePrivateDirectory(storageDir);
-                Path tmpFile = storageDir.resolve(ACTIVE_FILE + ".tmp." + System.nanoTime());
-                Files.write(tmpFile, canonicalBytes);
-                moveAtomically(tmpFile, storageDir.resolve(ACTIVE_FILE));
+                Path activeFile = storageDir.resolve(ACTIVE_FILE);
+                if (isStorageReadOnly(activeFile)) {
+                    throw new IllegalStateException(READ_ONLY_UPLOAD_MESSAGE);
+                }
+                Path tmpFile = null;
+                Path metaTmp = null;
+                try {
+                    if (!Files.exists(storageDir)) {
+                        EmlArchiveExtractor.ensurePrivateDirectory(storageDir);
+                    }
+                    tmpFile = storageDir.resolve(ACTIVE_FILE + ".tmp." + System.nanoTime());
+                    Files.write(tmpFile, canonicalBytes);
+                    moveAtomically(tmpFile, activeFile);
+                    tmpFile = null;
 
-                JsonObject meta = new JsonObject();
-                meta.addProperty("filename", parsed.filename());
-                meta.addProperty("fileName", parsed.filename());
-                meta.addProperty("uploadedAt", parsed.uploadedAt());
-                meta.addProperty("sha256", parsed.sha256());
-                Path metaTmp = storageDir.resolve(META_FILE + ".tmp." + System.nanoTime());
-                Files.writeString(metaTmp, GSON.toJson(meta) + "\n", StandardCharsets.UTF_8);
-                moveAtomically(metaTmp, storageDir.resolve(META_FILE));
+                    JsonObject meta = new JsonObject();
+                    meta.addProperty("filename", parsed.filename());
+                    meta.addProperty("fileName", parsed.filename());
+                    meta.addProperty("uploadedAt", parsed.uploadedAt());
+                    meta.addProperty("sha256", parsed.sha256());
+                    metaTmp = storageDir.resolve(META_FILE + ".tmp." + System.nanoTime());
+                    Files.writeString(metaTmp, GSON.toJson(meta) + "\n", StandardCharsets.UTF_8);
+                    moveAtomically(metaTmp, storageDir.resolve(META_FILE));
+                    metaTmp = null;
 
-                this.activeCustom = parsed;
-                this.lastError = "";
+                    this.activeCustom = parsed;
+                    this.lastError = "";
+                } catch (ReadOnlyFileSystemException rofe) {
+                    cleanupTempQuietly(tmpFile);
+                    cleanupTempQuietly(metaTmp);
+                    throw new IllegalStateException(READ_ONLY_UPLOAD_MESSAGE);
+                } catch (IOException ioe) {
+                    cleanupTempQuietly(tmpFile);
+                    cleanupTempQuietly(metaTmp);
+                    if (isReadOnlyOrAccessDenied(ioe)) {
+                        throw new IllegalStateException(READ_ONLY_UPLOAD_MESSAGE);
+                    }
+                    throw ioe;
+                }
             }
             if (logger != null) {
-                logger.info("Activated custom Organization SOP pack '{}' (org='{}', file='{}', scenarios={})",
-                        parsed.packId(), parsed.organizationName(), parsed.filename(), parsed.scenarioCount());
+                logger.info("Activated custom Organization SOP pack '{}' (org='{}', file='{}', scenarios={}, trainingFlowCustomized={})",
+                        parsed.packId(), parsed.organizationName(), parsed.filename(), parsed.scenarioCount(),
+                        parsed.trainingFlowCustomized());
             }
             return getActiveSop();
-        } catch (IllegalArgumentException | SecurityException e) {
+        } catch (IllegalArgumentException | SecurityException | IllegalStateException e) {
             this.lastError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             throw e;
         }
@@ -286,15 +404,38 @@ public final class SopPackManager {
      */
     public Map<String, Object> resetToDefault() throws IOException {
         synchronized (lock) {
+            Path activeFile = storageDir.resolve(ACTIVE_FILE);
+            if (isStorageReadOnly(activeFile)) {
+                this.lastError = READ_ONLY_RESET_MESSAGE;
+                throw new IllegalStateException(READ_ONLY_RESET_MESSAGE);
+            }
+            try {
+                Files.deleteIfExists(activeFile);
+                Files.deleteIfExists(storageDir.resolve(META_FILE));
+            } catch (ReadOnlyFileSystemException rofe) {
+                this.lastError = READ_ONLY_RESET_MESSAGE;
+                throw new IllegalStateException(READ_ONLY_RESET_MESSAGE);
+            } catch (IOException ioe) {
+                if (isReadOnlyOrAccessDenied(ioe)) {
+                    this.lastError = READ_ONLY_RESET_MESSAGE;
+                    throw new IllegalStateException(READ_ONLY_RESET_MESSAGE);
+                }
+                throw ioe;
+            }
             this.activeCustom = null;
             this.lastError = "";
-            Files.deleteIfExists(storageDir.resolve(ACTIVE_FILE));
-            Files.deleteIfExists(storageDir.resolve(META_FILE));
         }
         if (logger != null) {
             logger.info("Reset Organization SOP pack to shipped Standard Radiation Portal SOP (Default)");
         }
         return getActiveSop();
+    }
+
+    private boolean isStorageReadOnly(Path activeFile) {
+        if (Files.exists(storageDir) && !Files.isWritable(storageDir)) {
+            return true;
+        }
+        return Files.exists(activeFile) && !Files.isWritable(activeFile);
     }
 
     private static String sanitizeFilename(String raw) {
@@ -357,10 +498,11 @@ public final class SopPackManager {
         int dispCount = validateDispositionGuidance(root);
         validateContacts(root);
         validateContactEscalation(root);
+        TrainingFlowSummary trainingFlow = validateTrainingFlow(root);
 
-        if (scenarioCount == 0 && dispCount == 0) {
+        if (scenarioCount == 0 && dispCount == 0 && !trainingFlow.customized()) {
             throw new IllegalArgumentException(
-                    "SOP pack JSON must include at least one valid entry in 'scenarios' or 'dispositionGuidance'");
+                    "SOP pack JSON must include at least one valid entry in 'scenarios', 'dispositionGuidance', or customized 'trainingFlow'");
         }
 
         // Ensure canonical metadata keys are present on normalized document
@@ -393,6 +535,9 @@ public final class SopPackManager {
                 effectiveDate,
                 scenarioCount,
                 dispCount,
+                trainingFlow.customized(),
+                trainingFlow.hiddenLabCount(),
+                trainingFlow.promotedLabCount(),
                 safeFilename,
                 sha256,
                 ts
@@ -539,6 +684,127 @@ public final class SopPackManager {
         }
     }
 
+    private static TrainingFlowSummary validateTrainingFlow(JsonObject root) {
+        if (!root.has("trainingFlow") || root.get("trainingFlow").isJsonNull()) {
+            root.add("trainingFlow", buildDefaultTrainingFlow());
+            return new TrainingFlowSummary(false, 0, 0);
+        }
+        JsonElement tfEl = root.get("trainingFlow");
+        if (!tfEl.isJsonObject()) {
+            throw new IllegalArgumentException("SOP 'trainingFlow' must be a JSON object");
+        }
+        JsonObject tf = tfEl.getAsJsonObject();
+
+        boolean autoHide = false;
+        if (tf.has("autoHideDisabledFeatures") && !tf.get("autoHideDisabledFeatures").isJsonNull()) {
+            JsonElement autoEl = tf.get("autoHideDisabledFeatures");
+            if (!autoEl.isJsonPrimitive() || !autoEl.getAsJsonPrimitive().isBoolean()) {
+                throw new IllegalArgumentException("SOP 'trainingFlow.autoHideDisabledFeatures' must be a boolean");
+            }
+            autoHide = autoEl.getAsBoolean();
+        }
+
+        Set<String> hiddenSet = validateLabIdArray(tf, "hiddenLabIds", MAX_HIDDEN_LABS);
+        Set<String> promotedSet = validateLabIdArray(tf, "promotedSpecialtyLabIds", MAX_PROMOTED_LABS);
+        // Hidden labs always take precedence over promoted specialty labs.
+        promotedSet.removeAll(hiddenSet);
+
+        JsonObject normalizedNotes = new JsonObject();
+        if (tf.has("siteNotesByLabId") && !tf.get("siteNotesByLabId").isJsonNull()) {
+            JsonElement notesEl = tf.get("siteNotesByLabId");
+            if (!notesEl.isJsonObject()) {
+                throw new IllegalArgumentException("SOP 'trainingFlow.siteNotesByLabId' must be a JSON object");
+            }
+            JsonObject notesObj = notesEl.getAsJsonObject();
+            if (notesObj.size() > MAX_SITE_NOTES_BY_LAB) {
+                throw new IllegalArgumentException(
+                        "SOP 'trainingFlow.siteNotesByLabId' exceeds maximum count (" + MAX_SITE_NOTES_BY_LAB + ")");
+            }
+            for (var entry : notesObj.entrySet()) {
+                String labId = entry.getKey();
+                if (labId == null || !LAB_ID_PATTERN.matcher(labId).matches()) {
+                    throw new IllegalArgumentException(
+                            "Invalid lab ID key in 'trainingFlow.siteNotesByLabId': '" + labId + "'");
+                }
+                JsonElement noteValEl = entry.getValue();
+                if (noteValEl == null || !noteValEl.isJsonPrimitive() || !noteValEl.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException(
+                            "SOP 'trainingFlow.siteNotesByLabId." + labId + "' must be a non-empty string");
+                }
+                String noteVal = noteValEl.getAsString().trim();
+                if (noteVal.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "SOP 'trainingFlow.siteNotesByLabId." + labId + "' must not be blank");
+                }
+                if (noteVal.length() > MAX_SITE_NOTE_LENGTH) {
+                    throw new IllegalArgumentException(
+                            "SOP 'trainingFlow.siteNotesByLabId." + labId + "' exceeds " + MAX_SITE_NOTE_LENGTH + " characters");
+                }
+                normalizedNotes.addProperty(labId, noteVal);
+            }
+        }
+
+        JsonObject normalized = new JsonObject();
+        normalized.addProperty("autoHideDisabledFeatures", autoHide);
+        normalized.add("hiddenLabIds", toJsonStringArray(hiddenSet));
+        normalized.add("promotedSpecialtyLabIds", toJsonStringArray(promotedSet));
+        normalized.add("siteNotesByLabId", normalizedNotes);
+        root.add("trainingFlow", normalized);
+
+        boolean customized = autoHide
+                || !hiddenSet.isEmpty()
+                || !promotedSet.isEmpty()
+                || normalizedNotes.size() > 0;
+        return new TrainingFlowSummary(customized, hiddenSet.size(), promotedSet.size());
+    }
+
+    private static Set<String> validateLabIdArray(JsonObject tf, String fieldName, int maxItems) {
+        Set<String> result = new LinkedHashSet<>();
+        if (!tf.has(fieldName) || tf.get(fieldName).isJsonNull()) {
+            return result;
+        }
+        JsonElement el = tf.get(fieldName);
+        if (!el.isJsonArray()) {
+            throw new IllegalArgumentException("SOP 'trainingFlow." + fieldName + "' must be a JSON array");
+        }
+        JsonArray arr = el.getAsJsonArray();
+        if (arr.size() > maxItems) {
+            throw new IllegalArgumentException(
+                    "SOP 'trainingFlow." + fieldName + "' exceeds maximum count (" + maxItems + ")");
+        }
+        for (int i = 0; i < arr.size(); i++) {
+            JsonElement item = arr.get(i);
+            if (item == null || !item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException(
+                        "SOP 'trainingFlow." + fieldName + "[" + i + "]' must be a non-empty string");
+            }
+            String labId = item.getAsString().trim();
+            if (labId.isEmpty() || !LAB_ID_PATTERN.matcher(labId).matches()) {
+                throw new IllegalArgumentException(
+                        "Invalid lab ID in 'trainingFlow." + fieldName + "[" + i + "]': '" + labId + "'");
+            }
+            result.add(labId);
+        }
+        return result;
+    }
+
+    private static JsonArray toJsonStringArray(Set<String> items) {
+        JsonArray arr = new JsonArray();
+        for (String item : items) {
+            arr.add(item);
+        }
+        return arr;
+    }
+
+    private static JsonObject buildDefaultTrainingFlow() {
+        JsonObject tf = new JsonObject();
+        tf.addProperty("autoHideDisabledFeatures", false);
+        tf.add("hiddenLabIds", new JsonArray());
+        tf.add("promotedSpecialtyLabIds", new JsonArray());
+        tf.add("siteNotesByLabId", new JsonObject());
+        return tf;
+    }
+
     private static void validateNoHtmlRecursively(String path, JsonElement el, int depth) {
         if (depth > 16) {
             throw new IllegalArgumentException("SOP pack JSON nesting depth exceeds maximum limit (16)");
@@ -673,6 +939,47 @@ public final class SopPackManager {
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    private static void cleanupTempQuietly(Path tmp) {
+        if (tmp == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(tmp);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isReadOnlyOrAccessDenied(IOException ioe) {
+        if (ioe instanceof AccessDeniedException) {
+            return true;
+        }
+        if (ioe instanceof FileSystemException fse) {
+            String reason = fse.getReason();
+            if (reason != null) {
+                String lower = reason.toLowerCase(Locale.ROOT);
+                if (lower.contains("read-only")
+                        || lower.contains("read only")
+                        || lower.contains("permission denied")
+                        || lower.contains("access is denied")
+                        || lower.contains("operation not permitted")
+                        || lower.contains("device or resource busy")) {
+                    return true;
+                }
+            }
+        }
+        String msg = ioe.getMessage();
+        if (msg != null) {
+            String lower = msg.toLowerCase(Locale.ROOT);
+            return lower.contains("read-only")
+                    || lower.contains("read only")
+                    || lower.contains("permission denied")
+                    || lower.contains("access is denied")
+                    || lower.contains("operation not permitted")
+                    || lower.contains("device or resource busy");
+        }
+        return false;
     }
 
     private static JsonObject buildDefaultSopDocument() {
@@ -930,9 +1237,10 @@ public final class SopPackManager {
                 "Always include full explanatory notes and supervisor/incident references — never leave shift notes blank."
         ));
         root.add("dispositionGuidance", disp);
+        root.add("trainingFlow", buildDefaultTrainingFlow());
 
         root.addProperty("notes",
-                "Administrators can customize every scenario, contact channel, and disposition guidance entry by "
+                "Administrators can customize every scenario, contact channel, disposition guidance entry, and trainingFlow rule by "
                         + "uploading an Organization SOP Pack (.json) in Runtime Extensions -> Organization SOP.");
         return root;
     }
