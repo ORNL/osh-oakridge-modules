@@ -9,6 +9,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -26,6 +27,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
@@ -435,7 +437,7 @@ public class HostAdminBridgeAndServletTest {
     }
 
     @Test
-    public void rejectsForbiddenActionsInvalidParamsTraversalAndSymlinks() throws Exception {
+    public void rejectsForbiddenActionsInvalidParamsAndTraversal() throws Exception {
         Path ctrl = tempFolder.newFolder("reject-ctrl").toPath();
         HostAdminBridge bridge = new HostAdminBridge(ctrl, FIXED_CLOCK, LOG);
         HostAdminServlet servlet = new HostAdminServlet(adminHub(), bridge, LOG);
@@ -505,6 +507,14 @@ public class HostAdminBridgeAndServletTest {
                     HttpServletResponse.SC_BAD_REQUEST, r.status);
         }
 
+    }
+
+    @Test
+    public void rejectsSymlinkedStatusAndResults() throws Exception {
+        Path ctrl = tempFolder.newFolder("symlink-status-ctrl").toPath();
+        HostAdminBridge bridge = new HostAdminBridge(ctrl, FIXED_CLOCK, LOG);
+        HostAdminServlet servlet = new HostAdminServlet(adminHub(), bridge, LOG);
+
         // Symlinked status.json must NEVER be followed or leaked
         Path outsideSecret = tempFolder.newFile("outside-status.json").toPath();
         Files.writeString(outsideSecret, """
@@ -518,7 +528,7 @@ public class HostAdminBridgeAndServletTest {
                 }
                 """, StandardCharsets.UTF_8);
         Path statusLink = ctrl.resolve("status.json");
-        Files.createSymbolicLink(statusLink, outsideSecret);
+        createTestSymlink(statusLink, outsideSecret);
 
         ResponseCapture symStatusResp = doGet(servlet, "/status", "real-admin");
         assertEquals(HttpServletResponse.SC_OK, symStatusResp.status);
@@ -536,7 +546,7 @@ public class HostAdminBridgeAndServletTest {
                 StandardCharsets.UTF_8);
         String targetUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         Path resultLink = resultsDir.resolve(targetUuid + ".json");
-        Files.createSymbolicLink(resultLink, outsideResult);
+        createTestSymlink(resultLink, outsideResult);
 
         ResponseCapture symResResp = doGet(servlet, "/results/" + targetUuid, "real-admin");
         assertEquals(HttpServletResponse.SC_FORBIDDEN, symResResp.status);
@@ -549,7 +559,7 @@ public class HostAdminBridgeAndServletTest {
         Files.writeString(outsideDir.resolve(targetUuid + ".json"),
                 "{\"requestId\":\"" + targetUuid + "\",\"redactedOutput\":\"DIR_SYMLINK_LEAK\"}",
                 StandardCharsets.UTF_8);
-        Files.createSymbolicLink(ctrl.resolve("results"), outsideDir);
+        createTestSymlink(ctrl.resolve("results"), outsideDir);
 
         ResponseCapture symDirResp = doGet(servlet, "/results/" + targetUuid, "real-admin");
         assertEquals(HttpServletResponse.SC_FORBIDDEN, symDirResp.status);
@@ -635,7 +645,7 @@ public class HostAdminBridgeAndServletTest {
     }
 
     @Test
-    public void rejectsOversizedFilesSymlinkedRequestAndCleansUpSecretsOnWriteFailure() throws Exception {
+    public void rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure() throws Exception {
         Path ctrl = tempFolder.newFolder("bounds-ctrl").toPath();
         HostAdminBridge bridge = new HostAdminBridge(ctrl, FIXED_CLOCK, LOG);
         HostAdminServlet servlet = new HostAdminServlet(adminHub(), bridge, LOG);
@@ -659,10 +669,20 @@ public class HostAdminBridgeAndServletTest {
         ResponseCapture bigRes = doGet(servlet, "/results/" + bigId, "real-admin");
         assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, bigRes.status);
 
-        // 3. Symlinked request.json refuses POST /action (403) and leaves target & secrets untouched
+        // Symlink-free write-failure cleanup remains tested even when links are unavailable.
+        if (POSIX) assertSecretsCleanedUpAfterWriteFailure(ctrl, servlet);
+    }
+
+    @Test
+    public void rejectsSymlinkedRequestAndLeavesTargetUntouched() throws Exception {
+        Path ctrl = tempFolder.newFolder("symlink-request-ctrl").toPath();
+        HostAdminBridge bridge = new HostAdminBridge(ctrl, FIXED_CLOCK, LOG);
+        HostAdminServlet servlet = new HostAdminServlet(adminHub(), bridge, LOG);
+
+        // Symlinked request.json refuses POST /action (403) and leaves target & secrets untouched
         Path outsideTarget = tempFolder.newFile("outside-req.json").toPath();
         Files.writeString(outsideTarget, "DO_NOT_OVERWRITE", StandardCharsets.UTF_8);
-        Files.createSymbolicLink(ctrl.resolve("request.json"), outsideTarget);
+        createTestSymlink(ctrl.resolve("request.json"), outsideTarget);
 
         ResponseCapture symReq = postAction(servlet, """
                 {
@@ -682,31 +702,37 @@ public class HostAdminBridgeAndServletTest {
                 assertEquals(0L, s.count());
             }
         }
-        Files.delete(ctrl.resolve("request.json"));
+    }
 
-        // 4. If writing request.json fails after secret creation (read-only controlDir), secret is shredded & deleted
-        if (POSIX) {
-            Files.createDirectories(secDir);
-            Files.setPosixFilePermissions(secDir, PosixFilePermissions.fromString("rwx------"));
-            Files.setPosixFilePermissions(ctrl, PosixFilePermissions.fromString("r-x------"));
-            try {
-                ResponseCapture writeFail = postAction(servlet, """
-                        {
-                          "action": "remote-access-enroll",
-                          "params": {
-                            "domain": "oscar.example.org",
-                            "service": "site-alpha",
-                            "authKey": "hskey-rollback-cleanup-test"
-                          }
-                        }
-                        """);
-                assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, writeFail.status);
-                try (var s = Files.list(secDir)) {
-                    assertEquals("Secret key file must be cleaned up when request.json write fails", 0L, s.count());
-                }
-            } finally {
-                Files.setPosixFilePermissions(ctrl, PosixFilePermissions.fromString("rwx------"));
+    private static void assertSecretsCleanedUpAfterWriteFailure(Path ctrl, HostAdminServlet servlet) throws Exception {
+        Path secDir = Files.createDirectories(ctrl.resolve("secrets"));
+        Files.setPosixFilePermissions(secDir, PosixFilePermissions.fromString("rwx------"));
+        Files.setPosixFilePermissions(ctrl, PosixFilePermissions.fromString("r-x------"));
+        try {
+            ResponseCapture writeFail = postAction(servlet, """
+                    {
+                      "action": "remote-access-enroll",
+                      "params": {
+                        "domain": "oscar.example.org",
+                        "service": "site-alpha",
+                        "authKey": "hskey-rollback-cleanup-test"
+                      }
+                    }
+                    """);
+            assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, writeFail.status);
+            try (var s = Files.list(secDir)) {
+                assertEquals("Secret key file must be cleaned up when request.json write fails", 0L, s.count());
             }
+        } finally {
+            Files.setPosixFilePermissions(ctrl, PosixFilePermissions.fromString("rwx------"));
+        }
+    }
+
+    private static void createTestSymlink(Path link, Path target) {
+        try {
+            Files.createSymbolicLink(link, target);
+        } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
+            Assume.assumeNoException("This host does not permit creating test symlinks", unavailable);
         }
     }
 
