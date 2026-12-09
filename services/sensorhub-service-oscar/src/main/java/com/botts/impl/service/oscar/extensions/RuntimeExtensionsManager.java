@@ -572,16 +572,43 @@ public final class RuntimeExtensionsManager {
 
     // --- Organization SOP / Triage Playbook Upload, Template & Reset ---
 
+    public Map<String, Object> getActiveSopPack() {
+        return attachSiteFeatures(sopPackManager.getActiveSop());
+    }
+
     public Map<String, Object> uploadSopPack(String rawName, byte[] bytes) throws IOException {
-        return sopPackManager.uploadSop(rawName, bytes);
+        return attachSiteFeatures(sopPackManager.uploadSop(rawName, bytes));
     }
 
     public Map<String, Object> resetSopPack() throws IOException {
-        return sopPackManager.resetToDefault();
+        return attachSiteFeatures(sopPackManager.resetToDefault());
     }
 
     public String buildSopPackTemplateJson() {
         return sopPackManager.getTemplateJson();
+    }
+
+    /**
+     * Returns safe, read-only server feature flags visible to all authenticated OSCAR roles
+     * without leaking SMB share URLs, filesystem paths, usernames, or credentials.
+     */
+    public Map<String, Object> getSafeSiteFeatures() {
+        boolean cargoUffEnabled = false;
+        if (cargoUffManager != null) {
+            try {
+                cargoUffEnabled = Boolean.TRUE.equals(cargoUffManager.getPublicActiveInfo().get("enabled"));
+            } catch (Exception ignored) {
+            }
+        }
+        Map<String, Object> features = new LinkedHashMap<>();
+        features.put("cargoUffEnabled", cargoUffEnabled);
+        return features;
+    }
+
+    private Map<String, Object> attachSiteFeatures(Map<String, Object> activeSop) {
+        Map<String, Object> enriched = new LinkedHashMap<>(activeSop);
+        enriched.put("siteFeatures", getSafeSiteFeatures());
+        return enriched;
     }
 
     // --- EML Upload & Unload ---

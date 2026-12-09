@@ -1386,10 +1386,15 @@ public final class TrainingSandboxManager implements Closeable {
             String authenticatedUser,
             List<CompletedLabRecord> completedLabs
     ) throws IOException {
-        String safeTrainee = resolveTraineeName(traineeName, authenticatedUser);
+        String safeTrainee = resolveTraineeName(traineeName, authenticatedUser).replace("`", "").trim();
+        if (safeTrainee.isEmpty()) {
+            safeTrainee = "OSCAR Trainee";
+        }
         String liveVersion = resolveLiveOscarVersion();
         String recordTitle = "OSCAR " + liveVersion + " Hands-On Training Completion Record";
-        List<CompletedLabRecord> rows = completedLabs == null ? List.of() : completedLabs;
+        List<CompletedLabRecord> rows = completedLabs == null
+                ? List.of()
+                : completedLabs.stream().filter(Objects::nonNull).toList();
         String nodeId = (oscarModule != null && oscarModule.getConfiguration() != null
                 && oscarModule.getConfiguration().nodeId != null)
                 ? oscarModule.getConfiguration().nodeId
@@ -1413,13 +1418,14 @@ public final class TrainingSandboxManager implements Closeable {
 
             Map<String, Object> snap = buildVerificationSnapshot();
             long verifiedLabs = rows.stream()
-                    .filter(r -> r != null && "verified".equalsIgnoreCase(r.status()))
+                    .filter(r -> "verified".equalsIgnoreCase(r.status()))
                     .count();
+            int visibleLabCount = Math.max(rows.size(), 1);
 
             pdf.drawKpiCards(List.of(
                     new PdfDocumentBuilder.KpiCard(
                             "Verified Labs",
-                            verifiedLabs + " / " + Math.max(rows.size(), 1),
+                            verifiedLabs + " / " + visibleLabCount,
                             "Hands-On Academy Modules",
                             PdfDocumentBuilder.ACCENT_GREEN),
                     new PdfDocumentBuilder.KpiCard(
@@ -1454,15 +1460,12 @@ public final class TrainingSandboxManager implements Closeable {
                         "COMPLETED"));
             } else {
                 for (CompletedLabRecord r : rows) {
-                    if (r == null) {
-                        continue;
-                    }
                     tableRows.add(List.of(
                             sanitizePdfLabText(r.trackId()),
                             sanitizePdfLabText(r.labId()),
                             sanitizePdfLabText(r.labTitle()),
                             r.status() != null && !r.status().isBlank()
-                                    ? r.status().trim().toUpperCase(Locale.ROOT)
+                                    ? sanitizePdfLabText(r.status()).toUpperCase(Locale.ROOT)
                                     : "COMPLETED"));
                 }
             }

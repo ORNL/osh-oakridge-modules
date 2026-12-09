@@ -912,6 +912,31 @@ public class TrainingSandboxIntegrationTest {
                 String text = new PDFTextStripper().getText(doc);
                 assertTrue("Expected authenticated user fallback on PDF", text.contains("operator1"));
             }
+
+            // 5. Filtered 22-lab completion list (e.g., op-5 Cargo UFF hidden by org trainingFlow) uses
+            //    exact visible lab count denominator ("20 / 22", never hardcoded "23") with zero backticks
+            StringBuilder filtered22 = new StringBuilder("{\"traineeName\":\"Port Trainee\",\"completedLabs\":[");
+            for (int i = 1; i <= 22; i++) {
+                if (i > 1) filtered22.append(',');
+                String status = (i <= 20) ? "verified" : "pending";
+                filtered22.append("{\"trackId\":\"operator\",\"labId\":\"lab-").append(i)
+                        .append("\",\"title\":\"Module `").append(i).append("` Verification\",\"status\":\"")
+                        .append(status).append("\"}");
+            }
+            filtered22.append("]}");
+            MockResp filteredCertResp = invoke(
+                    servlet, "POST", "/certificate", "operator1",
+                    Map.of("X-Requested-With", "XMLHttpRequest"),
+                    filtered22.toString().getBytes(StandardCharsets.UTF_8));
+            assertEquals(200, filteredCertResp.status);
+            try (PDDocument doc = Loader.loadPDF(filteredCertResp.body.toByteArray())) {
+                String text = new PDFTextStripper().getText(doc);
+                assertTrue("Expected visible denominator '20 / 22' in PDF, got:\n" + text,
+                        text.contains("20 / 22"));
+                assertFalse("PDF must never hardcode '/ 23' when 22 visible labs were submitted",
+                        text.contains("/ 23"));
+                assertFalse("Expected zero Markdown backticks in filtered 22-lab PDF", text.contains("`"));
+            }
         }
     }
 
