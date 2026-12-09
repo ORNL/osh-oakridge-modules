@@ -205,7 +205,8 @@ public final class TrainingSandboxServlet extends HttpServlet {
                             }
                         }
                     }
-                    byte[] pdfBytes = manager.renderCompletionCertificatePdf(traineeName, records);
+                    String authenticatedUser = OscarServletSecurity.resolveUsername(req);
+                    byte[] pdfBytes = manager.renderCompletionCertificatePdf(traineeName, authenticatedUser, records);
                     resp.setStatus(HttpServletResponse.SC_OK);
                     resp.setContentType("application/pdf");
                     resp.setContentLength(pdfBytes.length);
