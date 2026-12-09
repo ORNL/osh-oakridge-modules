@@ -490,6 +490,168 @@ public class RuntimeExtensionsServletTest {
         }
     }
 
+    @Test
+    public void sopExtensionEndpointsEnforceRbacJsonAndMultipartUploadsTemplateAndReset() throws Exception {
+        tempRoot = Files.createTempDirectory("oscar-ext-sop-servlet-test-");
+        Path extDir = tempRoot.resolve("extensions");
+        Path mapsArchiveDir = tempRoot.resolve("archive-maps");
+        Path emlDir = tempRoot.resolve("eml-plugin");
+
+        ISensorHub hub = buildMockHub(Map.of(
+                "admin", List.of("admin"),
+                "operator1", List.of("operator"),
+                "viewer1", List.of("viewer"),
+                "svc-fed-site1", List.of("viewer")
+        ));
+        var logger = LoggerFactory.getLogger(RuntimeExtensionsServletTest.class);
+        OSCARServiceConfig cfg = new OSCARServiceConfig();
+        EmlPluginHandler emlHandler = new EmlPluginHandler(hub, logger, cfg, emlDir);
+
+        RuntimeExtensionsManager manager = new RuntimeExtensionsManager(
+                hub, cfg, emlHandler, logger, extDir, mapsArchiveDir, () -> {});
+        RuntimeExtensionsServlet servlet = new RuntimeExtensionsServlet(hub, manager, logger);
+
+        try {
+            // 1. Unauthenticated -> 401; federation service account -> 403
+            assertEquals(401, invoke(servlet, "GET", "/sop", null, Map.of(), null, Map.of()).status);
+            assertEquals(403, invoke(servlet, "GET", "/sop", "svc-fed-site1", Map.of(), null, Map.of()).status);
+
+            // 2. All authenticated roles (viewer, operator, admin) can GET /sop and GET /sop/template
+            for (String user : List.of("viewer1", "operator1", "admin")) {
+                MockResp sopGet = invoke(servlet, "GET", "/sop", user, Map.of(), null, Map.of());
+                assertEquals("Expected 200 GET /sop for " + user, 200, sopGet.status);
+                JsonObject sopJson = JsonParser.parseString(sopGet.bodyString()).getAsJsonObject();
+                assertEquals("default", sopJson.get("source").getAsString());
+                assertFalse(sopJson.get("customUploaded").getAsBoolean());
+                assertEquals(6, sopJson.getAsJsonObject("pack").getAsJsonArray("scenarios").size());
+                assertEquals(11, sopJson.getAsJsonObject("pack").getAsJsonArray("dispositionGuidance").size());
+
+                MockResp tplGet = invoke(servlet, "GET", "/sop/template", user, Map.of(), null, Map.of());
+                assertEquals("Expected 200 GET /sop/template for " + user, 200, tplGet.status);
+                assertEquals("attachment; filename=\"oscar-sop-pack-template.json\"",
+                        tplGet.headers.get("Content-Disposition"));
+            }
+
+            // 3. Admin GET /status inventory includes "sop" summary
+            MockResp invResp = invoke(servlet, "GET", "/status", "admin", Map.of(), null, Map.of());
+            assertEquals(200, invResp.status);
+            JsonObject sopSummary = JsonParser.parseString(invResp.bodyString()).getAsJsonObject().getAsJsonObject("sop");
+            assertNotNull(sopSummary);
+            assertEquals("default", sopSummary.get("source").getAsString());
+            assertEquals(6, sopSummary.get("scenarioCount").getAsInt());
+            assertEquals(11, sopSummary.get("dispositionGuidanceCount").getAsInt());
+
+            // 4. Viewer and Operator cannot POST /sop, DELETE /sop, or POST /sop/reset -> 403
+            byte[] validJsonBytes = """
+                    {
+                      "schemaVersion": "1.0",
+                      "packId": "site-alpha-sop",
+                      "organizationName": "Port Alpha Security Command",
+                      "effectiveDate": "2026-03-01",
+                      "revision": "2.0",
+                      "scenarios": [
+                        {
+                          "id": "neutron-snm",
+                          "severity": "critical",
+                          "title": "Port Alpha Neutron Protocol",
+                          "summary": "Immediate gate lockdown and RSO dispatch.",
+                          "triggers": ["Neutron alarm"],
+                          "steps": ["Hold vehicle at gate.", "Call RSO Ext. 5000."],
+                          "doNot": ["Never bulk clear Neutron alarms."]
+                        }
+                      ]
+                    }
+                    """.getBytes(StandardCharsets.UTF_8);
+
+            for (String nonAdmin : List.of("viewer1", "operator1")) {
+                assertEquals(403, invoke(servlet, "POST", "/sop", nonAdmin, Map.of("filename", "custom.json"),
+                        validJsonBytes, Map.of("X-Requested-With", "OSCAR-Viewer", "Content-Type", "application/json")).status);
+                assertEquals(403, invoke(servlet, "DELETE", "/sop", nonAdmin, Map.of(), null,
+                        Map.of("X-Requested-With", "OSCAR-Viewer")).status);
+                assertEquals(403, invoke(servlet, "POST", "/sop/reset", nonAdmin, Map.of(), null,
+                        Map.of("X-Requested-With", "OSCAR-Viewer")).status);
+            }
+
+            // 5. Cross-origin Admin write without CSRF header rejected -> 403
+            Map<String, String> crossOrigin = Map.of(
+                    "Origin", "https://evil.example",
+                    "Sec-Fetch-Site", "cross-site",
+                    "Content-Type", "application/json");
+            assertEquals(403, invoke(servlet, "POST", "/sop", "admin", Map.of(), validJsonBytes, crossOrigin).status);
+            assertEquals(403, invoke(servlet, "DELETE", "/sop", "admin", Map.of(), null, crossOrigin).status);
+
+            // 6. Admin POST /sop with application/json succeeds and is visible to Viewer
+            MockResp jsonUpload = invoke(
+                    servlet, "POST", "/sop", "admin",
+                    Map.of("fileName", "port-alpha-sop.json"),
+                    validJsonBytes,
+                    Map.of("X-Requested-With", "OSCAR-Viewer", "Content-Type", "application/json"));
+            assertEquals(200, jsonUpload.status);
+            JsonObject jsonUpObj = JsonParser.parseString(jsonUpload.bodyString()).getAsJsonObject();
+            assertEquals("custom", jsonUpObj.get("source").getAsString());
+            assertTrue(jsonUpObj.get("customUploaded").getAsBoolean());
+            assertEquals("port-alpha-sop.json", jsonUpObj.get("filename").getAsString());
+
+            MockResp viewerAfterUpload = invoke(servlet, "GET", "/sop", "viewer1", Map.of(), null, Map.of());
+            assertEquals(200, viewerAfterUpload.status);
+            assertEquals("Port Alpha Security Command",
+                    JsonParser.parseString(viewerAfterUpload.bodyString()).getAsJsonObject()
+                            .getAsJsonObject("pack").get("organizationName").getAsString());
+
+            // 7. Admin POST /sop with multipart/form-data succeeds
+            String boundary = "----OscarSopBoundary987654";
+            String multipartPayload = "--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"file\"; filename=\"multipart-port-sop.json\"\r\n"
+                    + "Content-Type: application/json\r\n\r\n"
+                    + new String(validJsonBytes, StandardCharsets.UTF_8).replace("Port Alpha Security Command", "Multipart Port Command")
+                    + "\r\n--" + boundary + "--\r\n";
+            MockResp mpUpload = invoke(
+                    servlet, "POST", "/sop", "admin",
+                    Map.of(),
+                    multipartPayload.getBytes(StandardCharsets.UTF_8),
+                    Map.of(
+                            "X-Requested-With", "OSCAR-Viewer",
+                            "Content-Type", "multipart/form-data; boundary=" + boundary
+                    ));
+            assertEquals(200, mpUpload.status);
+            JsonObject mpObj = JsonParser.parseString(mpUpload.bodyString()).getAsJsonObject();
+            assertEquals("multipart-port-sop.json", mpObj.get("filename").getAsString());
+            assertEquals("Multipart Port Command",
+                    mpObj.getAsJsonObject("pack").get("organizationName").getAsString());
+
+            // 8. Admin XSS upload -> 400; Oversize (>256 KiB) -> 413; active pack preserved
+            byte[] xssBytes = new String(validJsonBytes, StandardCharsets.UTF_8)
+                    .replace("Hold vehicle at gate.", "<script>alert(1)</script>")
+                    .getBytes(StandardCharsets.UTF_8);
+            assertEquals(400, invoke(servlet, "POST", "/sop", "admin", Map.of(), xssBytes,
+                    Map.of("X-Requested-With", "OSCAR-Viewer", "Content-Type", "application/json")).status);
+
+            byte[] oversized = ("{\"organizationName\":\"Big\",\"notes\":\"" + "X".repeat(SopPackManager.MAX_SOP_BYTES + 64) + "\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            assertEquals(413, invoke(servlet, "POST", "/sop", "admin", Map.of(), oversized,
+                    Map.of("X-Requested-With", "OSCAR-Viewer", "Content-Type", "application/json")).status);
+            assertTrue(manager.getSopPackManager().isCustomActive());
+
+            // 9. Admin DELETE /sop resets to default
+            MockResp delResp = invoke(servlet, "DELETE", "/sop", "admin", Map.of(), null,
+                    Map.of("X-Requested-With", "OSCAR-Viewer"));
+            assertEquals(200, delResp.status);
+            assertEquals("default", JsonParser.parseString(delResp.bodyString()).getAsJsonObject().get("source").getAsString());
+            assertFalse(manager.getSopPackManager().isCustomActive());
+
+            // 10. Admin re-uploads and resets via POST /sop/reset
+            assertEquals(200, invoke(servlet, "POST", "/sop", "admin", Map.of(), validJsonBytes,
+                    Map.of("X-Requested-With", "OSCAR-Viewer", "Content-Type", "application/json")).status);
+            assertTrue(manager.getSopPackManager().isCustomActive());
+            MockResp postReset = invoke(servlet, "POST", "/sop/reset", "admin", Map.of(), null,
+                    Map.of("X-Requested-With", "OSCAR-Viewer"));
+            assertEquals(200, postReset.status);
+            assertFalse(manager.getSopPackManager().isCustomActive());
+        } finally {
+            manager.shutdown();
+        }
+    }
+
     static byte[] buildSyntheticPmTilesV3(
             byte tileType,
             int minZoom,
@@ -611,6 +773,15 @@ public class RuntimeExtensionsServletTest {
                     case "getRemoteUser" -> username;
                     case "getUserPrincipal" -> username == null ? null : (Principal) () -> username;
                     case "getParameter" -> params.get((String) args[0]);
+                    case "getContentType" -> {
+                        for (var e : reqHeaders.entrySet()) {
+                            if (e.getKey().equalsIgnoreCase("Content-Type")) {
+                                yield e.getValue();
+                            }
+                        }
+                        yield null;
+                    }
+                    case "getContentLengthLong" -> (long) payload.length;
                     case "getHeader" -> {
                         String k = (String) args[0];
                         for (var e : reqHeaders.entrySet()) {
@@ -655,6 +826,8 @@ public class RuntimeExtensionsServletTest {
             servlet.doGet(req, resp);
         } else if ("POST".equals(httpMethod)) {
             servlet.doPost(req, resp);
+        } else if ("DELETE".equals(httpMethod)) {
+            servlet.doDelete(req, resp);
         } else if ("HEAD".equals(httpMethod)) {
             servlet.doHead(req, resp);
         }
