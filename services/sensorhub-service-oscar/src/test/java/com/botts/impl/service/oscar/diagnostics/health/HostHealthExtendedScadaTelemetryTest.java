@@ -251,6 +251,72 @@ public class HostHealthExtendedScadaTelemetryTest {
                 guidance.get().recommendedChecks().stream().noneMatch(c -> c.toLowerCase(java.util.Locale.ROOT).contains("enable wsl 2 sparse")));
     }
 
+    @Test
+    public void parsesWslVhdxStorageRealityFieldsAndDifferentiatesSlackVsActiveData() throws Exception {
+        long gib = 1024L * 1024L * 1024L;
+        Path statusFile = tmp.newFile("status-vhdx-reality.json").toPath();
+        Files.writeString(statusFile, """
+                {
+                  "updatedAt": "2026-12-09T11:58:00Z",
+                  "osFamily": "windows-wsl2",
+                  "diskUsedPct": 79.5,
+                  "containerRuntime": "wsl-native",
+                  "wslVhdxBytes": %d,
+                  "wslVhdxSparse": false,
+                  "wslVhdxExt4UsedBytes": %d,
+                  "wslVhdxSlackBytes": %d
+                }
+                """.formatted(240L * gib, 150L * gib, 90L * gib), StandardCharsets.UTF_8);
+
+        HostHealthStatusInspector inspector = new HostHealthStatusInspector(
+                statusFile, FIXED_CLOCK, HostHealthStatusInspector.DEFAULT_STALE_THRESHOLD_SECONDS);
+        HostHealthStatus status = inspector.inspect();
+        assertEquals(Long.valueOf(240L * gib), status.wslVhdxBytes());
+        assertEquals(Long.valueOf(150L * gib), status.wslVhdxExt4UsedBytes());
+        assertEquals(Long.valueOf(90L * gib), status.wslVhdxSlackBytes());
+        assertEquals(150L * gib, ((Number) status.toMap().get("wslVhdxExt4UsedBytes")).longValue());
+        assertEquals(90L * gib, ((Number) status.toMap().get("wslVhdxSlackBytes")).longValue());
+
+        HostStorageThermalRule rule = new HostStorageThermalRule();
+        List<TriggeredAssessment> assessed = rule.evaluate(contextWith(status));
+        assertEquals(1, assessed.size());
+        assertTrue(assessed.get(0).observedText().contains("active ext4"));
+        assertTrue(assessed.get(0).observedText().contains("reclaimable slack"));
+        assertEquals(Long.valueOf(150L * gib), assessed.get(0).metrics().get("wslVhdxExt4UsedBytes"));
+        assertEquals(Long.valueOf(90L * gib), assessed.get(0).metrics().get("wslVhdxSlackBytes"));
+
+        HostAndUpsDiagnosticAdvisor advisor = new HostAndUpsDiagnosticAdvisor();
+        Optional<AdvisorGuidance> slackGuidance = advisor.advise(new DiagnosticContext(
+                DtcCode.DIAG_HOST_STORAGE_THERMAL.code(),
+                DiagnosticDomain.HOST,
+                Severity.MAINTENANCE,
+                SubsystemType.STORAGE,
+                new EquipmentProfile("HOST_SERVER", "HostHealthStatusInspector", "OSCAR Host", "STORAGE", "host", "OSCAR Host"),
+                assessed.get(0).observedText(),
+                assessed.get(0).metrics()));
+        assertTrue(slackGuidance.isPresent());
+        assertTrue(slackGuidance.get().possibleCauses().stream().anyMatch(c -> c.contains("reclaimable NTFS slack")));
+        assertTrue(slackGuidance.get().recommendedChecks().stream().anyMatch(c -> c.contains("Compact WSL Virtual Disk")));
+
+        // Genuine active ext4 growth (low slack) guides retention/capacity expansion instead of compaction
+        Optional<AdvisorGuidance> activeGrowthGuidance = advisor.advise(new DiagnosticContext(
+                DtcCode.DIAG_HOST_STORAGE_THERMAL.code(),
+                DiagnosticDomain.HOST,
+                Severity.MAINTENANCE,
+                SubsystemType.STORAGE,
+                new EquipmentProfile("HOST_SERVER", "HostHealthStatusInspector", "OSCAR Host", "STORAGE", "host", "OSCAR Host"),
+                "elevated",
+                Map.of(
+                        "wslVhdxIssue", true,
+                        "wslVhdxBytes", 240L * gib,
+                        "wslVhdxExt4UsedBytes", 235L * gib,
+                        "wslVhdxSlackBytes", 5L * gib
+                )));
+        assertTrue(activeGrowthGuidance.isPresent());
+        assertTrue(activeGrowthGuidance.get().possibleCauses().stream().anyMatch(c -> c.contains("genuine active ext4 data")));
+        assertTrue(activeGrowthGuidance.get().recommendedChecks().stream().anyMatch(c -> c.contains("retention settings")));
+    }
+
     private static HostHealthStatus healthyHostWith(
             Double inodeUsedPct,
             Boolean backupVerifyPassed,
