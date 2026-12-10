@@ -401,6 +401,11 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
         String containerRuntime = snap != null ? snap.containerRuntime() : null;
         Long wslVhdxBytes = snap != null ? snap.wslVhdxBytes() : null;
         Boolean wslVhdxSparse = snap != null ? snap.wslVhdxSparse() : null;
+        Long wslVhdxExt4UsedBytes = snap != null ? snap.wslVhdxExt4UsedBytes() : null;
+        Long wslVhdxSlackBytes = snap != null ? snap.wslVhdxSlackBytes() : null;
+        if (wslVhdxSlackBytes == null && wslVhdxBytes != null && wslVhdxExt4UsedBytes != null) {
+            wslVhdxSlackBytes = Math.max(0L, wslVhdxBytes - wslVhdxExt4UsedBytes);
+        }
         Long dockerBackendRssBytes = snap != null ? snap.dockerBackendRssBytes() : null;
         Long vmmemWslBytes = snap != null ? snap.vmmemWslBytes() : null;
         Boolean hostWatchdogActive = snap != null ? snap.hostWatchdogActive() : null;
@@ -502,11 +507,16 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
                 String sizeText = wslVhdxBytes != null
                         ? String.format(Locale.US, "%.1f GiB", wslVhdxBytes / BYTES_PER_GIB)
                         : "unknown size";
+                String realitySuffix = (wslVhdxExt4UsedBytes != null && wslVhdxSlackBytes != null)
+                        ? String.format(Locale.US, ", %.1f GiB active ext4, %.1f GiB reclaimable slack",
+                                wslVhdxExt4UsedBytes / BYTES_PER_GIB,
+                                wslVhdxSlackBytes / BYTES_PER_GIB)
+                        : "";
                 if (diskPct != null && Double.isFinite(diskPct)) {
-                    parts.add(String.format(Locale.US, "WSL VHDX allocation is elevated (%s with host disk at %.1f%%)",
-                            sizeText, diskPct));
+                    parts.add(String.format(Locale.US, "WSL VHDX allocation is elevated (%s%s; host disk at %.1f%%)",
+                            sizeText, realitySuffix, diskPct));
                 } else {
-                    parts.add("WSL VHDX allocation is elevated (" + sizeText + ")");
+                    parts.add("WSL VHDX allocation is elevated (" + sizeText + realitySuffix + ")");
                 }
             }
             if (dockerBackendMemoryRunaway) {
@@ -547,6 +557,8 @@ public final class HostStorageThermalRule implements SubsystemAssessmentRule {
             metrics.put("wslVhdxIssue", wslVhdxIssue);
             if (wslVhdxBytes != null) metrics.put("wslVhdxBytes", wslVhdxBytes);
             if (wslVhdxSparse != null) metrics.put("wslVhdxSparse", wslVhdxSparse);
+            if (wslVhdxExt4UsedBytes != null) metrics.put("wslVhdxExt4UsedBytes", wslVhdxExt4UsedBytes);
+            if (wslVhdxSlackBytes != null) metrics.put("wslVhdxSlackBytes", wslVhdxSlackBytes);
             metrics.put("dockerBackendMemoryRunaway", dockerBackendMemoryRunaway);
             if (dockerBackendRssBytes != null) metrics.put("dockerBackendRssBytes", dockerBackendRssBytes);
             if (vmmemWslBytes != null) metrics.put("vmmemWslBytes", vmmemWslBytes);

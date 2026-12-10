@@ -728,6 +728,115 @@ public class HostAdminBridgeAndServletTest {
         }
     }
 
+    @Test
+    public void wslVhdxCompactValidationWindowsGatingAndCancelWhileBusy() throws Exception {
+        Path ctrl = tempFolder.newFolder("vhdx-compact-ctrl").toPath();
+        HostAdminBridge bridge = new HostAdminBridge(ctrl, FIXED_CLOCK, LOG);
+        ISensorHub hub = stubHub(Map.of(
+                "real-admin", List.of("admin"),
+                "operator1", List.of("operator")
+        ));
+        HostAdminServlet servlet = new HostAdminServlet(hub, bridge, LOG);
+
+        // 1. Linux status must NOT advertise wsl-vhdx-compact and must reject submission
+        writeStatusWithHeartbeat(ctrl, FIXED_NOW.toString());
+        ResponseCapture linuxStatus = doGet(servlet, "/status", "real-admin");
+        assertEquals(HttpServletResponse.SC_OK, linuxStatus.status);
+        JsonArray linuxActions = linuxStatus.json().getAsJsonArray("supportedActions");
+        assertEquals(19, linuxActions.size());
+        assertFalse(linuxActions.toString().contains("wsl-vhdx-compact"));
+
+        ResponseCapture linuxReject = postAction(servlet,
+                "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"COMPACT\",\"waitForIdleSeconds\":600}}");
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST, linuxReject.status);
+
+        // 2. Windows status MUST advertise wsl-vhdx-compact (20 actions)
+        Files.writeString(ctrl.resolve("status.json"), """
+                {
+                  "schemaVersion": 1,
+                  "agentActive": true,
+                  "hostOs": "windows",
+                  "hostArch": "x86_64",
+                  "oscarVersion": "4.4.3",
+                  "lastHeartbeatUtc": "%s",
+                  "busy": false,
+                  "activeRequestId": null,
+                  "activeAction": null,
+                  "supportedActions": ["ups-status", "wsl-vhdx-compact"],
+                  "recentTasks": [],
+                  "latestByAction": {}
+                }
+                """.formatted(FIXED_NOW.toString()), StandardCharsets.UTF_8);
+
+        ResponseCapture winStatus = doGet(servlet, "/status", "real-admin");
+        assertEquals(HttpServletResponse.SC_OK, winStatus.status);
+        JsonArray winActions = winStatus.json().getAsJsonArray("supportedActions");
+        assertEquals(20, winActions.size());
+        assertTrue(winActions.toString().contains("wsl-vhdx-compact"));
+
+        // 3. Parameter validation: confirm must strictly equal COMPACT; waitForIdleSeconds bounded 0..3600
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+                postAction(servlet, "{\"action\":\"wsl-vhdx-compact\",\"params\":{}}").status);
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+                postAction(servlet, "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"yes\"}}").status);
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+                postAction(servlet, "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"COMPACT\",\"waitForIdleSeconds\":-1}}").status);
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+                postAction(servlet, "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"COMPACT\",\"waitForIdleSeconds\":3601}}").status);
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+                postAction(servlet, "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"COMPACT\",\"extra\":1}}").status);
+
+        // 4. Valid Windows compaction request succeeds (202) and writes request.json
+        ResponseCapture queued = postAction(servlet,
+                "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"COMPACT\",\"waitForIdleSeconds\":600}}");
+        assertEquals(HttpServletResponse.SC_ACCEPTED, queued.status);
+        String reqId = queued.json().get("requestId").getAsString();
+        assertEquals("wsl-vhdx-compact", queued.json().get("action").getAsString());
+
+        // 5. Simulate busy agent (WAITING_FOR_IDLE): POST /action must 409, while POST /cancel must 202!
+        Files.writeString(ctrl.resolve("status.json"), """
+                {
+                  "schemaVersion": 1,
+                  "agentActive": true,
+                  "hostOs": "windows",
+                  "hostArch": "x86_64",
+                  "oscarVersion": "4.4.3",
+                  "lastHeartbeatUtc": "%s",
+                  "busy": true,
+                  "activeRequestId": "%s",
+                  "activeAction": "wsl-vhdx-compact",
+                  "recentTasks": [],
+                  "latestByAction": {}
+                }
+                """.formatted(FIXED_NOW.toString(), reqId), StandardCharsets.UTF_8);
+
+        assertEquals(HttpServletResponse.SC_CONFLICT,
+                postAction(servlet, "{\"action\":\"wsl-vhdx-compact\",\"params\":{\"confirm\":\"COMPACT\"}}").status);
+
+        // RBAC + CSRF + UUID validation on POST /cancel
+        assertEquals(HttpServletResponse.SC_FORBIDDEN,
+                doPost(servlet, "/cancel", "operator1", Map.of("X-Requested-With", "XMLHttpRequest"),
+                        "{\"requestId\":\"" + reqId + "\"}").status);
+        assertEquals(HttpServletResponse.SC_FORBIDDEN,
+                doPost(servlet, "/cancel", "real-admin", Map.of(),
+                        "{\"requestId\":\"" + reqId + "\"}").status);
+        assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+                doPost(servlet, "/cancel", "real-admin", Map.of("X-Requested-With", "XMLHttpRequest"),
+                        "{\"requestId\":\"../evil\"}").status);
+
+        // Authorized cancel while busy MUST succeed (202) and write cancel-<uuid>.flag
+        ResponseCapture cancelResp = doPost(servlet, "/cancel", "real-admin",
+                Map.of("X-Requested-With", "XMLHttpRequest"),
+                "{\"requestId\":\"" + reqId + "\"}");
+        assertEquals(HttpServletResponse.SC_ACCEPTED, cancelResp.status);
+        assertTrue(cancelResp.json().get("cancelRequested").getAsBoolean());
+        assertEquals(reqId, cancelResp.json().get("requestId").getAsString());
+
+        Path cancelFlag = ctrl.resolve("cancel-" + reqId + ".flag");
+        assertTrue("cancel sentinel file must exist", Files.isRegularFile(cancelFlag));
+        assertTrue(Files.readString(cancelFlag, StandardCharsets.UTF_8).contains(reqId));
+    }
+
     private static void createTestSymlink(Path link, Path target) {
         try {
             Files.createSymbolicLink(link, target);
