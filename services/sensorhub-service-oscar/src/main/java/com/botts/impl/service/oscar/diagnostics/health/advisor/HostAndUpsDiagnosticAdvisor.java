@@ -160,8 +160,8 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                     tags.add("BACKUP-INTEGRITY");
                 }
                 if (ctx.flag("wslVhdxIssue")) {
-                    causes.add("Windows WSL 2 virtual disk is non-sparse or growing without automatic block reclamation");
-                    checks.add("Enable WSL 2 sparse VHDX mode or compact the container runtime virtual disk during a maintenance window.");
+                    causes.add("Windows WSL 2 virtual disk allocation is elevated relative to available host NTFS headroom");
+                    checks.add("Review host disk usage and, if significant reclaimable slack exists, run .\\oscar-migrate-wsl.ps1 -Mode compact -Confirm COMPACT on AC power during a scheduled maintenance window.");
                     tags.add("WSL-VHDX");
                 }
                 if (ctx.flag("dockerBackendMemoryRunaway")) {
