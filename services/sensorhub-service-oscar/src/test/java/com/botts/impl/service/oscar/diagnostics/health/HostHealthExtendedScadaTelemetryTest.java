@@ -195,13 +195,29 @@ public class HostHealthExtendedScadaTelemetryTest {
         HostStorageThermalRule rule = new HostStorageThermalRule();
         long gib = 1024L * 1024L * 1024L;
 
-        HostHealthStatus nonSparseVhdx = healthyHostWith(10.0, Boolean.TRUE, 40L * gib, Boolean.FALSE, 512L * 1024L * 1024L);
-        List<TriggeredAssessment> nonSparseResult = rule.evaluate(contextWith(nonSparseVhdx));
-        assertEquals(1, nonSparseResult.size());
-        assertEquals(Severity.MAINTENANCE, nonSparseResult.get(0).severity());
-        assertEquals(Boolean.TRUE, nonSparseResult.get(0).metrics().get("wslVhdxIssue"));
+        // Healthy non-sparse dynamic VHDX with ample host disk headroom must emit ZERO false alerts
+        HostHealthStatus healthyNonSparseVhdx = healthyHostWith(10.0, Boolean.TRUE, 40L * gib, Boolean.FALSE, 512L * 1024L * 1024L, 45.0);
+        assertTrue("Healthy non-sparse 40 GiB VHDX must not alert", rule.evaluate(contextWith(healthyNonSparseVhdx)).isEmpty());
 
-        HostHealthStatus bloatedVhdxAndRss = healthyHostWith(15.0, Boolean.TRUE, 210L * gib, Boolean.TRUE, 5L * gib);
+        HostHealthStatus tenYearNonSparseHealthyDisk = healthyHostWith(10.0, Boolean.TRUE, 260L * gib, Boolean.FALSE, 512L * 1024L * 1024L, 55.0);
+        assertTrue("260 GiB non-sparse VHDX with 55% host disk must not false-alarm", rule.evaluate(contextWith(tenYearNonSparseHealthyDisk)).isEmpty());
+
+        // Pressured VHDX (>=200 GiB with host disk >=75%) triggers MAINTENANCE
+        HostHealthStatus pressuredVhdx = healthyHostWith(10.0, Boolean.TRUE, 220L * gib, Boolean.FALSE, 512L * 1024L * 1024L, 78.0);
+        List<TriggeredAssessment> warnResult = rule.evaluate(contextWith(pressuredVhdx));
+        assertEquals(1, warnResult.size());
+        assertEquals(Severity.MAINTENANCE, warnResult.get(0).severity());
+        assertEquals(Boolean.TRUE, warnResult.get(0).metrics().get("wslVhdxIssue"));
+
+        // Extreme absolute VHDX (>=500 GiB) triggers MAINTENANCE even below 75% host disk
+        HostHealthStatus largeAbsoluteVhdx = healthyHostWith(10.0, Boolean.TRUE, 520L * gib, Boolean.FALSE, 512L * 1024L * 1024L, 65.0);
+        List<TriggeredAssessment> absWarnResult = rule.evaluate(contextWith(largeAbsoluteVhdx));
+        assertEquals(1, absWarnResult.size());
+        assertEquals(Severity.MAINTENANCE, absWarnResult.get(0).severity());
+        assertEquals(Boolean.TRUE, absWarnResult.get(0).metrics().get("wslVhdxIssue"));
+
+        // Critical VHDX (>=400 GiB with >=85% disk, or >=750 GiB) plus runaway Docker backend RSS triggers CRITICAL
+        HostHealthStatus bloatedVhdxAndRss = healthyHostWith(15.0, Boolean.TRUE, 420L * gib, Boolean.FALSE, 5L * gib, 86.0);
         List<TriggeredAssessment> critResult = rule.evaluate(contextWith(bloatedVhdxAndRss));
         assertEquals(1, critResult.size());
         assertEquals(Severity.CRITICAL, critResult.get(0).severity());
@@ -229,6 +245,10 @@ public class HostHealthExtendedScadaTelemetryTest {
         assertTrue(guidance.get().referenceTags().contains("BACKUP-INTEGRITY"));
         assertTrue(guidance.get().referenceTags().contains("WSL-VHDX"));
         assertTrue(guidance.get().referenceTags().contains("CONTAINER-RUNTIME-MEMORY"));
+        assertTrue("Advisor must guide operator to -Mode compact on AC power",
+                guidance.get().recommendedChecks().stream().anyMatch(c -> c.contains("-Mode compact")));
+        assertTrue("Advisor must never recommend enabling unsafe WSL 2 sparse VHDX mode",
+                guidance.get().recommendedChecks().stream().noneMatch(c -> c.toLowerCase(java.util.Locale.ROOT).contains("enable wsl 2 sparse")));
     }
 
     private static HostHealthStatus healthyHostWith(
@@ -237,11 +257,21 @@ public class HostHealthExtendedScadaTelemetryTest {
             Long wslVhdxBytes,
             Boolean wslVhdxSparse,
             Long dockerBackendRssBytes) {
+        return healthyHostWith(inodeUsedPct, backupVerifyPassed, wslVhdxBytes, wslVhdxSparse, dockerBackendRssBytes, 30.0);
+    }
+
+    private static HostHealthStatus healthyHostWith(
+            Double inodeUsedPct,
+            Boolean backupVerifyPassed,
+            Long wslVhdxBytes,
+            Boolean wslVhdxSparse,
+            Long dockerBackendRssBytes,
+            Double diskUsedPct) {
         return new HostHealthStatus(
                 true, true, false, 900L, 15L,
                 "2026-12-09T11:59:45Z", "2026-12-09T12:00:00Z",
                 "windows-wsl2", "NVMe", 5.0, 100.0, 0L, 0L, 38.0, 20.0,
-                null, 4.0, Boolean.TRUE, 30.0, 300_000_000_000L, 1_000_000_000_000L,
+                null, 4.0, Boolean.TRUE, diskUsedPct, 300_000_000_000L, 1_000_000_000_000L,
                 48.0, 0L, 1000, 0L, 0L, 0L, 0.2, Boolean.TRUE, "ok",
                 inodeUsedPct, 100_000L, 1_000_000L, 100L,
                 "2026-12-09T03:00:00Z", backupVerifyPassed,
