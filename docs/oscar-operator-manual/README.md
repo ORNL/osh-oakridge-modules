@@ -22,7 +22,7 @@ All eleven localized manuals cover the full **OSCAR 4.4.6 (Gelato)** operator an
 
 ## Deployment methods
 
-- **Ubuntu Server Bare-Metal Autoinstall USB (preferred / recommended for production):** Dedicated Ubuntu Server 24.04 or 26.04 LTS appliance provisioned from a UEFI Secure-Boot installer USB created with `oscar-4.4.5-autoinstall-usb-creator.zip` (see Section 13 of the localized manuals).
+- **Ubuntu Server Bare-Metal Autoinstall USB (preferred / recommended for production):** Dedicated Ubuntu Server 24.04 or 26.04 LTS appliance provisioned from a UEFI Secure-Boot installer USB created with `oscar-4.4.6-autoinstall-usb-creator.zip` (see Section 13 of the localized manuals).
 - **Ubuntu Server manual Docker install (supported alternative):** Existing Ubuntu Server 24.04 or 26.04 LTS host deployed and managed with `sudo bash oscar.sh`.
 - **Windows 11 + WSL 2 (supported alternative):** Windows 11 host deployed and managed with `.\oscar.bat`.
 
