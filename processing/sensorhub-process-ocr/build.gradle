@@ -9,7 +9,7 @@ dependencies {
     embeddedImpl 'com.microsoft.onnxruntime:onnxruntime:1.32.0'
     compileOnly 'org.bytedeco:ffmpeg-platform:7.1.1-1.5.12'
     testImplementation 'org.bytedeco:ffmpeg-platform:7.1.1-1.5.12'
-    testImplementation 'org.junit.jupiter:junit-jupiter-api:5.14.5'
+    testImplementation 'org.junit.jupiter:junit-jupiter-api:6.1.3'
     testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.14.5'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.14.5'
 }
