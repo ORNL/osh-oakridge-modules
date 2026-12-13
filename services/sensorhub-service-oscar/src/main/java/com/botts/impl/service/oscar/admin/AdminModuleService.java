@@ -72,7 +72,9 @@ public final class AdminModuleService {
 
     private static final Set<String> RETIRED_LEGACY_MODULE_CLASSES = Set.of(
             "org.sensorhub.ui.AdminUIModule",
-            "org.sensorhub.ui.AdminUIConfig"
+            "org.sensorhub.ui.AdminUIConfig",
+            "org.sensorhub.impl.service.video.VideoService",
+            "org.sensorhub.impl.service.video.VideoServiceConfig"
     );
 
     /**
@@ -463,6 +465,11 @@ public final class AdminModuleService {
         String trimmedClass = moduleClass.trim();
         if (RETIRED_LEGACY_MODULE_CLASSES.contains(trimmedClass)) {
             throw new ForbiddenModuleOperationException("Legacy module class is no longer supported: " + trimmedClass);
+        }
+        if (isBlockedFromGenericCreate(null, trimmedClass, trimmedClass)) {
+            throw new ForbiddenModuleOperationException(
+                    "Module type cannot be created via generic Add Module (managed by OSCAR architecture): "
+                            + trimmedClass);
         }
 
         ModuleRegistry registry = requireRegistry();

@@ -260,6 +260,37 @@ public class AdminExportAndDiagramValidationTest {
         assertEquals("Expected HTTP 429 once per-minute export rate limit is exceeded", 429, throttledStatus);
     }
 
+    @Test
+    public void createModuleRejectsUninstalledH2AndRetiredClassesWithForbidden() {
+        ModuleRegistry emptyRegistry = new ModuleRegistry(null, null) {
+            @Override
+            public Collection<org.sensorhub.api.module.IModuleProvider> getInstalledModuleTypes() {
+                return List.of();
+            }
+        };
+        ISensorHub hub = (ISensorHub) Proxy.newProxyInstance(
+                ISensorHub.class.getClassLoader(),
+                new Class<?>[]{ISensorHub.class},
+                (proxy, method, args) -> "getModuleRegistry".equals(method.getName()) ? emptyRegistry : null);
+        AdminModuleService moduleService = new AdminModuleService(
+                hub, LoggerFactory.getLogger(AdminExportAndDiagramValidationTest.class));
+
+        for (String blockedClass : List.of(
+                "org.sensorhub.impl.datastore.h2.MVObsSystemDatabase",
+                "org.sensorhub.ui.AdminUIModule",
+                "com.botts.impl.process.occupancy.OccupancyProcessModule",
+                "org.sensorhub.impl.service.video.VideoService")) {
+            try {
+                moduleService.createModule(blockedClass, "blocked", null, false, java.util.Locale.ENGLISH);
+                fail("Expected ForbiddenModuleOperationException for " + blockedClass);
+            } catch (AdminModuleService.ForbiddenModuleOperationException expected) {
+                // Expected HTTP 403 even when the JAR is no longer on the runtime classpath
+            } catch (Exception e) {
+                fail("Expected ForbiddenModuleOperationException for " + blockedClass + " but got " + e);
+            }
+        }
+    }
+
     private static int invokeExportGet(OscarAdminServlet servlet) throws Exception {
         Principal adminPrincipal = () -> "admin";
         HttpServletRequest req = (HttpServletRequest) Proxy.newProxyInstance(
