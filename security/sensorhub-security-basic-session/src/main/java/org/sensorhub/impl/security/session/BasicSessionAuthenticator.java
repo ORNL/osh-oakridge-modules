@@ -69,6 +69,8 @@ import org.sensorhub.impl.security.session.OscarIdentityStore.PasskeyRecord;
 import org.sensorhub.impl.security.session.OscarIdentityStore.PendingChallenge;
 import org.sensorhub.impl.security.session.OscarIdentityStore.PersistedSession;
 import org.sensorhub.impl.security.session.OscarIdentityStore.UserProfileRecord;
+import org.sensorhub.api.security.IPermission;
+import org.sensorhub.impl.security.PermissionRequest;
 import org.slf4j.Logger;
 
 /**
@@ -370,6 +372,14 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
 
                 if (sessionSubpath != null) {
                     handleSessionApi(request, response, activeSession, sessionSubpath);
+                    return Authentication.SEND_CONTINUE;
+                }
+
+                // A signed-in account that may not open the web app (for example a phone's
+                // mobile-ingest upload account) would otherwise get a bare 403 from the root file
+                // server on every page, with no way to sign out or switch users.
+                if (isBlockedFromWebApp(request, username)) {
+                    renderNoWebAccess(request, response, username);
                     return Authentication.SEND_CONTINUE;
                 }
 
@@ -2208,6 +2218,94 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             throw new IllegalArgumentException("External SSO console URL must use https:// without embedded credentials");
         }
         return parsed.toASCIIString();
+    }
+
+    // -------------------------------------------------------------------------
+    // No web access page (signed in, but the account may not open the viewer)
+    // -------------------------------------------------------------------------
+
+    /** Module type alias of the root file server that serves the OSCAR viewer. */
+    static final String FILESERVER_PERMISSION_PREFIX = "fileserver[";
+
+    /** title, body (with %s for the user), sign-out button; per login language. */
+    private static final Map<String, String[]> NO_WEB_ACCESS_COPY = Map.ofEntries(
+            Map.entry("en", new String[] {"No web access for this account", "You are signed in as %s, but this account cannot open the OSCAR web app. Sign out to sign in as a different user.", "Sign out and switch user"}),
+            Map.entry("es", new String[] {"Sin acceso web para esta cuenta", "Ha iniciado sesi\u00f3n como %s, pero esta cuenta no puede abrir la aplicaci\u00f3n web de OSCAR. Cierre la sesi\u00f3n para entrar con otro usuario.", "Cerrar sesi\u00f3n y cambiar de usuario"}),
+            Map.entry("fr", new String[] {"Pas d\u2019acc\u00e8s web pour ce compte", "Vous \u00eates connect\u00e9 en tant que %s, mais ce compte ne peut pas ouvrir l\u2019application web OSCAR. D\u00e9connectez-vous pour vous connecter avec un autre utilisateur.", "Se d\u00e9connecter et changer d\u2019utilisateur"}),
+            Map.entry("el", new String[] {"\u03a7\u03c9\u03c1\u03af\u03c2 \u03c0\u03c1\u03cc\u03c3\u03b2\u03b1\u03c3\u03b7 web \u03b3\u03b9\u03b1 \u03b1\u03c5\u03c4\u03cc\u03bd \u03c4\u03bf\u03bd \u03bb\u03bf\u03b3\u03b1\u03c1\u03b9\u03b1\u03c3\u03bc\u03cc", "\u0388\u03c7\u03b5\u03c4\u03b5 \u03c3\u03c5\u03bd\u03b4\u03b5\u03b8\u03b5\u03af \u03c9\u03c2 %s, \u03b1\u03bb\u03bb\u03ac \u03b1\u03c5\u03c4\u03cc\u03c2 \u03bf \u03bb\u03bf\u03b3\u03b1\u03c1\u03b9\u03b1\u03c3\u03bc\u03cc\u03c2 \u03b4\u03b5\u03bd \u03bc\u03c0\u03bf\u03c1\u03b5\u03af \u03bd\u03b1 \u03b1\u03bd\u03bf\u03af\u03be\u03b5\u03b9 \u03c4\u03b7\u03bd \u03b5\u03c6\u03b1\u03c1\u03bc\u03bf\u03b3\u03ae web \u03c4\u03bf\u03c5 OSCAR. \u0391\u03c0\u03bf\u03c3\u03c5\u03bd\u03b4\u03b5\u03b8\u03b5\u03af\u03c4\u03b5 \u03b3\u03b9\u03b1 \u03bd\u03b1 \u03c3\u03c5\u03bd\u03b4\u03b5\u03b8\u03b5\u03af\u03c4\u03b5 \u03bc\u03b5 \u03ac\u03bb\u03bb\u03bf\u03bd \u03c7\u03c1\u03ae\u03c3\u03c4\u03b7.", "\u0391\u03c0\u03bf\u03c3\u03cd\u03bd\u03b4\u03b5\u03c3\u03b7 \u03ba\u03b1\u03b9 \u03b1\u03bb\u03bb\u03b1\u03b3\u03ae \u03c7\u03c1\u03ae\u03c3\u03c4\u03b7"}),
+            Map.entry("zh", new String[] {"\u6b64\u5e10\u6237\u65e0\u7f51\u9875\u8bbf\u95ee\u6743\u9650", "\u60a8\u5df2\u4ee5 %s \u8eab\u4efd\u767b\u5f55\uff0c\u4f46\u6b64\u5e10\u6237\u65e0\u6cd5\u6253\u5f00 OSCAR \u7f51\u9875\u5e94\u7528\u3002\u8bf7\u9000\u51fa\u767b\u5f55\uff0c\u518d\u4ee5\u5176\u4ed6\u7528\u6237\u8eab\u4efd\u767b\u5f55\u3002", "\u9000\u51fa\u5e76\u5207\u6362\u7528\u6237"}),
+            Map.entry("hi", new String[] {"\u0907\u0938 \u0916\u093e\u0924\u0947 \u0915\u0947 \u0932\u093f\u090f \u0935\u0947\u092c \u092a\u0939\u0941\u0901\u091a \u0928\u0939\u0940\u0902 \u0939\u0948", "\u0906\u092a %s \u0915\u0947 \u0930\u0942\u092a \u092e\u0947\u0902 \u0938\u093e\u0907\u0928 \u0907\u0928 \u0939\u0948\u0902, \u0932\u0947\u0915\u093f\u0928 \u092f\u0939 \u0916\u093e\u0924\u093e OSCAR \u0935\u0947\u092c \u0910\u092a \u0928\u0939\u0940\u0902 \u0916\u094b\u0932 \u0938\u0915\u0924\u093e\u0964 \u0915\u093f\u0938\u0940 \u0905\u0928\u094d\u092f \u0909\u092a\u092f\u094b\u0917\u0915\u0930\u094d\u0924\u093e \u0915\u0947 \u0930\u0942\u092a \u092e\u0947\u0902 \u0938\u093e\u0907\u0928 \u0907\u0928 \u0915\u0930\u0928\u0947 \u0915\u0947 \u0932\u093f\u090f \u0938\u093e\u0907\u0928 \u0906\u0909\u091f \u0915\u0930\u0947\u0902\u0964", "\u0938\u093e\u0907\u0928 \u0906\u0909\u091f \u0915\u0930\u0947\u0902 \u0914\u0930 \u0909\u092a\u092f\u094b\u0917\u0915\u0930\u094d\u0924\u093e \u092c\u0926\u0932\u0947\u0902"}),
+            Map.entry("ar", new String[] {"\u0644\u0627 \u064a\u0648\u062c\u062f \u0648\u0635\u0648\u0644 \u0639\u0628\u0631 \u0627\u0644\u0648\u064a\u0628 \u0644\u0647\u0630\u0627 \u0627\u0644\u062d\u0633\u0627\u0628", "\u0644\u0642\u062f \u0633\u062c\u0651\u0644\u062a \u0627\u0644\u062f\u062e\u0648\u0644 \u0628\u0627\u0633\u0645 %s\u060c \u0644\u0643\u0646 \u0647\u0630\u0627 \u0627\u0644\u062d\u0633\u0627\u0628 \u0644\u0627 \u064a\u0645\u0643\u0646\u0647 \u0641\u062a\u062d \u062a\u0637\u0628\u064a\u0642 \u0627\u0644\u0648\u064a\u0628 OSCAR. \u0633\u062c\u0651\u0644 \u0627\u0644\u062e\u0631\u0648\u062c \u0644\u062a\u0633\u062c\u064a\u0644 \u0627\u0644\u062f\u062e\u0648\u0644 \u0628\u0645\u0633\u062a\u062e\u062f\u0645 \u0622\u062e\u0631.", "\u062a\u0633\u062c\u064a\u0644 \u0627\u0644\u062e\u0631\u0648\u062c \u0648\u062a\u0628\u062f\u064a\u0644 \u0627\u0644\u0645\u0633\u062a\u062e\u062f\u0645"}),
+            Map.entry("bn", new String[] {"\u098f\u0987 \u0985\u09cd\u09af\u09be\u0995\u09be\u0989\u09a8\u09cd\u099f\u09c7\u09b0 \u0993\u09af\u09bc\u09c7\u09ac \u0985\u09cd\u09af\u09be\u0995\u09cd\u09b8\u09c7\u09b8 \u09a8\u09c7\u0987", "\u0986\u09aa\u09a8\u09bf %s \u09b9\u09bf\u09b8\u09c7\u09ac\u09c7 \u09b8\u09be\u0987\u09a8 \u0987\u09a8 \u0995\u09b0\u09c7\u099b\u09c7\u09a8, \u0995\u09bf\u09a8\u09cd\u09a4\u09c1 \u098f\u0987 \u0985\u09cd\u09af\u09be\u0995\u09be\u0989\u09a8\u09cd\u099f\u099f\u09bf OSCAR \u0993\u09af\u09bc\u09c7\u09ac \u0985\u09cd\u09af\u09be\u09aa \u0996\u09c1\u09b2\u09a4\u09c7 \u09aa\u09be\u09b0\u09c7 \u09a8\u09be\u0964 \u0985\u09a8\u09cd\u09af \u09ac\u09cd\u09af\u09ac\u09b9\u09be\u09b0\u0995\u09be\u09b0\u09c0 \u09b9\u09bf\u09b8\u09c7\u09ac\u09c7 \u09b8\u09be\u0987\u09a8 \u0987\u09a8 \u0995\u09b0\u09a4\u09c7 \u09b8\u09be\u0987\u09a8 \u0986\u0989\u099f \u0995\u09b0\u09c1\u09a8\u0964", "\u09b8\u09be\u0987\u09a8 \u0986\u0989\u099f \u0995\u09b0\u09c7 \u09ac\u09cd\u09af\u09ac\u09b9\u09be\u09b0\u0995\u09be\u09b0\u09c0 \u09ac\u09a6\u09b2\u09be\u09a8"}),
+            Map.entry("pt", new String[] {"Sem acesso web para esta conta", "Voc\u00ea entrou como %s, mas esta conta n\u00e3o pode abrir o aplicativo web do OSCAR. Saia para entrar com outro usu\u00e1rio.", "Sair e trocar de usu\u00e1rio"}),
+            Map.entry("ru", new String[] {"\u041d\u0435\u0442 \u0432\u0435\u0431-\u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u0434\u043b\u044f \u044d\u0442\u043e\u0439 \u0443\u0447\u0451\u0442\u043d\u043e\u0439 \u0437\u0430\u043f\u0438\u0441\u0438", "\u0412\u044b \u0432\u043e\u0448\u043b\u0438 \u043a\u0430\u043a %s, \u043d\u043e \u044d\u0442\u0430 \u0443\u0447\u0451\u0442\u043d\u0430\u044f \u0437\u0430\u043f\u0438\u0441\u044c \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u0432\u0435\u0431-\u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435 OSCAR. \u0412\u044b\u0439\u0434\u0438\u0442\u0435, \u0447\u0442\u043e\u0431\u044b \u0432\u043e\u0439\u0442\u0438 \u043f\u043e\u0434 \u0434\u0440\u0443\u0433\u0438\u043c \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u0435\u043c.", "\u0412\u044b\u0439\u0442\u0438 \u0438 \u0441\u043c\u0435\u043d\u0438\u0442\u044c \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044f"}),
+            Map.entry("ur", new String[] {"\u0627\u0633 \u0627\u06a9\u0627\u0624\u0646\u0679 \u06a9\u06d2 \u0644\u06cc\u06d2 \u0648\u06cc\u0628 \u0631\u0633\u0627\u0626\u06cc \u0646\u06c1\u06cc\u06ba \u06c1\u06d2", "\u0622\u067e %s \u06a9\u06d2 \u0637\u0648\u0631 \u067e\u0631 \u0633\u0627\u0626\u0646 \u0627\u0646 \u06c1\u06cc\u06ba\u060c \u0644\u06cc\u06a9\u0646 \u06cc\u06c1 \u0627\u06a9\u0627\u0624\u0646\u0679 OSCAR \u0648\u06cc\u0628 \u0627\u06cc\u067e \u0646\u06c1\u06cc\u06ba \u06a9\u06be\u0648\u0644 \u0633\u06a9\u062a\u0627\u06d4 \u06a9\u0633\u06cc \u062f\u0648\u0633\u0631\u06d2 \u0635\u0627\u0631\u0641 \u06a9\u06d2 \u0637\u0648\u0631 \u067e\u0631 \u0633\u0627\u0626\u0646 \u0627\u0646 \u06a9\u0631\u0646\u06d2 \u06a9\u06d2 \u0644\u06cc\u06d2 \u0633\u0627\u0626\u0646 \u0622\u0624\u0679 \u06a9\u0631\u06cc\u06ba\u06d4", "\u0633\u0627\u0626\u0646 \u0622\u0624\u0679 \u06a9\u0631\u06cc\u06ba \u0627\u0648\u0631 \u0635\u0627\u0631\u0641 \u062a\u0628\u062f\u06cc\u0644 \u06a9\u0631\u06cc\u06ba"})
+    );
+
+    /**
+     * True when this is a browser page load of the viewer (outside {@code /sensorhub}) by a user
+     * whom the root file server would refuse, because no role of theirs grants any
+     * {@code fileserver[...]} permission. Requests under {@code /sensorhub}, API calls and
+     * nodes without access control or without a file server are left alone.
+     */
+    boolean isBlockedFromWebApp(HttpServletRequest request, String username) {
+        if (securityManager == null || !securityManager.isAccessControlEnabled())
+            return false;
+        if (!"GET".equalsIgnoreCase(request.getMethod()) || !acceptsHtml(request))
+            return false;
+        String uri = request.getRequestURI();
+        if (uri == null || uri.equals("/sensorhub") || uri.startsWith("/sensorhub/"))
+            return false;
+        String ctx = request.getContextPath();
+        if (ctx != null && !ctx.isEmpty() && !"/".equals(ctx))
+            return false;
+
+        IUserInfo user = securityManager.getUserInfo(username);
+        if (user == null)
+            return false;
+        java.util.Collection<IPermission> modulePerms = securityManager.getAllModulePermissions();
+        if (modulePerms == null)
+            return false;
+        boolean anyFileServer = false;
+        for (IPermission perm : modulePerms) {
+            if (perm == null || perm.getName() == null || !perm.getName().startsWith(FILESERVER_PERMISSION_PREFIX))
+                continue;
+            anyFileServer = true;
+            try {
+                if (securityManager.isAuthorized(user, new PermissionRequest(perm)))
+                    return false;
+            } catch (RuntimeException e) {
+                log.debug("Cannot check web app access for {}: {}", username, e.getMessage());
+                return false;
+            }
+        }
+        return anyFileServer;
+    }
+
+    private void renderNoWebAccess(HttpServletRequest request, HttpServletResponse response, String username)
+            throws IOException {
+        String lang = resolveLoginLanguage(request);
+        String[] copy = NO_WEB_ACCESS_COPY.getOrDefault(lang, NO_WEB_ACCESS_COPY.get("en"));
+        String body = escapeHtml(copy[1]).replace("%s", "<strong>" + escapeHtml(username) + "</strong>");
+        String dirAttr = isRtlLanguage(lang) ? " dir=\"rtl\"" : "";
+        String page = "<!doctype html><html lang=\"" + escapeHtml(lang) + "\"" + dirAttr + "><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<title>" + escapeHtml(copy[0]) + "</title><style>"
+                + "body{font:16px system-ui,-apple-system,sans-serif;background:#f4f6f8;color:#0f172a;"
+                + "display:grid;place-items:center;min-height:100vh;margin:0}"
+                + "main{background:#fff;padding:2rem;border-radius:.65rem;box-shadow:0 6px 24px #0f172a18;"
+                + "width:min(25rem,calc(100% - 2.5rem))}"
+                + "h1{margin:0 0 .75rem;font-size:1.4rem}p{margin:0 0 1.25rem;color:#334155;line-height:1.45}"
+                + "a.btn{display:block;padding:.7rem;background:#0f4c81;color:#fff;border-radius:.4rem;"
+                + "font-weight:600;text-align:center;text-decoration:none}a.btn:hover{background:#0c3b66}"
+                + "</style></head><body><main><h1>" + escapeHtml(copy[0]) + "</h1>"
+                + "<p>" + body + "</p>"
+                + "<a class=\"btn\" href=\"" + LOGOUT_PATH + "\">" + escapeHtml(copy[2]) + "</a>"
+                + "</main></body></html>";
+        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        response.setHeader("Cache-Control", "no-store");
+        response.setContentType("text/html; charset=UTF-8");
+        response.getOutputStream().write(page.getBytes(StandardCharsets.UTF_8));
     }
 
     // -------------------------------------------------------------------------

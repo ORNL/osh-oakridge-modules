@@ -1364,17 +1364,30 @@ public final class OscarIdentityStore {
                 realm.getConfiguration().users.add(userCfg);
             }
         } else {
-            userCfg = new UserConfig();
-            userCfg.userID = userId;
+            IUserRegistry existingRegistry = safeUserRegistry();
+            IUserInfo existing = existingRegistry != null ? existingRegistry.get(userId) : null;
+            if (existing instanceof UserConfig existingCfg) {
+                userCfg = existingCfg;
+            } else {
+                userCfg = new UserConfig();
+                userCfg.userID = userId;
+            }
         }
 
         userCfg.name = displayName;
         userCfg.password = encodedPassword;
-        userCfg.roles.clear();
-        userCfg.roles.add(role);
-        userCfg.allow.clear();
-        userCfg.deny.clear();
-        applyRoleFallbackPermissions(userCfg, role);
+        if (isBuiltInRole(role)) {
+            userCfg.roles.clear();
+            userCfg.roles.add(role);
+            userCfg.allow.clear();
+            userCfg.deny.clear();
+            applyRoleFallbackPermissions(userCfg, role);
+        } else if (!userCfg.roles.contains(role)) {
+            // A custom realm role (for example a role limited to one bucket) carries its own
+            // narrow permissions. Never widen it to the viewer fallback: keep its roles, allow
+            // and deny lists exactly as configured.
+            userCfg.roles.add(role);
+        }
         if (moduleReg != null) {
             userCfg.refreshPermissionLists(moduleReg);
         }
@@ -1383,6 +1396,10 @@ public final class OscarIdentityStore {
         if (registry != null) {
             registry.put(userId, userCfg);
         }
+    }
+
+    private static boolean isBuiltInRole(String role) {
+        return ROLE_ADMIN.equals(role) || ROLE_OPERATOR.equals(role) || ROLE_VIEWER.equals(role);
     }
 
     private static void applyRoleFallbackPermissions(UserConfig userCfg, String role) {
