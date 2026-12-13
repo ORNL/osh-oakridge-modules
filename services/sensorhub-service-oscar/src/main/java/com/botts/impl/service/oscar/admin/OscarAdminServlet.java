@@ -24,6 +24,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -54,6 +56,9 @@ public final class OscarAdminServlet extends HttpServlet {
     public static final String PUBLIC_SERVLET_PREFIX = "/sensorhub/oscar/admin";
 
     private static final int MAX_ADMIN_JSON_BYTES = 2 * 1024 * 1024;
+    static final int SPREADSHEET_EXPORT_MAX_REQUESTS_PER_MINUTE = 20;
+    private static final long SPREADSHEET_EXPORT_WINDOW_MILLIS = 60_000L;
+    private static final int MAX_EXPORT_RATE_TRACKERS = 1_024;
     private static final DateTimeFormatter FILE_TS =
             DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
 
@@ -62,9 +67,16 @@ public final class OscarAdminServlet extends HttpServlet {
     private final AdminLaneAndServiceFacade facade;
     private final SiteReferenceCollector siteReferenceCollector;
     private final Logger logger;
+    private final Clock clock;
+    private final Map<String, Deque<Long>> spreadsheetExportTimestamps = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Deque<Long>> eldest) {
+            return size() > MAX_EXPORT_RATE_TRACKERS;
+        }
+    };
 
     public OscarAdminServlet(ISensorHub hub, Logger logger) {
-        this(hub, new AdminModuleService(hub, logger), new SiteReferenceCollector(), logger);
+        this(hub, new AdminModuleService(hub, logger), new SiteReferenceCollector(), logger, Clock.systemUTC());
     }
 
     public OscarAdminServlet(
@@ -73,11 +85,41 @@ public final class OscarAdminServlet extends HttpServlet {
             SiteReferenceCollector siteReferenceCollector,
             Logger logger
     ) {
+        this(hub, moduleService, siteReferenceCollector, logger, Clock.systemUTC());
+    }
+
+    OscarAdminServlet(
+            ISensorHub hub,
+            AdminModuleService moduleService,
+            SiteReferenceCollector siteReferenceCollector,
+            Logger logger,
+            Clock clock
+    ) {
         this.hub = Objects.requireNonNull(hub, "hub");
         this.moduleService = Objects.requireNonNull(moduleService, "moduleService");
         this.facade = new AdminLaneAndServiceFacade(hub, moduleService, logger);
         this.siteReferenceCollector = Objects.requireNonNull(siteReferenceCollector, "siteReferenceCollector");
         this.logger = logger;
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    private boolean allowSpreadsheetExport(HttpServletRequest req) {
+        String key = req.getRemoteUser() != null && !req.getRemoteUser().isBlank()
+                ? "user:" + req.getRemoteUser()
+                : "ip:" + (req.getRemoteAddr() != null ? req.getRemoteAddr() : "unknown");
+        long now = clock.millis();
+        long cutoff = now - SPREADSHEET_EXPORT_WINDOW_MILLIS;
+        synchronized (spreadsheetExportTimestamps) {
+            Deque<Long> window = spreadsheetExportTimestamps.computeIfAbsent(key, k -> new ArrayDeque<>());
+            while (!window.isEmpty() && window.peekFirst() <= cutoff) {
+                window.pollFirst();
+            }
+            if (window.size() >= SPREADSHEET_EXPORT_MAX_REQUESTS_PER_MINUTE) {
+                return false;
+            }
+            window.addLast(now);
+            return true;
+        }
     }
 
     @Override
@@ -127,6 +169,11 @@ public final class OscarAdminServlet extends HttpServlet {
                 return;
             }
             if ("/spreadsheet/export".equals(sub)) {
+                if (!allowSpreadsheetExport(req)) {
+                    resp.setHeader("Retry-After", "60");
+                    sendJsonError(resp, 429, "Spreadsheet export rate limit exceeded; try again shortly");
+                    return;
+                }
                 byte[] csv = facade.exportSpreadsheetCsv();
                 applySecurityHeaders(resp);
                 resp.setStatus(HttpServletResponse.SC_OK);

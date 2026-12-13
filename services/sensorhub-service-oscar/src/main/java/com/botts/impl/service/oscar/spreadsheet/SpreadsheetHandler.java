@@ -93,7 +93,28 @@ public class SpreadsheetHandler implements IFileHandler {
 
     @Override
     public boolean isValidFileType(String fileName, String mimeType) {
-        return fileName.endsWith(".csv") || mimeType.contains("csv");
+        if (fileName == null || fileName.isBlank()) {
+            return false;
+        }
+        String trimmed = fileName.trim();
+        if (trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..")) {
+            return false;
+        }
+        if (!trimmed.toLowerCase(java.util.Locale.ROOT).endsWith(".csv")) {
+            return false;
+        }
+        if (mimeType == null || mimeType.isBlank()) {
+            return true;
+        }
+        String lowerMime = mimeType.trim().toLowerCase(java.util.Locale.ROOT);
+        int semi = lowerMime.indexOf(';');
+        if (semi >= 0) {
+            lowerMime = lowerMime.substring(0, semi).trim();
+        }
+        return "text/csv".equals(lowerMime)
+                || "application/csv".equals(lowerMime)
+                || "application/vnd.ms-excel".equals(lowerMime)
+                || "text/plain".equals(lowerMime);
     }
 
     public InputStream getDownloadStream() {
@@ -104,20 +125,10 @@ public class SpreadsheetHandler implements IFileHandler {
         var laneConfigs = lanes.stream().map(LaneSystem::getConfiguration).toList();
         if (laneConfigs.isEmpty())
             return null;
-        try {
-            syncRetentionPolicyFromModules();
-            // Serialize current config to spreadsheet
-            var serialized = parser.serialize(laneConfigs);
-
-            // Save spreadsheet just in case file gets lost
-            store.putObject(SPREADSHEET_BUCKET, CONFIG_KEY,
-                    new ByteArrayInputStream(serialized.getBytes(StandardCharsets.UTF_8)),
-                    Collections.emptyMap());
-            return store.getObject(SPREADSHEET_BUCKET, CONFIG_KEY);
-        } catch (DataStoreException e) {
-            logger.error("Unable to save and serve spreadsheet");
-            return null;
-        }
+        syncRetentionPolicyFromModules();
+        // Serialize current config to CSV strictly in memory without mutating bucket state on read
+        var serialized = parser.serialize(laneConfigs);
+        return new ByteArrayInputStream(serialized.getBytes(StandardCharsets.UTF_8));
     }
 
     private void handleCSV(String csvData) throws IOException, SensorHubException {
