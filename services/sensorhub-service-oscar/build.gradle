@@ -35,7 +35,6 @@ dependencies {
     testImplementation(project(':sensorhub-zwave-comms')) { transitive = false }
     testImplementation project(':sensorhub-security-basic-session')
     testImplementation project(':sensorhub-service-dailyfile-journal')
-    testImplementation project(':sensorhub-process-occupancy')
     testImplementation project(':sensorhub-process-rs350-occupancy')
     testImplementation project(':sensorhub-process-d5-occupancy')
 }

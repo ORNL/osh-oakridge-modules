@@ -540,8 +540,8 @@ public final class AdminLaneAndServiceFacade {
         if (!handler.isValidFileType(safeName, "")) {
             throw new IllegalArgumentException("Only .png, .jpg, and .jpeg site diagram images are supported");
         }
-        if (!hasValidImageMagicBytes(imageBytes)) {
-            throw new IllegalArgumentException("Uploaded file is not a valid PNG or JPEG image");
+        if (!hasMatchingImageMagicBytes(safeName, imageBytes)) {
+            throw new IllegalArgumentException("Uploaded file content does not match its PNG or JPEG filename extension");
         }
 
         OSCARServiceConfig cfg = oscar.getConfiguration();
@@ -893,8 +893,8 @@ public final class AdminLaneAndServiceFacade {
         return diffs;
     }
 
-    private static boolean hasValidImageMagicBytes(byte[] bytes) {
-        if (bytes.length < 8) {
+    private static boolean hasMatchingImageMagicBytes(String filename, byte[] bytes) {
+        if (bytes == null || bytes.length < 8 || filename == null) {
             return false;
         }
         // PNG signature: 89 50 4E 47 0D 0A 1A 0A
@@ -910,7 +910,14 @@ public final class AdminLaneAndServiceFacade {
         boolean isJpeg = (bytes[0] & 0xFF) == 0xFF
                 && (bytes[1] & 0xFF) == 0xD8
                 && (bytes[2] & 0xFF) == 0xFF;
-        return isPng || isJpeg;
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".png")) {
+            return isPng;
+        }
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+            return isJpeg;
+        }
+        return false;
     }
 
     private static String sanitizeFilename(String raw, String fallback) {
