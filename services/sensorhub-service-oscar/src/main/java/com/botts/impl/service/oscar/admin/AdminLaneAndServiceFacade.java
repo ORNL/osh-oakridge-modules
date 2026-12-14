@@ -805,12 +805,11 @@ public final class AdminLaneAndServiceFacade {
                             "Mobile Detector supports RS-350, Kromek D5 or OSCAR-MIKE phone detectors only");
                 }
                 // A phone dials in, so drop the inherited endpoint fields it does not use.
-                try {
-                    MobileDetectorSystem.unusedDetectorFields(Class.forName(cls))
-                            .forEach(detEl.getAsJsonObject()::remove);
-                } catch (ClassNotFoundException ignored) {
-                    // isSupportedDetectorConfig already matched a loaded class
-                }
+                MobileDetectorSystem.SUPPORTED_DETECTOR_CONFIGS.stream()
+                        .filter(c -> c.getName().equals(cls))
+                        .findFirst()
+                        .ifPresent(c -> MobileDetectorSystem.unusedDetectorFields(c)
+                                .forEach(detEl.getAsJsonObject()::remove));
             }
         }
     }

@@ -323,6 +323,9 @@ public final class OscarIdentityStore {
             op.deny.add("bucketservice[*]/put/spreadsheets");
             op.deny.add("bucketservice[*]/create/spreadsheets");
             op.deny.add("bucketservice[*]/delete/spreadsheets");
+            op.deny.add("bucketservice[*]/put/mobile");
+            op.deny.add("bucketservice[*]/create/mobile");
+            op.deny.add("bucketservice[*]/delete/mobile");
             cfg.roles.add(op);
             changed = true;
         } else {
@@ -333,7 +336,10 @@ public final class OscarIdentityStore {
                     "bucketservice[*]/put/sitemap",
                     "bucketservice[*]/create/sitemap",
                     "bucketservice[*]/get/spreadsheets",
-                    "bucketservice[*]/list/spreadsheets");
+                    "bucketservice[*]/list/spreadsheets",
+                    "bucketservice[*]/put/mobile",
+                    "bucketservice[*]/create/mobile",
+                    "bucketservice[*]/delete/mobile");
         }
 
         RoleConfig viewer = findRole(cfg, ROLE_VIEWER);
@@ -363,6 +369,17 @@ public final class OscarIdentityStore {
             changed |= ensureRoleDenies(viewer,
                     "bucketservice[*]/get/spreadsheets",
                     "bucketservice[*]/list/spreadsheets");
+        }
+
+        if (findRole(cfg, ROLE_MOBILE_INGEST) == null) {
+            RoleConfig mobile = new RoleConfig();
+            mobile.roleID = ROLE_MOBILE_INGEST;
+            mobile.name = "Mobile Ingest (Phone Upload)";
+            mobile.description = "OSCAR-MIKE phones: post live readings and alarm events to the mobile bucket, nothing else";
+            mobile.allow.add("bucketservice[*]/create/mobile");
+            mobile.allow.add("bucketservice[*]/get/mobile");
+            cfg.roles.add(mobile);
+            changed = true;
         }
 
         if (changed) {
@@ -1159,7 +1176,8 @@ public final class OscarIdentityStore {
             throw new IllegalArgumentException("User not found: " + targetUsername);
 
         UserProfileRecord profile = ensureProfile(targetUsername);
-        String newRole = role != null ? normalizeLocalAccountRole(role) : getPrimaryRole(targetUsername);
+        String previousRole = getPrimaryRole(targetUsername);
+        String newRole = role != null ? normalizeLocalAccountRole(role) : previousRole;
         boolean newEnabled = enabled != null ? enabled : profile.enabled;
 
         if (!newEnabled && targetUsername.equals(actorUsername))
@@ -1200,8 +1218,16 @@ public final class OscarIdentityStore {
                     ? new ArrayList<>()
                     : sanitizeAllowedViews(allowedViews);
         }
-        if (isPhoneUploadRole(newRole))
+        if (isPhoneUploadRole(newRole)) {
             profile.mustChangePassword = false;
+            if (profile.passkeys != null && !profile.passkeys.isEmpty()) {
+                profile.passkeys.clear();
+            }
+            revokeEnrollmentInvitesForUser(targetUsername);
+            if (!isPhoneUploadRole(previousRole)) {
+                revokeSessionsForUser(targetUsername, null);
+            }
+        }
         if (!newEnabled) {
             revokeEnrollmentInvitesForUser(targetUsername);
             revokeSessionsForUser(targetUsername, null);
@@ -1345,6 +1371,8 @@ public final class OscarIdentityStore {
                                                String keepSessionRawToken) {
         if (isFederationServiceUser(username))
             throw new SecurityException("Federation service accounts cannot change passwords");
+        if (isPhoneUploadRole(getPrimaryRole(username)))
+            throw new SecurityException("Self-service password changes are disabled for mobile-ingest phone upload accounts");
         IUserInfo existing = securityManager.getUserInfo(username);
         if (existing == null)
             throw new IllegalArgumentException("User not found");
@@ -1379,6 +1407,8 @@ public final class OscarIdentityStore {
                                                           String keepSessionRawToken) {
         if (isFederationServiceUser(username))
             throw new SecurityException("Federation service accounts cannot change passwords");
+        if (isPhoneUploadRole(getPrimaryRole(username)))
+            throw new SecurityException("Self-service password changes are disabled for mobile-ingest phone upload accounts");
         IUserInfo existing = securityManager.getUserInfo(username);
         if (existing == null)
             throw new IllegalArgumentException("User not found");
@@ -1542,6 +1572,9 @@ public final class OscarIdentityStore {
             userCfg.deny.add("bucketservice[*]/put/spreadsheets");
             userCfg.deny.add("bucketservice[*]/create/spreadsheets");
             userCfg.deny.add("bucketservice[*]/delete/spreadsheets");
+            userCfg.deny.add("bucketservice[*]/put/mobile");
+            userCfg.deny.add("bucketservice[*]/create/mobile");
+            userCfg.deny.add("bucketservice[*]/delete/mobile");
         } else {
             userCfg.allow.add("fileserver[*]");
             userCfg.allow.add("csapi[*]/get");
@@ -1609,6 +1642,8 @@ public final class OscarIdentityStore {
                                                       WebAuthnCodec.VerifiedRegistration verified,
                                                       String customName,
                                                       List<String> transports) {
+        if (isPhoneUploadRole(getPrimaryRole(username)))
+            throw new SecurityException("Passkeys are not supported for mobile-ingest phone upload accounts");
         if (findPasskeyByCredentialId(verified.credentialId) != null)
             throw new IllegalArgumentException("This passkey credential is already registered");
 
@@ -1876,6 +1911,8 @@ public final class OscarIdentityStore {
                                                                      String createdBy) {
         if (!isUserActive(username) || username.startsWith(FED_SERVICE_USER_PREFIX))
             throw new IllegalArgumentException("Active user not found: " + username);
+        if (isPhoneUploadRole(getPrimaryRole(username)))
+            throw new IllegalArgumentException("Enrollment invites are not supported for mobile-ingest phone upload accounts");
         IssuedEnrollmentInvite issued = mintEnrollmentInviteUnsaved(username, expiresInHours, createdBy);
         saveToDisk();
         return issued;

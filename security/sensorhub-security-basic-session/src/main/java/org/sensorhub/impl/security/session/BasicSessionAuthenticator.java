@@ -1567,6 +1567,16 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         }
 
         try {
+            // Headless phone upload accounts are managed strictly by administrators;
+            // block self-service password rotation and passkey registration so a stolen
+            // phone credential cannot persist access across an admin password reset.
+            if (subpath.startsWith("/account/")
+                    && OscarIdentityStore.isPhoneUploadRole(identityStore.getPrimaryRole(username))) {
+                sendJsonError(response, HttpServletResponse.SC_FORBIDDEN,
+                        "Self-service account credential changes are disabled for mobile-ingest phone accounts.");
+                return;
+            }
+
             // Self-service password change
             if ("/account/password".equals(subpath) && "POST".equalsIgnoreCase(method)) {
                 JsonObject body = parseJsonBody(request);
@@ -1731,15 +1741,18 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
 
             CreatedOrResetUserResult created = identityStore.createUser(
                     newUsername, displayName, role, allowedViews, password, mustChange);
-            IssuedEnrollmentInvite invite = identityStore.issueEnrollmentInvite(
-                    created.profile().userId, inviteHours, adminUsername);
+            IssuedEnrollmentInvite invite = OscarIdentityStore.isPhoneUploadRole(created.role())
+                    ? null
+                    : identityStore.issueEnrollmentInvite(created.profile().userId, inviteHours, adminUsername);
 
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("user", serializeAdminUserSummary(created.profile()));
             if (created.generatedPassword() != null)
                 out.put("temporaryPassword", created.generatedPassword());
-            out.put("inviteToken", invite.rawToken());
-            out.put("inviteExpiresAt", invite.metadata().expiresAt);
+            if (invite != null) {
+                out.put("inviteToken", invite.rawToken());
+                out.put("inviteExpiresAt", invite.metadata().expiresAt);
+            }
             sendJson(response, HttpServletResponse.SC_CREATED, out);
             return;
         }
@@ -1807,14 +1820,17 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                         : OscarIdentityStore.DEFAULT_INVITE_EXPIRY_HOURS;
                 CreatedOrResetUserResult reset = identityStore.adminResetPassword(
                         targetUser, explicitPassword, mustChange);
-                IssuedEnrollmentInvite invite = identityStore.issueEnrollmentInvite(
-                        targetUser, inviteHours, adminUsername);
+                IssuedEnrollmentInvite invite = OscarIdentityStore.isPhoneUploadRole(reset.role())
+                        ? null
+                        : identityStore.issueEnrollmentInvite(targetUser, inviteHours, adminUsername);
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("user", serializeAdminUserSummary(reset.profile()));
                 if (reset.generatedPassword() != null)
                     out.put("temporaryPassword", reset.generatedPassword());
-                out.put("inviteToken", invite.rawToken());
-                out.put("inviteExpiresAt", invite.metadata().expiresAt);
+                if (invite != null) {
+                    out.put("inviteToken", invite.rawToken());
+                    out.put("inviteExpiresAt", invite.metadata().expiresAt);
+                }
                 sendJson(response, HttpServletResponse.SC_OK, out);
                 return;
             }
@@ -2318,10 +2334,15 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 + "<p>" + body + "</p>"
                 + "<a class=\"btn\" href=\"" + LOGOUT_PATH + "\">" + escapeHtml(copy[2]) + "</a>"
                 + "</main></body></html>";
+        byte[] bodyBytes = page.getBytes(StandardCharsets.UTF_8);
         response.setStatus(HttpServletResponse.SC_FORBIDDEN);
         response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Content-Security-Policy", LOGIN_CSP);
+        response.setHeader("Referrer-Policy", "no-referrer");
+        response.setHeader("X-Content-Type-Options", "nosniff");
         response.setContentType("text/html; charset=UTF-8");
-        response.getOutputStream().write(page.getBytes(StandardCharsets.UTF_8));
+        response.setContentLength(bodyBytes.length);
+        response.getOutputStream().write(bodyBytes);
     }
 
     // -------------------------------------------------------------------------

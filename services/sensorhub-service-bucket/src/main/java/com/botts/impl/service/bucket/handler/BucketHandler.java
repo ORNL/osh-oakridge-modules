@@ -36,7 +36,8 @@ public class BucketHandler implements IResourceHandler {
             "spreadsheets",
             "adjudication",
             "reports",
-            "dailyfiles"
+            "dailyfiles",
+            "mobile"
     );
 
     public static final Set<String> HIGH_CARDINALITY_INTERNAL_BUCKETS = Set.of(

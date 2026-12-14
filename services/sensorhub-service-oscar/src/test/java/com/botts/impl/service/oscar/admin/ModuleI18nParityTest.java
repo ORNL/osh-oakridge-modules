@@ -143,6 +143,7 @@ public class ModuleI18nParityTest {
             FFMPEGConfig.class,
             D3sConfig.class,
             D5Config.class,
+            PhonePushConfig.class,
             ProximityConfig.class,
             RapiscanConfig.class,
             RS350Config.class,
@@ -169,6 +170,7 @@ public class ModuleI18nParityTest {
             FFMPEGConfig.class,
             D3sConfig.class,
             D5Config.class,
+            PhonePushConfig.class,
             ProximityConfig.class,
             RapiscanConfig.class,
             RS350Config.class,
@@ -185,7 +187,6 @@ public class ModuleI18nParityTest {
             Rs350OccupancyProcessConfig.class,
             D5OccupancyProcessConfig.class,
             MobileDetectorConfig.class,
-            PhonePushConfig.class,
             ZwaveCommServiceConfig.class);
 
     private static final List<Class<?>> FORM_CONFIGS = Arrays.asList(
