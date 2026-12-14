@@ -843,8 +843,7 @@ public final class SupportBundleHandler implements IObjectHandler {
                     .append(primaryLog != null ? primaryLog : "logs/oscar.log")
                     .append('\n');
         } else {
-            for (String rawLine : primaryLines) {
-                String sanitized = SupportBundleRedactor.redactText(rawLine, stats);
+            for (String sanitized : SupportBundleRedactor.redactLogLines(primaryLines, stats)) {
                 primaryBuilder.append(sanitized).append('\n');
                 if (isErrorLine(sanitized)) {
                     errorCount++;
@@ -912,8 +911,7 @@ public final class SupportBundleHandler implements IObjectHandler {
                 if (lines.isEmpty())
                     continue;
                 StringBuilder sb = new StringBuilder(lines.size() * 80);
-                for (String rawLine : lines) {
-                    String sanitized = SupportBundleRedactor.redactText(rawLine, stats);
+                for (String sanitized : SupportBundleRedactor.redactLogLines(lines, stats)) {
                     sb.append(sanitized).append('\n');
                     if (isErrorLine(sanitized)) {
                         pushHighlight(highlights, "[" + candidate.safeName() + "] " + sanitized);

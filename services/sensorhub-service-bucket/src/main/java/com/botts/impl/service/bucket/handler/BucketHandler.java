@@ -56,6 +56,9 @@ public class BucketHandler implements IResourceHandler {
         } else {
             sec.checkPermission(sec.api_get);
             var bucketName = ctx.getBucketName();
+            if ("spreadsheets".equalsIgnoreCase(bucketName)) {
+                sec.requireAdmin("accessing spreadsheets bucket");
+            }
             if (!bucketStore.bucketExists(bucketName))
                 throw ServiceErrors.notFound(bucketName);
 
@@ -255,6 +258,9 @@ public class BucketHandler implements IResourceHandler {
         var bucketName = ctx.getBucketName();
 
         if (ctx.hasBucketName()) {
+            if ("spreadsheets".equalsIgnoreCase(bucketName) || "sitemap".equalsIgnoreCase(bucketName)) {
+                sec.requireAdmin("uploading to " + bucketName + " bucket");
+            }
             if (!bucketStore.bucketExists(bucketName))
                 throw ServiceErrors.notFound(bucketName);
             // Use overloaded method that considers request parameters for handler selection
@@ -290,6 +296,9 @@ public class BucketHandler implements IResourceHandler {
                 throw ServiceErrors.internalError(IBucketStore.FAILED_CREATE_BUCKET + bucketName);
             }
         } else {
+            if ("spreadsheets".equalsIgnoreCase(bucketName) || "sitemap".equalsIgnoreCase(bucketName)) {
+                sec.requireAdmin("writing to " + bucketName + " bucket");
+            }
             if (!bucketExists)
                 throw ServiceErrors.notFound(bucketName);
 
@@ -329,6 +338,9 @@ public class BucketHandler implements IResourceHandler {
                 throw ServiceErrors.internalError(IBucketStore.FAILED_DELETE_BUCKET + bucketName);
             }
         } else {
+            if ("spreadsheets".equalsIgnoreCase(bucketName) || "sitemap".equalsIgnoreCase(bucketName)) {
+                sec.requireAdmin("deleting from " + bucketName + " bucket");
+            }
             var objectHandler = service.getObjectHandler(bucketName, ctx.getObjectKey(), ctx.getRequest());
             objectHandler.doDelete(ctx);
         }

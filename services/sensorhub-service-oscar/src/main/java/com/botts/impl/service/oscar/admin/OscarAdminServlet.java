@@ -439,39 +439,128 @@ public final class OscarAdminServlet extends HttpServlet {
     }
 
     private static boolean verifyCsrf(HttpServletRequest req, HttpServletResponse resp) throws IOException {
-        String xrw = req.getHeader("X-Requested-With");
-        if (xrw != null && !xrw.isBlank()) {
-            return true;
-        }
         String secFetch = req.getHeader("Sec-Fetch-Site");
-        if ("same-origin".equalsIgnoreCase(secFetch)) {
-            return true;
-        }
-        String origin = req.getHeader("Origin");
-        if (origin != null && !origin.isBlank()) {
-            try {
-                URI originUri = URI.create(origin.trim());
-                String hostHeader = req.getHeader("X-Forwarded-Host");
-                if (hostHeader == null || hostHeader.isBlank()) {
-                    hostHeader = req.getHeader("Host");
-                }
-                if (hostHeader != null && !hostHeader.isBlank() && originUri.getHost() != null) {
-                    String expectedHost = hostHeader.split(",", 2)[0].trim();
-                    String originHostPort = originUri.getPort() > 0
-                            ? originUri.getHost() + ":" + originUri.getPort()
-                            : originUri.getHost();
-                    if (originHostPort.equalsIgnoreCase(expectedHost)
-                            || originUri.getHost().equalsIgnoreCase(expectedHost.split(":", 2)[0])) {
-                        return true;
-                    }
-                }
-            } catch (IllegalArgumentException ignored) {
-                // Malformed Origin falls through to 403
+        boolean hasSameOriginProof = false;
+        if (secFetch != null && !secFetch.isBlank()) {
+            String trimmedSfs = secFetch.trim();
+            if (!"same-origin".equalsIgnoreCase(trimmedSfs) && !"none".equalsIgnoreCase(trimmedSfs)) {
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN,
+                        "CSRF validation failed: cross-site requests are not permitted");
+                return false;
+            }
+            if ("same-origin".equalsIgnoreCase(trimmedSfs)) {
+                hasSameOriginProof = true;
             }
         }
+
+        String origin = req.getHeader("Origin");
+        if (origin != null) {
+            String trimmedOrigin = origin.trim();
+            if (trimmedOrigin.isEmpty() || "null".equalsIgnoreCase(trimmedOrigin)
+                    || !isStrictSameOrigin(req, trimmedOrigin)) {
+                sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN,
+                        "CSRF validation failed: Origin mismatch");
+                return false;
+            }
+            hasSameOriginProof = true;
+        }
+
+        String xrw = req.getHeader("X-Requested-With");
+        if (xrw != null && !xrw.isBlank()) {
+            hasSameOriginProof = true;
+        }
+
+        if (hasSameOriginProof) {
+            return true;
+        }
+
         sendJsonError(resp, HttpServletResponse.SC_FORBIDDEN,
                 "CSRF validation failed: missing X-Requested-With header or same-origin Origin");
         return false;
+    }
+
+    private static boolean isStrictSameOrigin(HttpServletRequest req, String originHeader) {
+        String normalizedOrigin = normalizeOrigin(originHeader);
+        if (normalizedOrigin == null) {
+            return false;
+        }
+        String expectedOrigin = buildExpectedOrigin(req);
+        return expectedOrigin != null && expectedOrigin.equals(normalizedOrigin);
+    }
+
+    private static String buildExpectedOrigin(HttpServletRequest req) {
+        String proto = firstHeaderValue(req.getHeader("X-Forwarded-Proto"));
+        if (proto == null || proto.isBlank()) {
+            proto = req.getScheme();
+        }
+        if (proto == null || proto.isBlank()) {
+            proto = req.isSecure() ? "https" : "http";
+        }
+        proto = proto.toLowerCase(Locale.ROOT);
+        if (!"http".equals(proto) && !"https".equals(proto)) {
+            return null;
+        }
+
+        String hostHeader = firstHeaderValue(req.getHeader("X-Forwarded-Host"));
+        if (hostHeader == null || hostHeader.isBlank()) {
+            hostHeader = firstHeaderValue(req.getHeader("Host"));
+        }
+        if (hostHeader != null && !hostHeader.isBlank()) {
+            return normalizeOrigin(proto + "://" + hostHeader);
+        }
+
+        String serverName = req.getServerName();
+        if (serverName == null || serverName.isBlank()) {
+            return null;
+        }
+        int port = req.getServerPort();
+        String hostPart = serverName.contains(":") && !serverName.startsWith("[")
+                ? "[" + serverName + "]" : serverName;
+        String candidate = port > 0 ? proto + "://" + hostPart + ":" + port : proto + "://" + hostPart;
+        return normalizeOrigin(candidate);
+    }
+
+    private static String normalizeOrigin(String rawOrigin) {
+        if (rawOrigin == null || rawOrigin.isBlank()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(rawOrigin.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isBlank()) {
+                return null;
+            }
+            if (uri.getUserInfo() != null) {
+                return null;
+            }
+            if ((uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+                    || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+                return null;
+            }
+            String normScheme = scheme.toLowerCase(Locale.ROOT);
+            if (!"http".equals(normScheme) && !"https".equals(normScheme)) {
+                return null;
+            }
+            int port = uri.getPort();
+            boolean defaultPort = port < 0
+                    || ("https".equals(normScheme) && port == 443)
+                    || ("http".equals(normScheme) && port == 80);
+            String normHost = host.toLowerCase(Locale.ROOT);
+            String hostPart = normHost.contains(":") && !normHost.startsWith("[")
+                    ? "[" + normHost + "]" : normHost;
+            return normScheme + "://" + hostPart + (defaultPort ? "" : ":" + port);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static String firstHeaderValue(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        int comma = raw.indexOf(',');
+        return (comma >= 0 ? raw.substring(0, comma) : raw).trim();
     }
 
     private void handleException(HttpServletResponse resp, Exception e, String fallbackMsg) throws IOException {

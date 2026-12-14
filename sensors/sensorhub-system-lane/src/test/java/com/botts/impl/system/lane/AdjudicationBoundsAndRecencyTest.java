@@ -254,4 +254,207 @@ public class AdjudicationBoundsAndRecencyTest {
         assertEquals(AdjudicationControl.GENERIC_COMMAND_FAILURE_ERROR, errStatus.getMessage());
         assertFalse(errStatus.getMessage().contains("internal-db-secret-detail"));
     }
+
+    @Test
+    public void neutronAlarmsRejectAutoAdjudicationCodesAndIgnoreClientFutureIssueTime() {
+        org.sensorhub.impl.utils.rad.eml.EmlEvaluationResult neutronRelease =
+                new org.sensorhub.impl.utils.rad.eml.EmlEvaluationResult(
+                        "v1", "m1", 0.5, "p1", 1L, 1700000100000L, 0L,
+                        "ALARM", true, true, false,
+                        "RELEASE", false, "", 0.01, 0.99,
+                        false, false, 1, 4.5, "", List.of(), null);
+        assertFalse("EmlEvaluationResult must never auto-release when RPM neutron alert is set",
+                neutronRelease.isAutoReleaseNonThreat());
+
+        org.sensorhub.impl.utils.rad.eml.EmlEvaluationResult ernieNeutronRelease =
+                new org.sensorhub.impl.utils.rad.eml.EmlEvaluationResult(
+                        "v1", "m1", 0.5, "p1", 1L, 1700000100000L, 0L,
+                        "ALARM", true, false, false,
+                        "RELEASE", false, "", 0.01, 0.99,
+                        false, true, 1, 4.5, "", List.of(), null);
+        assertFalse("EmlEvaluationResult must never auto-release when ERNIE neutron alert is set",
+                ernieNeutronRelease.isAutoReleaseNonThreat());
+
+        IdEncoders idEncoders = new IdEncodersBase32();
+        BigId dsId = BigId.fromLong(1, 20L);
+        BigId obsId = BigId.fromLong(1, 300L);
+        String encodedObsId = idEncoders.getObsIdEncoder().encodeID(obsId);
+
+        var occRecord = new OccupancyOutput<>(new SensorSystem()).getRecordDescription();
+        Occupancy occ = new Occupancy.Builder()
+                .samplingTime(1700000100.0)
+                .occupancyCount(9)
+                .startTime(1700000090.0)
+                .endTime(1700000100.0)
+                .gammaAlarm(true)
+                .neutronAlarm(true)
+                .build();
+        ObsData storedObs = new ObsData.Builder()
+                .withDataStream(dsId)
+                .withPhenomenonTime(Instant.ofEpochSecond(1700000100L))
+                .withResultTime(Instant.ofEpochSecond(1700000100L))
+                .withResult(OccupancyExtended.writeOccupancy(occRecord, occ))
+                .build();
+
+        Map<BigId, IObsData> storeMap = new HashMap<>();
+        storeMap.put(obsId, storedObs);
+        IDataStreamInfo dsInfo = (IDataStreamInfo) Proxy.newProxyInstance(
+                IDataStreamInfo.class.getClassLoader(),
+                new Class<?>[]{IDataStreamInfo.class},
+                (p, m, a) -> "getRecordStructure".equals(m.getName()) ? occRecord : null);
+        IDataStreamStore dsStore = (IDataStreamStore) Proxy.newProxyInstance(
+                IDataStreamStore.class.getClassLoader(),
+                new Class<?>[]{IDataStreamStore.class},
+                (p, m, a) -> "get".equals(m.getName()) ? dsInfo : null);
+        IObsStore obsStore = (IObsStore) Proxy.newProxyInstance(
+                IObsStore.class.getClassLoader(),
+                new Class<?>[]{IObsStore.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "get" -> storeMap.get(a[0]);
+                    case "put" -> {
+                        storeMap.put((BigId) a[0], (IObsData) a[1]);
+                        yield null;
+                    }
+                    case "getDataStreams" -> dsStore;
+                    default -> null;
+                });
+        ISensorHub hub = (ISensorHub) Proxy.newProxyInstance(
+                ISensorHub.class.getClassLoader(),
+                new Class<?>[]{ISensorHub.class},
+                (p, m, a) -> "getIdEncoders".equals(m.getName()) ? idEncoders : null);
+
+        Instant serverT1 = Instant.parse("2026-12-13T10:00:00Z");
+        Instant serverT2 = Instant.parse("2026-12-13T10:01:00Z");
+
+        // 1. Codes 9999 (EML non-threat) and 9998 (extended gamma) must fail on neutron alarms
+        for (int forbiddenCode : new int[]{Adjudication.EML_NON_THREAT_CODE, Adjudication.EXTENDED_OCCUPANCY_GAMMA_CODE}) {
+            CommandData cmd = new CommandData.Builder()
+                    .withCommandStream(BigId.fromLong(1, 1L))
+                    .withSender("auto-adj")
+                    .withParams(Adjudication.fromAdjudication(new Adjudication.Builder()
+                            .feedback("auto")
+                            .adjudicationCode(forbiddenCode)
+                            .isotopes(List.of())
+                            .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                            .filePaths(List.of())
+                            .occupancyObsId(encodedObsId)
+                            .vehicleId("")
+                            .build()))
+                    .build();
+            cmd.assignID(BigId.fromLong(1, 300L + forbiddenCode));
+            ICommandStatus st = AdjudicationControl.executeAdjudication(
+                    hub, cmd, serverT1, "urn:lane:1", "Lane 1",
+                    code -> true, id -> obsStore, id -> obsStore, null, null, null, null);
+            assertEquals("Neutron alarm must reject auto-adjudication code " + forbiddenCode,
+                    ICommandStatus.CommandStatusCode.FAILED, st.getStatusCode());
+        }
+
+        // 2. Client-supplied far-future issueTime must not lock out a later server-received adjudication
+        CommandData spoofedFuture = new CommandData.Builder()
+                .withCommandStream(BigId.fromLong(1, 1L))
+                .withSender("operator-a")
+                .withIssueTime(Instant.parse("2099-01-01T00:00:00Z"))
+                .withParams(Adjudication.fromAdjudication(new Adjudication.Builder()
+                        .feedback("first")
+                        .adjudicationCode(4)
+                        .isotopes(List.of())
+                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                        .filePaths(List.of())
+                        .occupancyObsId(encodedObsId)
+                        .vehicleId("")
+                        .build()))
+                .build();
+        spoofedFuture.assignID(BigId.fromLong(1, 310L));
+        assertEquals(ICommandStatus.CommandStatusCode.COMPLETED, AdjudicationControl.executeAdjudication(
+                hub, spoofedFuture, serverT1, "urn:lane:1", "Lane 1",
+                code -> code >= 0 && code <= 11, id -> obsStore, id -> obsStore, null, null, null, null).getStatusCode());
+
+        CommandData legitimateLater = new CommandData.Builder()
+                .withCommandStream(BigId.fromLong(1, 1L))
+                .withSender("operator-b")
+                .withIssueTime(serverT2)
+                .withParams(Adjudication.fromAdjudication(new Adjudication.Builder()
+                        .feedback("second")
+                        .adjudicationCode(1)
+                        .isotopes(List.of())
+                        .secondaryInspectionStatus(Adjudication.SecondaryInspectionStatus.NONE)
+                        .filePaths(List.of())
+                        .occupancyObsId(encodedObsId)
+                        .vehicleId("")
+                        .build()))
+                .build();
+        legitimateLater.assignID(BigId.fromLong(1, 311L));
+        assertEquals(ICommandStatus.CommandStatusCode.COMPLETED, AdjudicationControl.executeAdjudication(
+                hub, legitimateLater, serverT2, "urn:lane:1", "Lane 1",
+                code -> code >= 0 && code <= 11, id -> obsStore, id -> obsStore, null, null, null, null).getStatusCode());
+
+        Occupancy finalOcc = OccupancyExtended.readOccupancy(occRecord, storeMap.get(obsId).getResult());
+        assertEquals("Later server-received adjudication must supersede earlier spoofed client issueTime",
+                1, finalOcc.getLatestAdjudicationCode().orElse(-1));
+    }
+
+    @Test
+    public void laneRelayControlRequiresAdminRoleAndBlocksOperatorsAndFederationAccounts() throws Exception {
+        Map<String, List<String>> roles = Map.of(
+                "admin", List.of("admin"),
+                "op1", List.of("operator"),
+                "svc-fed-hq", List.of("admin")
+        );
+        org.sensorhub.api.security.ISecurityManager secMgr = (org.sensorhub.api.security.ISecurityManager) Proxy.newProxyInstance(
+                org.sensorhub.api.security.ISecurityManager.class.getClassLoader(),
+                new Class<?>[]{org.sensorhub.api.security.ISecurityManager.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "isAccessControlEnabled" -> true;
+                    case "getUserInfo" -> {
+                        List<String> r = roles.get(String.valueOf(a[0]));
+                        if (r == null) yield null;
+                        yield Proxy.newProxyInstance(
+                                org.sensorhub.api.security.IUserInfo.class.getClassLoader(),
+                                new Class<?>[]{org.sensorhub.api.security.IUserInfo.class},
+                                (up, um, ua) -> switch (um.getName()) {
+                                    case "getId" -> a[0];
+                                    case "getRoles" -> r;
+                                    default -> null;
+                                });
+                    }
+                    default -> null;
+                });
+        ISensorHub hub = (ISensorHub) Proxy.newProxyInstance(
+                ISensorHub.class.getClassLoader(),
+                new Class<?>[]{ISensorHub.class},
+                (p, m, a) -> "getSecurityManager".equals(m.getName()) ? secMgr : null);
+        LaneSystem lane = new LaneSystem();
+        lane.setParentHub(hub);
+        var cfg = new com.botts.impl.system.lane.config.LaneConfig();
+        cfg.name = "Lane1";
+        lane.setConfiguration(cfg);
+        LaneRelayControl ctrl = new LaneRelayControl(lane);
+
+        DataBlock params = ctrl.getCommandDescription().createDataBlock();
+        params.setStringValue(0, LaneRelayControl.ACTION_PASS_THROUGH);
+
+        for (String unauthorizedSender : new String[]{"op1", "svc-fed-hq", ""}) {
+            CommandData cmd = new CommandData.Builder()
+                    .withCommandStream(BigId.fromLong(1, 2L))
+                    .withSender(unauthorizedSender)
+                    .withParams(params)
+                    .build();
+            cmd.assignID(BigId.fromLong(1, 400L));
+            ICommandStatus st = ctrl.submitCommand(cmd).get();
+            assertEquals("Unauthorized sender '" + unauthorizedSender + "' must fail",
+                    ICommandStatus.CommandStatusCode.FAILED, st.getStatusCode());
+            assertTrue(st.getMessage().contains("Administrator role required"));
+        }
+
+        CommandData adminCmd = new CommandData.Builder()
+                .withCommandStream(BigId.fromLong(1, 2L))
+                .withSender("admin")
+                .withParams(params)
+                .build();
+        adminCmd.assignID(BigId.fromLong(1, 401L));
+        ICommandStatus adminSt = ctrl.submitCommand(adminCmd).get();
+        // Passes authorization and proceeds to controller availability check
+        assertFalse("Admin must pass authorization check",
+                adminSt.getMessage() != null && adminSt.getMessage().contains("Administrator role required"));
+    }
 }
