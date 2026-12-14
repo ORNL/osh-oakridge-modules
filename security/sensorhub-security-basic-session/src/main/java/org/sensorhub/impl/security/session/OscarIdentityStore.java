@@ -105,6 +105,7 @@ public final class OscarIdentityStore {
         public String passkeyUserId;
         public List<String> allowedViews = new ArrayList<>();
         public String authSource = "local";
+        public String disabledRealmPassword;
         public long createdAt;
         public long lastLoginAt;
         public List<PasskeyRecord> passkeys = new ArrayList<>();
@@ -296,24 +297,42 @@ public final class OscarIdentityStore {
             changed = true;
         }
 
-        if (findRole(cfg, ROLE_OPERATOR) == null) {
-            RoleConfig op = new RoleConfig();
+        RoleConfig op = findRole(cfg, ROLE_OPERATOR);
+        if (op == null) {
+            op = new RoleConfig();
             op.roleID = ROLE_OPERATOR;
             op.name = "Operator";
             op.description = "Monitor lanes, acknowledge alarms, submit adjudications, and generate reports";
             op.allow.add("*");
             op.deny.add("webadmin[*]");
             op.deny.add("csapi[*]/delete");
+            op.deny.add("csapi[*]/create/controls");
+            op.deny.add("csapi[*]/update/controls");
+            op.deny.add("csapi[*]/create/commands/laneRelayControl");
+            op.deny.add("bucketservice[*]/put/sitemap");
+            op.deny.add("bucketservice[*]/create/sitemap");
             op.deny.add("bucketservice[*]/delete/sitemap");
+            op.deny.add("bucketservice[*]/get/spreadsheets");
+            op.deny.add("bucketservice[*]/list/spreadsheets");
             op.deny.add("bucketservice[*]/put/spreadsheets");
             op.deny.add("bucketservice[*]/create/spreadsheets");
             op.deny.add("bucketservice[*]/delete/spreadsheets");
             cfg.roles.add(op);
             changed = true;
+        } else {
+            changed |= ensureRoleDenies(op,
+                    "csapi[*]/create/controls",
+                    "csapi[*]/update/controls",
+                    "csapi[*]/create/commands/laneRelayControl",
+                    "bucketservice[*]/put/sitemap",
+                    "bucketservice[*]/create/sitemap",
+                    "bucketservice[*]/get/spreadsheets",
+                    "bucketservice[*]/list/spreadsheets");
         }
 
-        if (findRole(cfg, ROLE_VIEWER) == null) {
-            RoleConfig viewer = new RoleConfig();
+        RoleConfig viewer = findRole(cfg, ROLE_VIEWER);
+        if (viewer == null) {
+            viewer = new RoleConfig();
             viewer.roleID = ROLE_VIEWER;
             viewer.name = "Viewer (Read-Only)";
             viewer.description = "Read-only access to live lanes, events, video/waveforms, and existing reports";
@@ -327,11 +346,17 @@ public final class OscarIdentityStore {
             viewer.deny.add("csapi[*]/create");
             viewer.deny.add("csapi[*]/update");
             viewer.deny.add("csapi[*]/delete");
+            viewer.deny.add("bucketservice[*]/get/spreadsheets");
+            viewer.deny.add("bucketservice[*]/list/spreadsheets");
             viewer.deny.add("bucketservice[*]/put");
             viewer.deny.add("bucketservice[*]/create");
             viewer.deny.add("bucketservice[*]/delete");
             cfg.roles.add(viewer);
             changed = true;
+        } else {
+            changed |= ensureRoleDenies(viewer,
+                    "bucketservice[*]/get/spreadsheets",
+                    "bucketservice[*]/list/spreadsheets");
         }
 
         if (changed) {
@@ -347,6 +372,23 @@ public final class OscarIdentityStore {
                 log.warn("Could not refresh BasicSecurityRealm after seeding default OSCAR roles", e);
             }
         }
+    }
+
+    private static boolean ensureRoleDenies(RoleConfig role, String... requiredDenies) {
+        if (role == null || requiredDenies == null) {
+            return false;
+        }
+        if (role.deny == null) {
+            role.deny = new ArrayList<>();
+        }
+        boolean modified = false;
+        for (String perm : requiredDenies) {
+            if (!role.deny.contains(perm)) {
+                role.deny.add(perm);
+                modified = true;
+            }
+        }
+        return modified;
     }
 
     private static RoleConfig findRole(BasicSecurityRealmConfig cfg, String roleId) {
@@ -459,6 +501,13 @@ public final class OscarIdentityStore {
                 profile.createdAt = now;
                 profiles.put(profile.userId, profile);
                 dirty = true;
+            } else if (!profile.enabled && user.getPassword() != null && !user.getPassword().isEmpty()) {
+                // Lock live realm password for disabled accounts so direct MQTT/Basic auth cannot
+                // authenticate while preserving the hash for future re-enable.
+                profile.disabledRealmPassword = user.getPassword();
+                upsertRealmUser(user.getId(), profile.displayName, "", getPrimaryRole(user.getId()));
+                dirty = true;
+                realmDirty = true;
             }
         }
         for (String staleFed : staleFedUsers) {
@@ -1088,7 +1137,23 @@ public final class OscarIdentityStore {
         if (cleanDisplay.length() > 128)
             cleanDisplay = cleanDisplay.substring(0, 128);
 
-        upsertRealmUser(targetUsername, cleanDisplay, existing.getPassword(), newRole);
+        String effectiveRealmPassword;
+        if (!newEnabled) {
+            if (existing.getPassword() != null && !existing.getPassword().isEmpty()) {
+                profile.disabledRealmPassword = existing.getPassword();
+            }
+            effectiveRealmPassword = "";
+        } else {
+            if ((existing.getPassword() == null || existing.getPassword().isEmpty())
+                    && profile.disabledRealmPassword != null && !profile.disabledRealmPassword.isEmpty()) {
+                effectiveRealmPassword = profile.disabledRealmPassword;
+            } else {
+                effectiveRealmPassword = existing.getPassword();
+            }
+            profile.disabledRealmPassword = null;
+        }
+
+        upsertRealmUser(targetUsername, cleanDisplay, effectiveRealmPassword, newRole);
         profile.displayName = cleanDisplay;
         profile.enabled = newEnabled;
         if (allowedViews != null) {
@@ -1128,7 +1193,13 @@ public final class OscarIdentityStore {
 
         String hashed = PasswordHasher.hashPassword(rawPassword);
         String currentRole = getPrimaryRole(targetUsername);
-        upsertRealmUser(targetUsername, profile.displayName, hashed, currentRole);
+        if (profile.enabled) {
+            profile.disabledRealmPassword = null;
+            upsertRealmUser(targetUsername, profile.displayName, hashed, currentRole);
+        } else {
+            profile.disabledRealmPassword = hashed;
+            upsertRealmUser(targetUsername, profile.displayName, "", currentRole);
+        }
         profile.mustChangePassword = mustChangePassword;
         revokeSessionsForUser(targetUsername, null);
         saveToDisk();
@@ -1176,6 +1247,7 @@ public final class OscarIdentityStore {
 
                 upsertRealmUser(username, profile.displayName, passwordHash, targetRole);
                 profile.enabled = true;
+                profile.disabledRealmPassword = null;
                 profile.mustChangePassword = mustChange;
                 profile.authSource = "local";
                 rateBuckets.clear();
@@ -1392,7 +1464,14 @@ public final class OscarIdentityStore {
             userCfg.allow.add("*");
             userCfg.deny.add("webadmin[*]");
             userCfg.deny.add("csapi[*]/delete");
+            userCfg.deny.add("csapi[*]/create/controls");
+            userCfg.deny.add("csapi[*]/update/controls");
+            userCfg.deny.add("csapi[*]/create/commands/laneRelayControl");
+            userCfg.deny.add("bucketservice[*]/put/sitemap");
+            userCfg.deny.add("bucketservice[*]/create/sitemap");
             userCfg.deny.add("bucketservice[*]/delete/sitemap");
+            userCfg.deny.add("bucketservice[*]/get/spreadsheets");
+            userCfg.deny.add("bucketservice[*]/list/spreadsheets");
             userCfg.deny.add("bucketservice[*]/put/spreadsheets");
             userCfg.deny.add("bucketservice[*]/create/spreadsheets");
             userCfg.deny.add("bucketservice[*]/delete/spreadsheets");
@@ -1407,6 +1486,8 @@ public final class OscarIdentityStore {
             userCfg.deny.add("csapi[*]/create");
             userCfg.deny.add("csapi[*]/update");
             userCfg.deny.add("csapi[*]/delete");
+            userCfg.deny.add("bucketservice[*]/get/spreadsheets");
+            userCfg.deny.add("bucketservice[*]/list/spreadsheets");
             userCfg.deny.add("bucketservice[*]/put");
             userCfg.deny.add("bucketservice[*]/create");
             userCfg.deny.add("bucketservice[*]/delete");

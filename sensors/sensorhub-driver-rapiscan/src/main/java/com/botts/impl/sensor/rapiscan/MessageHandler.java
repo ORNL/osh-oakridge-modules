@@ -593,7 +593,7 @@ public class MessageHandler {
                     emlEvaluation = eml.processCurrentOccupancy();
                     if (emlEvaluation.isPresent()) {
                         EmlEvaluationResult eval = emlEvaluation.get();
-                        if ((hadGammaAlarm || hadNeutronAlarm) && eval.isAutoReleaseNonThreat()) {
+                        if (hadGammaAlarm && !hadNeutronAlarm && eval.isAutoReleaseNonThreat()) {
                             occupancy.addAdjudicatedId(Adjudication.EML_NON_THREAT_MARKER);
                             occupancy.recordAdjudicationCode(Adjudication.EML_NON_THREAT_CODE);
                             PendingEmlAutoAdjudicationRegistry.register(

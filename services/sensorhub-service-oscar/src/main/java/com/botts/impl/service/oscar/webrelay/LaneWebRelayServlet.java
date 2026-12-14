@@ -269,12 +269,20 @@ public final class LaneWebRelayServlet extends HttpServlet {
         String rawPass = body.has("password") && body.get("password").isJsonPrimitive()
                 ? body.get("password").getAsString()
                 : "";
+        boolean hasPrevPass = prev.password != null && !prev.password.isEmpty();
+        boolean hostOrPortChanged = hasWebRelayEndpointChanged(prev, next);
         if (clearPass) {
             next.password = "";
         } else if (!rawPass.isEmpty()) {
             next.password = rawPass;
+        } else if (hasPrevPass) {
+            if (hostOrPortChanged) {
+                throw new IllegalArgumentException(
+                        "Supply the WebRelay password explicitly (or set clearPassword=true) when changing WebRelay host or port.");
+            }
+            next.password = prev.password;
         } else {
-            next.password = prev.password != null ? prev.password : "";
+            next.password = "";
         }
 
         next.alarmPulseSeconds = WebRelayConfig.clamp(
@@ -556,6 +564,24 @@ public final class LaneWebRelayServlet extends HttpServlet {
         resp.setHeader("X-Content-Type-Options", "nosniff");
         resp.getOutputStream().write(bytes);
         resp.getOutputStream().flush();
+    }
+
+    private static boolean hasWebRelayEndpointChanged(WebRelayConfig prev, WebRelayConfig next) {
+        if (prev == null || next == null) {
+            return false;
+        }
+        String prevPrimary = normalizeHost(prev.primaryHost);
+        String nextPrimary = normalizeHost(next.primaryHost);
+        String prevAncillary = normalizeHost(prev.ancillaryHost);
+        String nextAncillary = normalizeHost(next.ancillaryHost);
+        return !prevPrimary.equalsIgnoreCase(nextPrimary)
+                || WebRelayConfig.normalizePort(prev.primaryPort) != WebRelayConfig.normalizePort(next.primaryPort)
+                || !prevAncillary.equalsIgnoreCase(nextAncillary)
+                || WebRelayConfig.normalizePort(prev.ancillaryPort) != WebRelayConfig.normalizePort(next.ancillaryPort);
+    }
+
+    private static String normalizeHost(String host) {
+        return host == null ? "" : host.trim();
     }
 
     private static void sendJsonError(HttpServletResponse resp, int status, String message) throws IOException {

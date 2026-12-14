@@ -340,6 +340,17 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             // 2. Existing opaque session cookie
             PersistedSession activeSession = resolveActiveSession(request, response);
             if (activeSession != null) {
+                String verifiedTunnelUser = extractVerifiedTunnelRawUser(request);
+                if (verifiedTunnelUser != null) {
+                    String sanitizedTunnelUser = OidcClientHelper.sanitizeOidcUsername(verifiedTunnelUser);
+                    if (!sanitizedTunnelUser.equalsIgnoreCase(activeSession.username)) {
+                        identityStore.removeSession(readSessionCookie(request));
+                        expireCookie(response);
+                        activeSession = null;
+                    }
+                }
+            }
+            if (activeSession != null) {
                 String username = activeSession.username;
                 if (LOGIN_PASSWORD_CHANGE_PATH.equals(path)) {
                     handleForcedPasswordChangePage(request, response, username);
@@ -479,8 +490,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
 
     private record TunnelAuthResult(Authentication authentication, PersistedSession session) {}
 
-    private TunnelAuthResult authenticateTrustedTunnel(HttpServletRequest request, HttpServletResponse response)
-            throws IOException {
+    private String extractVerifiedTunnelRawUser(HttpServletRequest request) {
         if (!config.trustedTunnelSsoEnabled)
             return null;
         String sharedSecret = config.trustedTunnelSharedSecret;
@@ -498,7 +508,13 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 ? "X-Authentik-Username"
                 : config.trustedTunnelUserHeader.trim();
         String rawTunnelUser = request.getHeader(headerName);
-        if (rawTunnelUser == null || rawTunnelUser.isBlank())
+        return (rawTunnelUser == null || rawTunnelUser.isBlank()) ? null : rawTunnelUser;
+    }
+
+    private TunnelAuthResult authenticateTrustedTunnel(HttpServletRequest request, HttpServletResponse response)
+            throws IOException {
+        String rawTunnelUser = extractVerifiedTunnelRawUser(request);
+        if (rawTunnelUser == null)
             return null;
 
         String sanitizedUser = OidcClientHelper.sanitizeOidcUsername(rawTunnelUser);

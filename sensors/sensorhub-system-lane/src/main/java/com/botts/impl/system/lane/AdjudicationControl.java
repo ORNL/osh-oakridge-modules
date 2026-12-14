@@ -411,7 +411,8 @@ public class AdjudicationControl extends AbstractSensorControl<LaneSystem> imple
             }
 
             AdjudicationAuditEvent auditEvent;
-            Instant commandRecencyTime = command.getIssueTime() != null ? command.getIssueTime() : effectiveStart;
+            // Use server receipt timestamp rather than client-supplied issueTime for recency ordering.
+            Instant commandRecencyTime = effectiveStart;
 
             // Append this immutable adjudication command ID to the occupancy's adjudication list.
             // Lock per observation stripe so distinct alarms adjudicate concurrently (enabling
@@ -460,6 +461,11 @@ public class AdjudicationControl extends AbstractSensorControl<LaneSystem> imple
                 Instant occupancyEndTime = epochSecondsToInstant(occupancy.getEndTime(), fallbackOccTime);
                 boolean hasGammaAlarm = occupancy.hasGammaAlarm();
                 boolean hasNeutronAlarm = occupancy.hasNeutronAlarm();
+                if (hasNeutronAlarm && (adj.getAdjudicationCode() == Adjudication.EML_NON_THREAT_CODE
+                        || adj.getAdjudicationCode() == Adjudication.EXTENDED_OCCUPANCY_GAMMA_CODE)) {
+                    return CommandStatus.failed(command.getID(),
+                            "Neutron alarms cannot be auto-adjudicated with gamma-only or EML non-threat codes.");
+                }
 
                 if (!occupancy.getAdjudicatedIds().contains(commandId)) {
                     occupancy.addAdjudicatedId(commandId);
