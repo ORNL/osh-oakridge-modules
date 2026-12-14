@@ -36,7 +36,9 @@ import com.botts.impl.system.lane.config.AspectRPMConfig;
 import com.botts.impl.system.lane.config.AxisCameraConfig;
 import com.botts.impl.system.lane.config.ConnectionConfig;
 import com.botts.impl.system.lane.config.CustomCameraConfig;
+import com.botts.impl.sensor.phone.PhonePushConfig;
 import com.botts.impl.system.lane.config.D5RPMConfig;
+import com.botts.impl.system.lane.config.PhoneRPMConfig;
 import com.botts.impl.system.lane.config.FFMpegConfig;
 import com.botts.impl.system.lane.config.LaneConfig;
 import com.botts.impl.system.lane.config.LaneOptionsConfig;
@@ -111,6 +113,7 @@ public class ModuleI18nParityTest {
             "/com/botts/impl/sensor/proximity/i18n/ConfigMessages",
             "/com/botts/impl/sensor/rapiscan/i18n/ConfigMessages",
             "/com/botts/impl/sensor/rs350/i18n/ConfigMessages",
+            "/com/botts/impl/sensor/phone/i18n/ConfigMessages",
             "/org/sensorhub/impl/sensor/tstar/i18n/ConfigMessages",
             "/com/botts/impl/system/lane/config/i18n/ConfigMessages",
             "/com/botts/impl/system/lane/mobile/config/i18n/ConfigMessages",
@@ -140,6 +143,7 @@ public class ModuleI18nParityTest {
             FFMPEGConfig.class,
             D3sConfig.class,
             D5Config.class,
+            PhonePushConfig.class,
             ProximityConfig.class,
             RapiscanConfig.class,
             RS350Config.class,
@@ -166,6 +170,7 @@ public class ModuleI18nParityTest {
             FFMPEGConfig.class,
             D3sConfig.class,
             D5Config.class,
+            PhonePushConfig.class,
             ProximityConfig.class,
             RapiscanConfig.class,
             RS350Config.class,
@@ -258,6 +263,8 @@ public class ModuleI18nParityTest {
             Rs350OccupancyProcessConfig.class,
             D5OccupancyProcessConfig.class,
             MobileDetectorConfig.class,
+            PhoneRPMConfig.class,
+            PhonePushConfig.class,
             ZwaveCommServiceConfig.class,
             ZwaveCommServiceConfig.NodeList.class);
 
@@ -275,6 +282,8 @@ public class ModuleI18nParityTest {
                 ModuleI18nResolver.trConfigExact(GREEK, LaneConfig.class, "module.name", null));
         assertEquals("Kromek D5",
                 ModuleI18nResolver.trConfigExact(Locale.ENGLISH, D5RPMConfig.class, "type.name", null));
+        assertEquals("OSCAR-MIKE Phone",
+                ModuleI18nResolver.trConfigExact(Locale.ENGLISH, PhoneRPMConfig.class, "type.name", null));
         assertEquals("Sistema de detector móvil",
                 ModuleI18nResolver.trConfigExact(SPANISH, MobileDetectorConfig.class, "module.name", null));
         assertEquals("Controlador de sensor Aspect",

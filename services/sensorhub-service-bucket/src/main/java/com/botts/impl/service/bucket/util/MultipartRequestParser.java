@@ -55,6 +55,16 @@ public class MultipartRequestParser {
 
     public static MultipartParseResult parse(HttpServletRequest request, long maxFileSizeBytes)
             throws InvalidRequestException {
+        return parse(request, maxFileSizeBytes, true);
+    }
+
+    /**
+     * @param maxFileSizeBytes largest single part (file or form field); the whole request may be
+     *                         twice that
+     * @param requireFiles     false to accept a request made only of form fields
+     */
+    public static MultipartParseResult parse(HttpServletRequest request, long maxFileSizeBytes, boolean requireFiles)
+            throws InvalidRequestException {
 
         // Check content type directly to support both POST and PUT requests
         // (ServletFileUpload.isMultipartContent only allows POST)
@@ -72,6 +82,7 @@ public class MultipartRequestParser {
         ServletFileUpload upload = new ServletFileUpload(factory);
         upload.setFileSizeMax(maxFileSizeBytes);
         upload.setSizeMax(Math.multiplyExact(maxFileSizeBytes, 2));
+        upload.setFileCountMax(64);
         upload.setHeaderEncoding("UTF-8");
 
         List<FileItem> items;
@@ -113,8 +124,14 @@ public class MultipartRequestParser {
             }
         }
 
-        if (files.isEmpty())
+        if (files.isEmpty() && requireFiles) {
+            for (FileItem item : items) {
+                try {
+                    item.delete();
+                } catch (Exception ignored) {}
+            }
             throw ServiceErrors.badRequest("No files found in multipart request");
+        }
 
         return new MultipartParseResult(files, formFields, items);
     }
