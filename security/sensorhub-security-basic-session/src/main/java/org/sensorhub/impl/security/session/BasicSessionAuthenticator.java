@@ -140,6 +140,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
     private final BasicSessionConfig config;
     private final OscarIdentityStore identityStore;
     private final UsbBackupControlBridge usbBackupBridge;
+    private final OscarSettingsAuditLog settingsAuditLog;
     private final OidcClientHelper oidcClient;
     private final String cookieName;
     private final boolean secureCookie;
@@ -214,6 +215,49 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 config.persistSessions && identityStoreFile != null,
                 log);
         this.usbBackupBridge = new UsbBackupControlBridge(identityStoreFile, log);
+        this.settingsAuditLog = identityStoreFile != null
+                ? new OscarSettingsAuditLog(identityStoreFile.resolveSibling(OscarSettingsAuditLog.AUDIT_FILENAME))
+                : null;
+    }
+
+    private void auditAdminSession(HttpServletRequest request,
+                                   String adminUsername,
+                                   String category,
+                                   String action,
+                                   String targetType,
+                                   String targetId,
+                                   String targetName,
+                                   int httpStatus,
+                                   List<OscarSettingsAuditLog.FieldChange> changes,
+                                   String summary) {
+        if (settingsAuditLog == null) {
+            return;
+        }
+        String clientIp = request != null ? request.getHeader("X-Forwarded-For") : "";
+        if (clientIp == null || clientIp.isBlank()) {
+            clientIp = request != null ? request.getRemoteAddr() : "";
+        } else if (clientIp.contains(",")) {
+            clientIp = clientIp.substring(0, clientIp.indexOf(',')).trim();
+        }
+        String authMode = request != null && request.getHeader("X-Oscar-Tunnel-Secret") != null
+                ? "trusted-tunnel"
+                : "session";
+        String outcome = httpStatus == 401 || httpStatus == 403 ? "denied"
+                : (httpStatus >= 200 && httpStatus < 400 ? "success" : "error");
+        settingsAuditLog.record(
+                adminUsername,
+                authMode,
+                clientIp,
+                category,
+                action,
+                targetType,
+                targetId,
+                targetName,
+                outcome,
+                httpStatus,
+                changes != null ? changes : List.of(),
+                summary
+        );
     }
 
     private static byte[] loadLoginJsResource() {
@@ -1753,6 +1797,10 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 out.put("inviteToken", invite.rawToken());
                 out.put("inviteExpiresAt", invite.metadata().expiresAt);
             }
+            auditAdminSession(request, adminUsername, "user", "create", "UserAccount",
+                    created.profile().userId, created.profile().userId, HttpServletResponse.SC_CREATED,
+                    List.of(new OscarSettingsAuditLog.FieldChange("role", "", created.role())),
+                    "Created user " + created.profile().userId + " (role=" + created.role() + ")");
             sendJson(response, HttpServletResponse.SC_CREATED, out);
             return;
         }
@@ -1803,6 +1851,11 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             out.put("skippedCount", outcome.skippedCount());
             out.put("enrolled", enrolledItems);
             out.put("errors", errItems);
+            auditAdminSession(request, adminUsername, "user", "bulk_enroll", "UserAccount",
+                    "bulk", "bulk", HttpServletResponse.SC_OK, List.of(),
+                    "Bulk user enrollment (created=" + outcome.createdCount()
+                            + ", reissued=" + outcome.reissuedCount()
+                            + ", skipped=" + outcome.skippedCount() + ")");
             sendJson(response, HttpServletResponse.SC_OK, out);
             return;
         }
@@ -1831,6 +1884,10 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                     out.put("inviteToken", invite.rawToken());
                     out.put("inviteExpiresAt", invite.metadata().expiresAt);
                 }
+                auditAdminSession(request, adminUsername, "user", "reset_password", "UserAccount",
+                        targetUser, targetUser, HttpServletResponse.SC_OK,
+                        List.of(new OscarSettingsAuditLog.FieldChange("password", "[REDACTED]", "[REDACTED]")),
+                        "Reset password for user " + targetUser + " (role=" + reset.role() + ")");
                 sendJson(response, HttpServletResponse.SC_OK, out);
                 return;
             }
@@ -1848,6 +1905,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 out.put("user", serializeAdminUserSummary(targetProfile));
                 out.put("inviteToken", invite.rawToken());
                 out.put("inviteExpiresAt", invite.metadata().expiresAt);
+                auditAdminSession(request, adminUsername, "user", "issue_invite", "UserAccount",
+                        targetUser, targetUser, HttpServletResponse.SC_OK, List.of(),
+                        "Issued onboarding invite for user " + targetUser + " (" + inviteHours + "h)");
                 sendJson(response, HttpServletResponse.SC_OK, out);
                 return;
             }
@@ -1856,6 +1916,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                         remainder.substring(0, remainder.length() - "/revoke-sessions".length()));
                 String keepToken = targetUser.equals(adminUsername) ? readSessionCookie(request) : null;
                 int revoked = identityStore.revokeSessionsForUser(targetUser, keepToken);
+                auditAdminSession(request, adminUsername, "user", "revoke_sessions", "UserAccount",
+                        targetUser, targetUser, HttpServletResponse.SC_OK, List.of(),
+                        "Revoked " + revoked + " active session(s) for user " + targetUser);
                 sendJson(response, HttpServletResponse.SC_OK, Map.of("revokedSessions", revoked));
                 return;
             }
@@ -1871,13 +1934,38 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 List<String> allowedViews = body.has("allowedViews")
                         ? getJsonStringList(body.get("allowedViews"))
                         : null;
+                UserProfileRecord beforeProfile = identityStore.getProfile(targetUser);
+                String beforeRole = identityStore.getPrimaryRole(targetUser);
                 UserProfileRecord updated = identityStore.updateUser(
                         adminUsername, targetUser, displayName, role, enabled, allowedViews);
+                List<OscarSettingsAuditLog.FieldChange> userChanges = new ArrayList<>();
+                if (role != null && !role.isBlank() && !java.util.Objects.equals(beforeRole, role)) {
+                    userChanges.add(new OscarSettingsAuditLog.FieldChange("role", beforeRole, role));
+                }
+                if (enabled != null && (beforeProfile == null || beforeProfile.enabled != enabled)) {
+                    userChanges.add(new OscarSettingsAuditLog.FieldChange("enabled",
+                            beforeProfile != null ? String.valueOf(beforeProfile.enabled) : "", String.valueOf(enabled)));
+                }
+                if (displayName != null && (beforeProfile == null || !java.util.Objects.equals(beforeProfile.displayName, displayName))) {
+                    userChanges.add(new OscarSettingsAuditLog.FieldChange("displayName",
+                            beforeProfile != null ? beforeProfile.displayName : "", displayName));
+                }
+                if (allowedViews != null) {
+                    userChanges.add(new OscarSettingsAuditLog.FieldChange("allowedViews",
+                            beforeProfile != null && beforeProfile.allowedViews != null ? beforeProfile.allowedViews.toString() : "[]",
+                            allowedViews.toString()));
+                }
+                auditAdminSession(request, adminUsername, "user", "update", "UserAccount",
+                        targetUser, targetUser, HttpServletResponse.SC_OK, userChanges,
+                        "Updated user account " + targetUser);
                 sendJson(response, HttpServletResponse.SC_OK, Map.of("user", serializeAdminUserSummary(updated)));
                 return;
             }
             if ("DELETE".equalsIgnoreCase(method)) {
                 identityStore.deleteUser(adminUsername, targetUser);
+                auditAdminSession(request, adminUsername, "user", "delete", "UserAccount",
+                        targetUser, targetUser, HttpServletResponse.SC_OK, List.of(),
+                        "Deleted user account " + targetUser);
                 sendJson(response, HttpServletResponse.SC_OK, Map.of("deleted", targetUser));
                 return;
             }
@@ -1895,6 +1983,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("token", created.rawToken());
             out.put("record", serializeFederationToken(created.metadata()));
+            auditAdminSession(request, adminUsername, "token", "create", "FederationToken",
+                    created.metadata().id, created.metadata().label, HttpServletResponse.SC_CREATED, List.of(),
+                    "Minted federation service token '" + created.metadata().label + "' (role=" + created.metadata().role + ")");
             sendJson(response, HttpServletResponse.SC_CREATED, out);
             return;
         }
@@ -1906,6 +1997,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                 sendJsonError(response, HttpServletResponse.SC_NOT_FOUND, "Federation token not found.");
                 return;
             }
+            auditAdminSession(request, adminUsername, "token", "revoke", "FederationToken",
+                    tokenId, tokenId, HttpServletResponse.SC_OK, List.of(),
+                    "Revoked federation service token " + tokenId);
             sendJson(response, HttpServletResponse.SC_OK, Map.of("revoked", tokenId));
             return;
         }
@@ -1913,6 +2007,10 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         if ("/admin/policy".equals(subpath) && "PUT".equalsIgnoreCase(method)) {
             JsonObject body = parseJsonBody(request);
             updateSessionAndSsoPolicy(body);
+            auditAdminSession(request, adminUsername, "security", "update_policy", "SessionSsoPolicy",
+                    "session-policy", "Session & SSO Policy", HttpServletResponse.SC_OK,
+                    OscarSettingsAuditLog.computeJsonDiff(new JsonObject(), body),
+                    "Updated session and SSO authentication policy");
             sendJson(response, HttpServletResponse.SC_OK, buildPolicySummary(request));
             return;
         }
@@ -1925,6 +2023,10 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         if ("/admin/usb-backup/action".equals(subpath) && "POST".equalsIgnoreCase(method)) {
             JsonObject body = parseJsonBody(request);
             JsonObject updated = usbBackupBridge.submitAction(body, adminUsername);
+            String usbAction = getJsonString(body, "action");
+            auditAdminSession(request, adminUsername, "host_admin", "usb_backup_" + (usbAction != null ? usbAction : "action"),
+                    "UsbBackupBridge", "usb-backup", "USB Backup", HttpServletResponse.SC_OK, List.of(),
+                    "Submitted USB backup action: " + (usbAction != null ? usbAction : "action"));
             sendJson(response, HttpServletResponse.SC_OK, updated);
             return;
         }
@@ -1932,6 +2034,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         if ("/admin/usb-backup/backup-key".equals(subpath) && "POST".equalsIgnoreCase(method)) {
             try {
                 String keyMaterial = usbBackupBridge.exportBackupKey(adminUsername);
+                auditAdminSession(request, adminUsername, "security", "export_backup_key", "BackupEncryptionKey",
+                        "usb-backup-key", "USB Backup Encryption Key", HttpServletResponse.SC_OK, List.of(),
+                        "Exported encrypted USB backup recovery key material");
                 byte[] payload = (keyMaterial.endsWith("\n") ? keyMaterial : keyMaterial + "\n")
                         .getBytes(StandardCharsets.UTF_8);
                 response.setStatus(HttpServletResponse.SC_OK);

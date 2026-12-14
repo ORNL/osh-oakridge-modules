@@ -16,6 +16,7 @@
 package com.botts.impl.service.oscar.webrelay;
 
 import com.botts.impl.service.oscar.security.OscarServletSecurity;
+import org.sensorhub.impl.security.session.OscarSettingsAuditLog;
 import com.botts.impl.system.lane.LaneSystem;
 import com.botts.impl.system.lane.config.LaneConfig;
 import com.botts.impl.system.lane.config.WebRelayConfig;
@@ -134,6 +135,8 @@ public final class LaneWebRelayServlet extends HttpServlet {
                     String laneUid = getString(body, "laneUid");
                     LaneSystem lane = requireLane(laneUid);
                     Map<String, Object> laneStatus = handleControlCommand(lane, body);
+                    auditWebRelay(req, "control_" + getString(body, "command"), laneUid,
+                            lane.getName(), "Sent WebRelay command '" + getString(body, "command") + "' to " + lane.getName());
                     sendJson(resp, HttpServletResponse.SC_OK, Map.of(
                             "ok", true,
                             "lane", laneStatus,
@@ -144,6 +147,8 @@ public final class LaneWebRelayServlet extends HttpServlet {
                     String laneUid = getString(body, "laneUid");
                     LaneSystem lane = requireLane(laneUid);
                     Map<String, Object> laneStatus = handleSaveConfig(lane, body);
+                    auditWebRelay(req, "save_config", laneUid, lane.getName(),
+                            "Updated WebRelay configuration for " + lane.getName());
                     sendJson(resp, HttpServletResponse.SC_OK, Map.of(
                             "ok", true,
                             "lane", laneStatus,
@@ -161,6 +166,23 @@ public final class LaneWebRelayServlet extends HttpServlet {
             sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST,
                     ex.getMessage() != null ? ex.getMessage() : "WebRelay operation failed");
         }
+    }
+
+    private static void auditWebRelay(
+            HttpServletRequest req, String action, String laneUid, String laneName, String summary
+    ) {
+        String actor = OscarServletSecurity.resolveUsername(req);
+        String authMode = req.getHeader("X-Oscar-Tunnel-Secret") != null ? "trusted-tunnel" : "session";
+        String clientIp = req.getHeader("X-Forwarded-For");
+        if (clientIp == null || clientIp.isBlank()) {
+            clientIp = req.getRemoteAddr();
+        } else if (clientIp.contains(",")) {
+            clientIp = clientIp.substring(0, clientIp.indexOf(',')).trim();
+        }
+        OscarSettingsAuditLog.defaultLog().recordSimple(
+                actor, authMode, clientIp, "webrelay", action, "WebRelayConfig",
+                laneUid, laneName != null ? laneName : laneUid, HttpServletResponse.SC_OK, summary
+        );
     }
 
     private Map<String, Object> handleTestConnection(JsonObject body) {
