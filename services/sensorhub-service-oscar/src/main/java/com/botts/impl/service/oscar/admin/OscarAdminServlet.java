@@ -10,6 +10,7 @@ import com.botts.impl.service.oscar.security.OscarServletSecurity;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.sensorhub.api.ISensorHub;
+import org.sensorhub.impl.security.session.OscarSettingsAuditLog;
 import org.slf4j.Logger;
 
 import javax.servlet.http.HttpServlet;
@@ -27,6 +28,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -66,6 +68,7 @@ public final class OscarAdminServlet extends HttpServlet {
     private final AdminModuleService moduleService;
     private final AdminLaneAndServiceFacade facade;
     private final SiteReferenceCollector siteReferenceCollector;
+    private final OscarSettingsAuditLog auditLog;
     private final Logger logger;
     private final Clock clock;
     private final Map<String, Deque<Long>> spreadsheetExportTimestamps = new LinkedHashMap<>(64, 0.75f, true) {
@@ -76,7 +79,8 @@ public final class OscarAdminServlet extends HttpServlet {
     };
 
     public OscarAdminServlet(ISensorHub hub, Logger logger) {
-        this(hub, new AdminModuleService(hub, logger), new SiteReferenceCollector(), logger, Clock.systemUTC());
+        this(hub, new AdminModuleService(hub, logger), new SiteReferenceCollector(),
+                OscarSettingsAuditLog.defaultLog(), logger, Clock.systemUTC());
     }
 
     public OscarAdminServlet(
@@ -85,7 +89,7 @@ public final class OscarAdminServlet extends HttpServlet {
             SiteReferenceCollector siteReferenceCollector,
             Logger logger
     ) {
-        this(hub, moduleService, siteReferenceCollector, logger, Clock.systemUTC());
+        this(hub, moduleService, siteReferenceCollector, OscarSettingsAuditLog.defaultLog(), logger, Clock.systemUTC());
     }
 
     OscarAdminServlet(
@@ -95,10 +99,22 @@ public final class OscarAdminServlet extends HttpServlet {
             Logger logger,
             Clock clock
     ) {
+        this(hub, moduleService, siteReferenceCollector, OscarSettingsAuditLog.defaultLog(), logger, clock);
+    }
+
+    OscarAdminServlet(
+            ISensorHub hub,
+            AdminModuleService moduleService,
+            SiteReferenceCollector siteReferenceCollector,
+            OscarSettingsAuditLog auditLog,
+            Logger logger,
+            Clock clock
+    ) {
         this.hub = Objects.requireNonNull(hub, "hub");
         this.moduleService = Objects.requireNonNull(moduleService, "moduleService");
         this.facade = new AdminLaneAndServiceFacade(hub, moduleService, logger);
         this.siteReferenceCollector = Objects.requireNonNull(siteReferenceCollector, "siteReferenceCollector");
+        this.auditLog = Objects.requireNonNull(auditLog, "auditLog");
         this.logger = logger;
         this.clock = Objects.requireNonNull(clock, "clock");
     }
@@ -191,6 +207,10 @@ public final class OscarAdminServlet extends HttpServlet {
                 handleSiteReferenceGet(req, resp, locale);
                 return;
             }
+            if ("/audit-log".equals(sub)) {
+                handleAuditLogGet(req, resp);
+                return;
+            }
 
             sendJsonError(resp, HttpServletResponse.SC_NOT_FOUND, "Unknown admin endpoint: " + sub);
         } catch (Exception e) {
@@ -211,6 +231,12 @@ public final class OscarAdminServlet extends HttpServlet {
         Locale locale = resolveLocale(req);
 
         try {
+            if ("/audit-log".equals(sub)) {
+                resp.setHeader("Allow", "GET");
+                sendJsonError(resp, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+                        "Admin settings audit log is strictly append-only");
+                return;
+            }
             if ("/modules".equals(sub)) {
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
                 String moduleClass = getStr(body, "moduleClass");
@@ -219,8 +245,12 @@ public final class OscarAdminServlet extends HttpServlet {
                         ? body.getAsJsonObject("config") : null;
                 Boolean autoStart = body.has("autoStart") && body.get("autoStart").isJsonPrimitive()
                         ? body.get("autoStart").getAsBoolean() : null;
-                sendJson(resp, HttpServletResponse.SC_CREATED,
-                        moduleService.createModule(moduleClass, name, cfg, autoStart, locale));
+                Map<String, Object> created = moduleService.createModule(moduleClass, name, cfg, autoStart, locale);
+                recordAudit(req, "module", "create", moduleClass,
+                        strObj(created.get("id")), strObj(created.get("name")),
+                        HttpServletResponse.SC_CREATED, List.of(),
+                        "Created module '" + strObj(created.get("name")) + "' (" + simpleClass(moduleClass) + ")");
+                sendJson(resp, HttpServletResponse.SC_CREATED, created);
                 return;
             }
             if (sub.startsWith("/modules/")) {
@@ -230,20 +260,35 @@ public final class OscarAdminServlet extends HttpServlet {
                     String id = urlDecodeSegment(tail.substring(0, slash));
                     String action = tail.substring(slash + 1);
                     if ("init".equals(action) || "start".equals(action) || "stop".equals(action) || "restart".equals(action)) {
-                        sendJson(resp, HttpServletResponse.SC_OK,
-                                moduleService.runLifecycleAction(id, action, locale));
+                        String modName = moduleService.resolveModuleNameSafe(id);
+                        String cfgType = moduleService.resolveModuleConfigClassSafe(id);
+                        Map<String, Object> result = moduleService.runLifecycleAction(id, action, locale);
+                        recordAudit(req, "module", action, cfgType, id, modName,
+                                HttpServletResponse.SC_OK, List.of(),
+                                "Executed lifecycle action '" + action + "' on module '" + modName + "'");
+                        sendJson(resp, HttpServletResponse.SC_OK, result);
                         return;
                     }
                 }
             }
             if ("/lanes".equals(sub)) {
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
-                sendJson(resp, HttpServletResponse.SC_CREATED, facade.createLane(body, locale));
+                Map<String, Object> created = facade.createLane(body, locale);
+                recordAudit(req, "lane", "create", "LaneConfig",
+                        strObj(created.get("id")), strObj(created.get("name")),
+                        HttpServletResponse.SC_CREATED, List.of(),
+                        "Created lane '" + strObj(created.get("name")) + "'");
+                sendJson(resp, HttpServletResponse.SC_CREATED, created);
                 return;
             }
             if ("/mobile-detectors".equals(sub)) {
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
-                sendJson(resp, HttpServletResponse.SC_CREATED, facade.createMobileDetector(body, locale));
+                Map<String, Object> created = facade.createMobileDetector(body, locale);
+                recordAudit(req, "mobile_detector", "create", "MobileDetectorConfig",
+                        strObj(created.get("id")), strObj(created.get("name")),
+                        HttpServletResponse.SC_CREATED, List.of(),
+                        "Created mobile detector '" + strObj(created.get("name")) + "'");
+                sendJson(resp, HttpServletResponse.SC_CREATED, created);
                 return;
             }
             if ("/spreadsheet/preview".equals(sub)) {
@@ -254,7 +299,14 @@ public final class OscarAdminServlet extends HttpServlet {
             if ("/spreadsheet/import".equals(sub)) {
                 String filename = req.getParameter("filename");
                 String csv = readCsvBody(req);
-                sendJson(resp, HttpServletResponse.SC_OK, facade.importSpreadsheetCsv(filename, csv));
+                Map<String, Object> imported = facade.importSpreadsheetCsv(filename, csv);
+                recordAudit(req, "lane", "import_csv", "LaneSpreadsheet",
+                        filename != null && !filename.isBlank() ? filename : "lanes.csv",
+                        filename != null && !filename.isBlank() ? filename : "lanes.csv",
+                        HttpServletResponse.SC_OK, List.of(),
+                        "Imported lane CSV configuration (" + strObj(imported.get("lanesCreated")) + " created, "
+                                + strObj(imported.get("lanesUpdated")) + " updated)");
+                sendJson(resp, HttpServletResponse.SC_OK, imported);
                 return;
             }
             if ("/site-diagram/upload".equals(sub)) {
@@ -264,8 +316,13 @@ public final class OscarAdminServlet extends HttpServlet {
                 Double lowerLon = parseOptionalDouble(req.getParameter("lowerLon"));
                 Double upperLat = parseOptionalDouble(req.getParameter("upperLat"));
                 Double upperLon = parseOptionalDouble(req.getParameter("upperLon"));
-                sendJson(resp, HttpServletResponse.SC_OK,
-                        facade.uploadSiteDiagram(filename, bytes, lowerLat, lowerLon, upperLat, upperLon));
+                Map<String, Object> uploaded = facade.uploadSiteDiagram(
+                        filename, bytes, lowerLat, lowerLon, upperLat, upperLon);
+                recordAudit(req, "site_diagram", "upload", "SiteDiagramConfig",
+                        "site-diagram", filename != null && !filename.isBlank() ? filename : "site-diagram",
+                        HttpServletResponse.SC_OK, List.of(),
+                        "Uploaded site diagram '" + (filename != null ? filename : "image") + "' (" + bytes.length + " bytes)");
+                sendJson(resp, HttpServletResponse.SC_OK, uploaded);
                 return;
             }
 
@@ -288,12 +345,32 @@ public final class OscarAdminServlet extends HttpServlet {
         Locale locale = resolveLocale(req);
 
         try {
+            if ("/audit-log".equals(sub)) {
+                resp.setHeader("Allow", "GET");
+                sendJsonError(resp, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+                        "Admin settings audit log is strictly append-only");
+                return;
+            }
             if ("/service".equals(sub)) {
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
                 JsonObject cfg = body.has("config") && body.get("config").isJsonObject()
                         ? body.getAsJsonObject("config") : body;
                 boolean restart = !body.has("applyAndRestart") || body.get("applyAndRestart").getAsBoolean();
-                sendJson(resp, HttpServletResponse.SC_OK, facade.updateOscarService(cfg, restart, locale));
+                Map<String, Object> beforeDetail = null;
+                try {
+                    beforeDetail = facade.getOscarServiceDetail(locale);
+                } catch (Exception ignored) {
+                }
+                String svcId = beforeDetail != null ? strObj(beforeDetail.get("id")) : "oscar-service";
+                JsonObject beforeJson = beforeDetail != null ? moduleService.snapshotModuleConfigJsonSafe(svcId) : null;
+                Map<String, Object> updated = facade.updateOscarService(cfg, restart, locale);
+                JsonObject afterJson = moduleService.snapshotModuleConfigJsonSafe(strObj(updated.get("id")));
+                List<OscarSettingsAuditLog.FieldChange> diffs = OscarSettingsAuditLog.computeJsonDiff(beforeJson, afterJson);
+                recordAudit(req, "service", "update", "OSCARServiceConfig",
+                        strObj(updated.get("id")), strObj(updated.get("name")),
+                        HttpServletResponse.SC_OK, diffs,
+                        "Updated OSCAR Service settings (" + diffs.size() + " field(s) changed, restart=" + restart + ")");
+                sendJson(resp, HttpServletResponse.SC_OK, updated);
                 return;
             }
             if (sub.startsWith("/modules/")) {
@@ -304,26 +381,55 @@ public final class OscarAdminServlet extends HttpServlet {
                     JsonObject cfg = body.has("config") && body.get("config").isJsonObject()
                             ? body.getAsJsonObject("config") : body;
                     boolean restart = !body.has("applyAndRestart") || body.get("applyAndRestart").getAsBoolean();
-                    sendJson(resp, HttpServletResponse.SC_OK,
-                            moduleService.updateModuleConfig(id, cfg, restart, locale));
+                    JsonObject beforeJson = moduleService.snapshotModuleConfigJsonSafe(id);
+                    String cfgType = moduleService.resolveModuleConfigClassSafe(id);
+                    Map<String, Object> updated = moduleService.updateModuleConfig(id, cfg, restart, locale);
+                    JsonObject afterJson = moduleService.snapshotModuleConfigJsonSafe(id);
+                    List<OscarSettingsAuditLog.FieldChange> diffs = OscarSettingsAuditLog.computeJsonDiff(beforeJson, afterJson);
+                    String modName = strObj(updated.get("name"));
+                    recordAudit(req, "module", "update_config", cfgType, id, modName,
+                            HttpServletResponse.SC_OK, diffs,
+                            "Updated module '" + modName + "' configuration (" + diffs.size() + " field(s) changed, restart=" + restart + ")");
+                    sendJson(resp, HttpServletResponse.SC_OK, updated);
                     return;
                 }
             }
             if (sub.startsWith("/lanes/")) {
                 String id = urlDecodeSegment(sub.substring("/lanes/".length()));
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
-                sendJson(resp, HttpServletResponse.SC_OK, facade.updateLane(id, body, locale));
+                JsonObject beforeJson = moduleService.snapshotModuleConfigJsonSafe(id);
+                Map<String, Object> updated = facade.updateLane(id, body, locale);
+                JsonObject afterJson = moduleService.snapshotModuleConfigJsonSafe(id);
+                List<OscarSettingsAuditLog.FieldChange> diffs = OscarSettingsAuditLog.computeJsonDiff(beforeJson, afterJson);
+                String laneName = strObj(updated.get("name"));
+                recordAudit(req, "lane", "update", "LaneConfig", id, laneName,
+                        HttpServletResponse.SC_OK, diffs,
+                        "Updated lane '" + laneName + "' (" + diffs.size() + " field(s) changed)");
+                sendJson(resp, HttpServletResponse.SC_OK, updated);
                 return;
             }
             if (sub.startsWith("/mobile-detectors/")) {
                 String id = urlDecodeSegment(sub.substring("/mobile-detectors/".length()));
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
-                sendJson(resp, HttpServletResponse.SC_OK, facade.updateMobileDetector(id, body, locale));
+                JsonObject beforeJson = moduleService.snapshotModuleConfigJsonSafe(id);
+                Map<String, Object> updated = facade.updateMobileDetector(id, body, locale);
+                JsonObject afterJson = moduleService.snapshotModuleConfigJsonSafe(id);
+                List<OscarSettingsAuditLog.FieldChange> diffs = OscarSettingsAuditLog.computeJsonDiff(beforeJson, afterJson);
+                String detName = strObj(updated.get("name"));
+                recordAudit(req, "mobile_detector", "update", "MobileDetectorConfig", id, detName,
+                        HttpServletResponse.SC_OK, diffs,
+                        "Updated mobile detector '" + detName + "' (" + diffs.size() + " field(s) changed)");
+                sendJson(resp, HttpServletResponse.SC_OK, updated);
                 return;
             }
             if ("/site-diagram/bounds".equals(sub)) {
                 JsonObject body = OscarServletSecurity.readBoundedJsonObject(req, MAX_ADMIN_JSON_BYTES);
-                sendJson(resp, HttpServletResponse.SC_OK, facade.updateSiteDiagramBounds(body));
+                Map<String, Object> updated = facade.updateSiteDiagramBounds(body);
+                recordAudit(req, "site_diagram", "update_bounds", "SiteDiagramConfig",
+                        "site-diagram", "Site Diagram", HttpServletResponse.SC_OK,
+                        OscarSettingsAuditLog.computeJsonDiff(new JsonObject(), body),
+                        "Updated site diagram geographic bounds");
+                sendJson(resp, HttpServletResponse.SC_OK, updated);
                 return;
             }
 
@@ -345,19 +451,41 @@ public final class OscarAdminServlet extends HttpServlet {
         }
 
         try {
+            if ("/audit-log".equals(sub)) {
+                resp.setHeader("Allow", "GET");
+                sendJsonError(resp, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+                        "Admin settings audit log is strictly append-only");
+                return;
+            }
             if (sub.startsWith("/modules/") && !sub.substring("/modules/".length()).contains("/")) {
                 String id = urlDecodeSegment(sub.substring("/modules/".length()));
-                sendJson(resp, HttpServletResponse.SC_OK, moduleService.deleteModule(id));
+                String modName = moduleService.resolveModuleNameSafe(id);
+                String cfgType = moduleService.resolveModuleConfigClassSafe(id);
+                Map<String, Object> deleted = moduleService.deleteModule(id);
+                recordAudit(req, "module", "delete", cfgType, id, modName,
+                        HttpServletResponse.SC_OK, List.of(),
+                        "Deleted module '" + modName + "' (" + id + ")");
+                sendJson(resp, HttpServletResponse.SC_OK, deleted);
                 return;
             }
             if (sub.startsWith("/lanes/") && !sub.substring("/lanes/".length()).contains("/")) {
                 String id = urlDecodeSegment(sub.substring("/lanes/".length()));
-                sendJson(resp, HttpServletResponse.SC_OK, facade.deleteLane(id));
+                String laneName = moduleService.resolveModuleNameSafe(id);
+                Map<String, Object> deleted = facade.deleteLane(id);
+                recordAudit(req, "lane", "delete", "LaneConfig", id, laneName,
+                        HttpServletResponse.SC_OK, List.of(),
+                        "Deleted lane '" + laneName + "' (" + id + ")");
+                sendJson(resp, HttpServletResponse.SC_OK, deleted);
                 return;
             }
             if (sub.startsWith("/mobile-detectors/") && !sub.substring("/mobile-detectors/".length()).contains("/")) {
                 String id = urlDecodeSegment(sub.substring("/mobile-detectors/".length()));
-                sendJson(resp, HttpServletResponse.SC_OK, facade.deleteMobileDetector(id));
+                String detName = moduleService.resolveModuleNameSafe(id);
+                Map<String, Object> deleted = facade.deleteMobileDetector(id);
+                recordAudit(req, "mobile_detector", "delete", "MobileDetectorConfig", id, detName,
+                        HttpServletResponse.SC_OK, List.of(),
+                        "Deleted mobile detector '" + detName + "' (" + id + ")");
+                sendJson(resp, HttpServletResponse.SC_OK, deleted);
                 return;
             }
 
@@ -419,6 +547,102 @@ public final class OscarAdminServlet extends HttpServlet {
         }
         resp.setContentLength(bytes.length);
         resp.getOutputStream().write(bytes);
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin Settings Audit Log Handler (Strictly Append-Only / Read-Only)
+    // -------------------------------------------------------------------------
+
+    private void handleAuditLogGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        int limit = parseIntParam(req.getParameter("limit"), OscarSettingsAuditLog.DEFAULT_QUERY_LIMIT,
+                1, OscarSettingsAuditLog.MAX_QUERY_LIMIT);
+        int offset = parseIntParam(req.getParameter("offset"), 0, 0, 100_000);
+        String category = req.getParameter("category");
+        String actor = req.getParameter("actor");
+        String action = req.getParameter("action");
+        String q = req.getParameter("q");
+        String format = req.getParameter("format");
+        String normFormat = (format == null || format.isBlank()) ? "json" : format.trim().toLowerCase(Locale.ROOT);
+        if (!"json".equals(normFormat) && !"csv".equals(normFormat)) {
+            sendJsonError(resp, HttpServletResponse.SC_BAD_REQUEST,
+                    "Unsupported audit-log format (expected 'json' or 'csv')");
+            return;
+        }
+        boolean download = "true".equalsIgnoreCase(req.getParameter("download"));
+        OscarSettingsAuditLog.QueryResult result = auditLog.query(limit, offset, category, actor, action, q);
+        String ts = FILE_TS.format(clock.instant());
+
+        if ("csv".equals(normFormat)) {
+            byte[] csvBytes = OscarSettingsAuditLog.formatCsv(result.entries()).getBytes(StandardCharsets.UTF_8);
+            applySecurityHeaders(resp);
+            resp.setStatus(HttpServletResponse.SC_OK);
+            resp.setContentType("text/csv; charset=UTF-8");
+            if (download) {
+                resp.setHeader("Content-Disposition",
+                        "attachment; filename=\"oscar-settings-audit-" + ts + ".csv\"");
+            }
+            resp.setContentLength(csvBytes.length);
+            resp.getOutputStream().write(csvBytes);
+            return;
+        }
+
+        byte[] jsonBytes = AdminConfigJsonCodec.plainGson().toJson(result.toMap()).getBytes(StandardCharsets.UTF_8);
+        applySecurityHeaders(resp);
+        resp.setStatus(HttpServletResponse.SC_OK);
+        resp.setContentType("application/json; charset=UTF-8");
+        if (download) {
+            resp.setHeader("Content-Disposition",
+                    "attachment; filename=\"oscar-settings-audit-" + ts + ".json\"");
+        }
+        resp.setContentLength(jsonBytes.length);
+        resp.getOutputStream().write(jsonBytes);
+    }
+
+    private void recordAudit(
+            HttpServletRequest req,
+            String category,
+            String action,
+            String targetType,
+            String targetId,
+            String targetName,
+            int httpStatus,
+            List<OscarSettingsAuditLog.FieldChange> changes,
+            String summary
+    ) {
+        String actor = OscarServletSecurity.resolveUsername(req);
+        String authMode = req.getHeader("X-Oscar-Tunnel-Secret") != null ? "trusted-tunnel" : "session";
+        String clientIp = firstHeaderValue(req.getHeader("X-Forwarded-For"));
+        if (clientIp == null || clientIp.isBlank()) {
+            clientIp = req.getRemoteAddr();
+        }
+        String outcome = httpStatus == 401 || httpStatus == 403 ? "denied"
+                : (httpStatus >= 200 && httpStatus < 400 ? "success" : "error");
+        auditLog.record(actor, authMode, clientIp, category, action, targetType, targetId, targetName,
+                outcome, httpStatus, changes, summary);
+    }
+
+    private static int parseIntParam(String raw, int fallback, int min, int max) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return Math.max(min, Math.min(max, parsed));
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static String strObj(Object o) {
+        return o == null ? "" : String.valueOf(o);
+    }
+
+    private static String simpleClass(String fqcn) {
+        if (fqcn == null || fqcn.isBlank()) {
+            return "";
+        }
+        int dot = fqcn.lastIndexOf('.');
+        return dot >= 0 ? fqcn.substring(dot + 1) : fqcn;
     }
 
     // -------------------------------------------------------------------------

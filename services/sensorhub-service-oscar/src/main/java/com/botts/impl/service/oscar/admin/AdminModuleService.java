@@ -153,6 +153,63 @@ public final class AdminModuleService {
         return locked != null && locked.contains(fieldName);
     }
 
+    static List<String> lockedInfrastructureFieldsFor(String configClassName) {
+        if (configClassName == null) {
+            return List.of();
+        }
+        Set<String> locked = LOCKED_INFRASTRUCTURE_FIELDS.get(configClassName);
+        if (locked == null || locked.isEmpty()) {
+            return List.of();
+        }
+        List<String> sorted = new ArrayList<>(locked);
+        sorted.sort(String::compareTo);
+        return sorted;
+    }
+
+    static String classifyCautionTier(IModule<?> mod, String modClassName, String cfgClassName) {
+        if (mod instanceof OSCARServiceModule) {
+            return "service";
+        }
+        if (LOCKED_INFRASTRUCTURE_FIELDS.containsKey(cfgClassName)
+                || AdminConfigSecretGuard.isProtectedCoreSingletonModule(modClassName)
+                || AdminConfigSecretGuard.isProtectedSecurityConfigClass(cfgClassName)
+                || NON_STOPPABLE_RUNTIME_MODULES.contains(modClassName)) {
+            return "infrastructure";
+        }
+        String cat = classifyCategory(mod);
+        if ("storage".equals(cat) || "security".equals(cat) || "services".equals(cat)) {
+            return "infrastructure";
+        }
+        return "none";
+    }
+
+    JsonObject snapshotModuleConfigJsonSafe(String moduleId) {
+        try {
+            ResolvedModule resolved = resolveLoadedOrSubsystemModule(moduleId);
+            ModuleConfig cfg = resolved.module().getConfiguration();
+            return cfg != null ? AdminConfigJsonCodec.toJsonObject(cfg) : new JsonObject();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    String resolveModuleNameSafe(String moduleId) {
+        try {
+            return safeString(resolveLoadedOrSubsystemModule(moduleId).module().getName());
+        } catch (Exception ignored) {
+            return moduleId != null ? moduleId : "";
+        }
+    }
+
+    String resolveModuleConfigClassSafe(String moduleId) {
+        try {
+            ModuleConfig cfg = resolveLoadedOrSubsystemModule(moduleId).module().getConfiguration();
+            return cfg != null ? cfg.getClass().getSimpleName() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     /**
      * Internal child-only processing modules managed automatically by {@code LaneSystem}
      * and {@code MobileDetectorSystem} — never provisioned standalone via Add Module.
@@ -750,6 +807,8 @@ public final class AdminModuleService {
         map.put("hasReadme", ModuleI18nResolver.hasReadme(cfgClass));
         map.put("isProtectedSecurityModule", AdminConfigSecretGuard.isProtectedSecurityConfigClass(cfgClassName));
         map.put("isProtectedCoreModule", AdminConfigSecretGuard.isProtectedCoreSingletonModule(modClassName));
+        map.put("cautionTier", classifyCautionTier(mod, modClassName, cfgClassName));
+        map.put("lockedFields", lockedInfrastructureFieldsFor(cfgClassName));
         map.put("canStop", !NON_STOPPABLE_RUNTIME_MODULES.contains(modClassName)
                 && !(mod instanceof OSCARServiceModule));
         map.put("canDelete", !AdminConfigSecretGuard.isProtectedCoreSingletonModule(modClassName)
