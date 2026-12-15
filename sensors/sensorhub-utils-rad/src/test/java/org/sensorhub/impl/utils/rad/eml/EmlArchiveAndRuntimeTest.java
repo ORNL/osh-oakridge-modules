@@ -80,6 +80,54 @@ public class EmlArchiveAndRuntimeTest {
     }
 
     @Test
+    public void rejectsOversizedTarMetadataAndHandlesMalformedPaxRecordsSafely() throws Exception {
+        // Oversized GNU long-name ('L') metadata (> 1 MiB) must be rejected before allocation
+        Path bigLongNameTar = tempDir.resolve("oversized-longname.tar");
+        try (OutputStream fos = Files.newOutputStream(bigLongNameTar)) {
+            byte[] header = new byte[512];
+            byte[] nameBytes = "././@LongLink".getBytes(StandardCharsets.UTF_8);
+            System.arraycopy(nameBytes, 0, header, 0, nameBytes.length);
+            writeOctal(header, 100, 8, 0600);
+            writeOctal(header, 108, 8, 0);
+            writeOctal(header, 116, 8, 0);
+            writeOctal(header, 124, 12, 2L * 1024L * 1024L);
+            writeOctal(header, 136, 12, System.currentTimeMillis() / 1000L);
+            for (int i = 148; i < 156; i++) header[i] = ' ';
+            header[156] = (byte) 'L';
+            byte[] magic = "ustar\0".getBytes(StandardCharsets.UTF_8);
+            System.arraycopy(magic, 0, header, 257, magic.length);
+            long sum = 0;
+            for (byte b : header) sum += (b & 0xFF);
+            System.arraycopy(String.format("%06o\0 ", sum).getBytes(StandardCharsets.UTF_8), 0, header, 148, 8);
+            fos.write(header);
+            fos.write(new byte[1024]);
+        }
+        try {
+            EmlArchiveExtractor.listArchiveEntryNames(bigLongNameTar, "oversized-longname.tar");
+            fail("Expected oversized TAR metadata to be rejected in listArchiveEntryNames");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("metadata"));
+        }
+        try {
+            EmlArchiveExtractor.extractGeneric(bigLongNameTar, "oversized-longname.tar", tempDir.resolve("out-meta"));
+            fail("Expected oversized TAR metadata to be rejected in extractGeneric");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("metadata"));
+        }
+
+        // Malformed PAX record whose length is smaller than the space delimiter offset must not throw StringIndexOutOfBoundsException
+        Path badPaxTar = tempDir.resolve("malformed-pax.tar");
+        try (OutputStream fos = Files.newOutputStream(badPaxTar)) {
+            writeTarEntry(fos, "pax", "10 x\n".getBytes(StandardCharsets.UTF_8), (byte) 'x');
+            writeTarEntry(fos, "pax2", "2 a\n".getBytes(StandardCharsets.UTF_8), (byte) 'x');
+            writeTarEntry(fos, "ok/entry.txt", "ok".getBytes(StandardCharsets.UTF_8), (byte) '0');
+            fos.write(new byte[1024]);
+        }
+        List<String> names = EmlArchiveExtractor.listArchiveEntryNames(badPaxTar, "malformed-pax.tar");
+        assertEquals(List.of("ok/entry.txt"), names);
+    }
+
+    @Test
     public void loadsCleanRoomMockPluginFromJarAndTarGzAndEvaluatesReleaseVsInvestigate() throws Exception {
         Path mockJar = buildSyntheticMockPluginJar(tempDir.resolve("eml-mock-1.0.2.jar"));
         Path mockTarGz = buildSyntheticMockPluginTarGz(tempDir.resolve("EML-Mock-v1.0.2.tar.gz"), mockJar);

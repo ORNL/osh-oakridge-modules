@@ -124,4 +124,40 @@ public class RapiscanInputBoundsTest {
             }
         }
     }
+
+    @Test
+    public void gammaScanRunningSumBatchStaysStrictlyBoundedOverSustainedOccupancies() throws Exception {
+        RapiscanConfig cfg = new RapiscanConfig();
+        cfg.serialNumber = "test-bounds-window";
+        cfg.emlConfig.emlEnabled = false;
+
+        RapiscanSensor sensor = new RapiscanSensor();
+        sensor.setConfiguration(cfg);
+        sensor.createOutputs();
+
+        MessageHandler handler = new MessageHandler(new java.io.ByteArrayInputStream(new byte[0]), sensor);
+        try {
+            java.util.concurrent.atomic.AtomicInteger lastGross = new java.util.concurrent.atomic.AtomicInteger(-1);
+            sensor.getGammaOutput().registerListener(e -> {
+                if (e instanceof org.sensorhub.api.data.DataEvent de && de.getRecords() != null && de.getRecords().length > 0) {
+                    lastGross.set(de.getRecords()[0].getIntValue(2));
+                }
+            });
+            Instant t0 = Instant.now();
+            handler.onNewMainChar("GB", new String[]{"GB", "100", "100", "100", "100"}, t0);
+            for (int i = 0; i < 25_000; i++) {
+                String code = (i % 2 == 0) ? "GS" : "GA";
+                handler.onNewMainChar(code, new String[]{code, "10", "20", "30", "40"}, t0.plusMillis(i * 200L));
+                assertTrue("Sliding 5-tick foreground window must stay bounded at <= 4 after publish",
+                        handler.gammaScanRunningSumBatch.size() <= 4);
+            }
+            // Latest gamma output carries the 5-tick rolling sum (5 * (10+20+30+40) = 500 CPS)
+            assertEquals(500, lastGross.get());
+        } finally {
+            try {
+                handler.stop();
+            } catch (Exception ignored) {
+            }
+        }
+    }
 }
