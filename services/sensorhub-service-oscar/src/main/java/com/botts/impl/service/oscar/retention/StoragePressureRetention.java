@@ -211,6 +211,7 @@ public class StoragePressureRetention {
                 long freedBytes = 0L;
                 int prunedSets = 0;
                 int inspected = 0;
+                IOException lastEntryIoError = null;
                 while (!Thread.currentThread().isInterrupted()
                         && inspected < config.maximumMediaSetsPerCycle && freedBytes < earlyBytesToFree) {
                     Optional<MediaSetStore.PressureQueueEntry> next = mediaStore.inspectPressureHead();
@@ -223,41 +224,54 @@ public class StoragePressureRetention {
                         continue;
                     }
                     MediaSetStore.Identity identity = queueEntry.job().get().identity();
-                    Optional<MediaManifest> found = mediaStore.findManifest(identity);
-                    if (found.isEmpty()) {
-                        mediaStore.completePressureEntry(queueEntry);
-                        continue;
-                    }
-                    MediaManifest manifest = found.get();
-                    boolean protectedByHold = manifest.isHeld()
-                            || manifest.lifecycleState() == MediaManifest.LifecycleState.HELD;
-                    boolean protectedByRollback = manifest.source().state()
-                            == MediaManifest.SourceState.PRESERVED_FOR_ROLLBACK
-                            && now.isBefore(manifest.source().rollbackDeleteAfter());
-                    boolean tooNew = manifest.createdAt().isAfter(cutoff);
-                    if (!protectedByHold && !protectedByRollback && !tooNew
-                            && manifest.lifecycleState() != MediaManifest.LifecycleState.DELETING
-                            && manifest.hasSecondaryFramesRemaining()) {
-                        long pruned = mediaStore.pruneSecondaryFrames(new MediaSetStore.ManifestEntry(
-                                mediaStore.manifestKey(identity), manifest));
-                        if (pruned > 0L) {
-                            freedBytes += pruned;
-                            prunedSets++;
-                            cumulativeSecondaryPrunedBytes += pruned;
-                            cumulativeSecondarySetsPruned++;
-                            log.info("Early storage-pressure cleanup pruned secondary frames for media set {} ({} bytes; primary frame preserved)",
-                                    manifest.mediaSetId(), pruned);
+                    try {
+                        Optional<MediaManifest> found = mediaStore.findManifest(identity);
+                        if (found.isEmpty()) {
+                            mediaStore.completePressureEntry(queueEntry);
+                            continue;
                         }
+                        MediaManifest manifest = found.get();
+                        boolean protectedByHold = manifest.isHeld()
+                                || manifest.lifecycleState() == MediaManifest.LifecycleState.HELD;
+                        boolean protectedByRollback = manifest.source().state()
+                                == MediaManifest.SourceState.PRESERVED_FOR_ROLLBACK
+                                && now.isBefore(manifest.source().rollbackDeleteAfter());
+                        boolean tooNew = manifest.createdAt().isAfter(cutoff);
+                        if (!protectedByHold && !protectedByRollback && !tooNew
+                                && manifest.lifecycleState() != MediaManifest.LifecycleState.DELETING
+                                && manifest.hasSecondaryFramesRemaining()) {
+                            long pruned = mediaStore.pruneSecondaryFrames(new MediaSetStore.ManifestEntry(
+                                    mediaStore.manifestKey(identity), manifest));
+                            if (pruned > 0L) {
+                                freedBytes += pruned;
+                                prunedSets++;
+                                cumulativeSecondaryPrunedBytes += pruned;
+                                cumulativeSecondarySetsPruned++;
+                                log.info("Early storage-pressure cleanup pruned secondary frames for media set {} ({} bytes; primary frame preserved)",
+                                        manifest.mediaSetId(), pruned);
+                            }
+                        }
+                    } catch (IOException entryIoError) {
+                        lastEntryIoError = entryIoError;
+                        log.warn("Early storage-pressure cleanup skipping media set {} (seq={}) due to I/O error: {}",
+                                identity.mediaSetId(), queueEntry.sequence(), entryIoError.getMessage());
+                    } catch (RuntimeException entryError) {
+                        log.warn("Early storage-pressure cleanup skipping media set {} (seq={}) due to error: {}",
+                                identity.mediaSetId(), queueEntry.sequence(), entryError.getMessage());
                     }
                     // Always defer back to the pressure queue so surviving primary frame-3.jpg remains
-                    // tracked in FIFO order if full-set deletion ever becomes necessary.
-                    mediaStore.deferPressureEntry(queueEntry);
+                    // tracked in FIFO order if full-set deletion ever becomes necessary, and so a single
+                    // unreadable/unwritable entry cannot head-of-line block the remaining queue.
+                    if (!deferPressureEntrySafely(queueEntry))
+                        break;
                 }
                 int finalPct = fileStore != null ? readUsage(fileStore).percentUsed() : usage.percentUsed();
                 latestStatus = new PressureStatus(
                         now, finalPct, PressureTier.EARLY_SECONDARY_PRUNE,
                         cumulativeSecondaryPrunedBytes, cumulativeDeletedBytes,
                         cumulativeSecondarySetsPruned, cumulativeDeletedObjects);
+                if (freedBytes == 0L && lastEntryIoError != null)
+                    throw lastEntryIoError;
                 return;
             }
             latestStatus = new PressureStatus(
@@ -281,6 +295,7 @@ public class StoragePressureRetention {
         int deletedObjects = 0;
         int prunedSecondarySets = 0;
         int inspected = 0;
+        IOException lastEntryIoError = null;
         while (!Thread.currentThread().isInterrupted()
                 && inspected < config.maximumMediaSetsPerCycle && freedBytes < bytesToFree) {
             Optional<MediaSetStore.PressureQueueEntry> next = mediaStore.inspectPressureHead();
@@ -294,59 +309,72 @@ public class StoragePressureRetention {
             }
 
             MediaSetStore.Identity identity = queueEntry.job().get().identity();
-            Optional<MediaManifest> found = mediaStore.findManifest(identity);
-            if (found.isEmpty()) {
-                mediaStore.completePressureEntry(queueEntry);
-                continue;
-            }
-            MediaManifest manifest = found.get();
-            boolean deletionAlreadyStarted = manifest.lifecycleState()
-                    == MediaManifest.LifecycleState.DELETING;
-            boolean protectedByHold = manifest.isHeld()
-                    || manifest.lifecycleState() == MediaManifest.LifecycleState.HELD;
-            boolean protectedByRollback = manifest.source().state()
-                    == MediaManifest.SourceState.PRESERVED_FOR_ROLLBACK
-                    && now.isBefore(manifest.source().rollbackDeleteAfter());
-            boolean tooNew = manifest.createdAt().isAfter(cutoff);
-            if (!deletionAlreadyStarted && (protectedByHold || protectedByRollback || tooNew)) {
-                mediaStore.deferPressureEntry(queueEntry);
-                continue;
-            }
-
-            if (!deletionAlreadyStarted && !critical && effectiveEarly > 0
-                    && manifest.hasSecondaryFramesRemaining()) {
-                long pruned = mediaStore.pruneSecondaryFrames(new MediaSetStore.ManifestEntry(
-                        mediaStore.manifestKey(identity), manifest));
-                if (pruned > 0L) {
-                    freedBytes += pruned;
-                    prunedSecondarySets++;
-                    cumulativeSecondaryPrunedBytes += pruned;
-                    cumulativeSecondarySetsPruned++;
-                    log.info("Pressure cleanup pruned secondary frames for media set {} ({} bytes; primary frame preserved)",
-                            manifest.mediaSetId(), pruned);
+            try {
+                Optional<MediaManifest> found = mediaStore.findManifest(identity);
+                if (found.isEmpty()) {
+                    mediaStore.completePressureEntry(queueEntry);
+                    continue;
+                }
+                MediaManifest manifest = found.get();
+                boolean deletionAlreadyStarted = manifest.lifecycleState()
+                        == MediaManifest.LifecycleState.DELETING;
+                boolean protectedByHold = manifest.isHeld()
+                        || manifest.lifecycleState() == MediaManifest.LifecycleState.HELD;
+                boolean protectedByRollback = manifest.source().state()
+                        == MediaManifest.SourceState.PRESERVED_FOR_ROLLBACK
+                        && now.isBefore(manifest.source().rollbackDeleteAfter());
+                boolean tooNew = manifest.createdAt().isAfter(cutoff);
+                if (!deletionAlreadyStarted && (protectedByHold || protectedByRollback || tooNew)) {
                     mediaStore.deferPressureEntry(queueEntry);
                     continue;
                 }
-            }
 
-            long deleted = mediaStore.deleteMediaSet(new MediaSetStore.ManifestEntry(
-                    mediaStore.manifestKey(identity), manifest));
-            freedBytes += deleted;
-            if (deleted > 0) {
-                deletedObjects++;
-                cumulativeDeletedBytes += deleted;
-                cumulativeDeletedObjects++;
-                log.info("Pressure cleanup deleted media set {} ({} bytes)",
-                        manifest.mediaSetId(), deleted);
+                if (!deletionAlreadyStarted && !critical && effectiveEarly > 0
+                        && manifest.hasSecondaryFramesRemaining()) {
+                    long pruned = mediaStore.pruneSecondaryFrames(new MediaSetStore.ManifestEntry(
+                            mediaStore.manifestKey(identity), manifest));
+                    if (pruned > 0L) {
+                        freedBytes += pruned;
+                        prunedSecondarySets++;
+                        cumulativeSecondaryPrunedBytes += pruned;
+                        cumulativeSecondarySetsPruned++;
+                        log.info("Pressure cleanup pruned secondary frames for media set {} ({} bytes; primary frame preserved)",
+                                manifest.mediaSetId(), pruned);
+                        mediaStore.deferPressureEntry(queueEntry);
+                        continue;
+                    }
+                }
+
+                long deleted = mediaStore.deleteMediaSet(new MediaSetStore.ManifestEntry(
+                        mediaStore.manifestKey(identity), manifest));
+                freedBytes += deleted;
+                if (deleted > 0) {
+                    deletedObjects++;
+                    cumulativeDeletedBytes += deleted;
+                    cumulativeDeletedObjects++;
+                    log.info("Pressure cleanup deleted media set {} ({} bytes)",
+                            manifest.mediaSetId(), deleted);
+                }
+                // deleteMediaSet clears membership only after the manifest is gone. Advancing the
+                // direct queue is idempotent if a restart observes the now-missing queue item.
+                if (deleted > 0 || mediaStore.findManifest(identity).isEmpty())
+                    mediaStore.completePressureEntry(queueEntry);
+                else
+                    // A hold or rollback-grace update may race the pre-delete read. deleteMediaSet
+                    // rechecks the live manifest and returns zero; retain the candidate at the tail.
+                    mediaStore.deferPressureEntry(queueEntry);
+            } catch (IOException entryIoError) {
+                lastEntryIoError = entryIoError;
+                log.warn("Storage-pressure cleanup skipping media set {} (seq={}) due to I/O error: {}",
+                        identity.mediaSetId(), queueEntry.sequence(), entryIoError.getMessage());
+                if (!deferPressureEntrySafely(queueEntry))
+                    break;
+            } catch (RuntimeException entryError) {
+                log.warn("Storage-pressure cleanup skipping media set {} (seq={}) due to error: {}",
+                        identity.mediaSetId(), queueEntry.sequence(), entryError.getMessage());
+                if (!deferPressureEntrySafely(queueEntry))
+                    break;
             }
-            // deleteMediaSet clears membership only after the manifest is gone. Advancing the
-            // direct queue is idempotent if a restart observes the now-missing queue item.
-            if (deleted > 0 || mediaStore.findManifest(identity).isEmpty())
-                mediaStore.completePressureEntry(queueEntry);
-            else
-                // A hold or rollback-grace update may race the pre-delete read. deleteMediaSet
-                // rechecks the live manifest and returns zero; retain the candidate at the tail.
-                mediaStore.deferPressureEntry(queueEntry);
         }
 
         if (!Thread.currentThread().isInterrupted() && freedBytes < bytesToFree) {
@@ -370,6 +398,8 @@ public class StoragePressureRetention {
                 now, finalUsage.percentUsed(), activeTier,
                 cumulativeSecondaryPrunedBytes, cumulativeDeletedBytes,
                 cumulativeSecondarySetsPruned, cumulativeDeletedObjects);
+        if (freedBytes == 0L && lastEntryIoError != null)
+            throw lastEntryIoError;
         if (finalUsage.percentUsed() > config.targetUsagePercent) {
             log.error("Storage remains at {}% after inspecting {}, pruning secondary frames on {} set(s), and deleting {} media sets "
                             + "({} bytes). Daily-file CSVs remain protected; bounded cleanup will "
@@ -392,6 +422,17 @@ public class StoragePressureRetention {
                     now, config.ocrCropRetentionDays, MAX_OCR_AGE_DELETES_PER_CYCLE);
         } catch (Exception e) {
             log.debug("OCR crop date-partition age sweep skipped: {}", e.getMessage());
+        }
+    }
+
+    private boolean deferPressureEntrySafely(MediaSetStore.PressureQueueEntry queueEntry) {
+        try {
+            mediaStore.deferPressureEntry(queueEntry);
+            return true;
+        } catch (Exception deferError) {
+            log.warn("Unable to defer poisoned pressure queue entry seq={}: {}",
+                    queueEntry.sequence(), deferError.getMessage());
+            return false;
         }
     }
 
