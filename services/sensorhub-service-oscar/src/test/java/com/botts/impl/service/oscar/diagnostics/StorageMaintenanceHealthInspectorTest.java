@@ -96,4 +96,37 @@ public class StorageMaintenanceHealthInspectorTest {
         Map<String, Object> comp = (Map<String, Object>) lowDiskResult.get("compaction");
         assertTrue(Boolean.TRUE.equals(comp.get("deferredLowDisk")));
     }
+
+    public static final class FakeTieredDb {
+        public Map<String, Object> getCompactionHealthMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("consecutiveFailures", 0);
+            m.put("totalFailures", 0L);
+            m.put("totalCyclesSucceeded", 7L);
+            m.put("pendingUncompactedEventFiles", 2L);
+            m.put("deferredLowDisk", false);
+            return m;
+        }
+    }
+
+    public static final class FakeSystemDriverDatabaseWrapper {
+        private final Object wrapped;
+
+        FakeSystemDriverDatabaseWrapper(Object wrapped) {
+            this.wrapped = wrapped;
+        }
+
+        public Object getWrappedDatabase() {
+            return wrapped;
+        }
+    }
+
+    @Test
+    public void extractCompactionHealthMapUnwrapsSystemDriverDatabaseWrappers() {
+        FakeSystemDriverDatabaseWrapper wrapped = new FakeSystemDriverDatabaseWrapper(new FakeTieredDb());
+        Map<String, Object> extracted = StorageMaintenanceHealthInspector.extractCompactionHealthMap(wrapped, 0);
+        assertTrue(extracted != null);
+        assertEquals(7L, extracted.get("totalCyclesSucceeded"));
+        assertEquals(2L, extracted.get("pendingUncompactedEventFiles"));
+    }
 }

@@ -137,32 +137,69 @@ public final class StorageMaintenanceHealthInspector {
                 return null;
             }
         }
-        if (hub == null || hub.getDatabaseRegistry() == null) {
+        if (hub == null) {
             return null;
         }
         try {
-            var dbs = hub.getDatabaseRegistry().getObsSystemDatabases();
-            if (dbs == null) {
-                return null;
-            }
-            for (Object db : dbs) {
-                if (db == null) {
-                    continue;
-                }
-                try {
-                    Method m = db.getClass().getMethod("getCompactionHealthMap");
-                    Object result = m.invoke(db);
-                    if (result instanceof Map<?, ?> map) {
-                        return (Map<String, Object>) map;
+            if (hub.getDatabaseRegistry() != null) {
+                var dbs = hub.getDatabaseRegistry().getObsSystemDatabases();
+                if (dbs != null) {
+                    for (Object db : dbs) {
+                        Map<String, Object> map = extractCompactionHealthMap(db, 0);
+                        if (map != null) {
+                            return map;
+                        }
                     }
-                } catch (NoSuchMethodException ignored) {
-                    // Non-tiered database implementation
-                } catch (Throwable ignored) {
-                    // Fail open if a mock or uninitialized database throws
                 }
             }
         } catch (Throwable ignored) {
             // Fail open on partial test hubs
+        }
+        try {
+            if (hub.getModuleRegistry() != null) {
+                var modules = hub.getModuleRegistry().getLoadedModules();
+                if (modules != null) {
+                    for (Object mod : modules) {
+                        Map<String, Object> map = extractCompactionHealthMap(mod, 0);
+                        if (map != null) {
+                            return map;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fail open on partial test hubs
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> extractCompactionHealthMap(Object candidate, int depth) {
+        if (candidate == null || depth > 4) {
+            return null;
+        }
+        try {
+            Method m = candidate.getClass().getMethod("getCompactionHealthMap");
+            Object result = m.invoke(candidate);
+            if (result instanceof Map<?, ?> map) {
+                return (Map<String, Object>) map;
+            }
+        } catch (NoSuchMethodException ignored) {
+            // Wrapper or non-tiered database implementation
+        } catch (Throwable ignored) {
+            return null;
+        }
+        // Unwrap SystemDriverDatabase (and similar wrappers exposing getWrappedDatabase()).
+        try {
+            Method unwrap = candidate.getClass().getMethod("getWrappedDatabase");
+            Object inner = unwrap.invoke(candidate);
+            if (inner != null && inner != candidate) {
+                return extractCompactionHealthMap(inner, depth + 1);
+            }
+        } catch (NoSuchMethodException ignored) {
+            // Not a database wrapper
+        } catch (Throwable ignored) {
+            // Fail open
         }
         return null;
     }
