@@ -223,6 +223,11 @@ public class OSCARServiceModule extends AbstractModule<OSCARServiceConfig>
             java.nio.file.Path stateDir = java.nio.file.Path.of(System.getProperty("oscar.state.dir", "."))
                     .toAbsolutePath().normalize();
             subsystemHealthManager = new SubsystemHealthManager(getParentHub(), config, stateDir, getLogger());
+            subsystemHealthManager.setStorageMaintenanceHealthInspector(
+                    new com.botts.impl.service.oscar.diagnostics.StorageMaintenanceHealthInspector(
+                            getParentHub(),
+                            () -> storagePressureRetention,
+                            () -> videoRetention));
             if (runtimeExtensionsManager != null) {
                 runtimeExtensionsManager.bindSubsystemHealthManager(subsystemHealthManager);
                 runtimeExtensionsManager.restoreDiagnosticsOnStartup();

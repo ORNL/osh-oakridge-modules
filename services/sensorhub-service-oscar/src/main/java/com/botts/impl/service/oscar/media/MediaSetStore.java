@@ -77,6 +77,8 @@ public final class MediaSetStore {
     private static final Pattern YEAR_DIR_PATTERN = Pattern.compile("^\\d{4}$");
     private static final Pattern MONTH_DIR_PATTERN = Pattern.compile("^(0[1-9]|1[0-2])$");
     private static final int EVENT_MONTH_CACHE_MAX_ENTRIES = 8_192;
+    private final java.util.concurrent.atomic.AtomicLong selfHealedDuplicateShardCount =
+            new java.util.concurrent.atomic.AtomicLong();
     public static final String RETENTION_CHECKPOINT_KEY =
             "retained-media/v1/.retention-scan-checkpoint.json";
     public static final String MAINTENANCE_CHECKPOINT_KEY =
@@ -2323,12 +2325,17 @@ public final class MediaSetStore {
                     duplicate, winner);
             try {
                 bucketStore.deleteObject(VIDEO_BUCKET, duplicate);
+                selfHealedDuplicateShardCount.incrementAndGet();
             } catch (DataStoreException e) {
                 log.warn("Unable to delete stale duplicate retained-media maintenance entry {}: {}",
                         duplicate, e.getMessage());
             }
         }
         return Optional.of(winner);
+    }
+
+    public long getSelfHealedDuplicateShardCount() {
+        return selfHealedDuplicateShardCount.get();
     }
 
     private FileTime lastModifiedOrEpoch(String key) {

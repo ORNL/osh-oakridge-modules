@@ -373,6 +373,13 @@ public final class SystemDiagnosticsServlet extends HttpServlet {
             sendJson(resp, HttpServletResponse.SC_OK, payload);
             return;
         }
+        if ("/storage-maintenance".equals(sub)) {
+            Map<String, Object> payload = healthManager != null
+                    ? healthManager.getStorageMaintenancePayload()
+                    : new StorageMaintenanceHealthInspector(hub, null, null).inspect();
+            sendJson(resp, HttpServletResponse.SC_OK, payload);
+            return;
+        }
         if ("/tls-certificate".equals(sub)) {
             boolean fullChain = "chain".equalsIgnoreCase(req.getParameter("scope"));
             var downloadOpt = tlsInspector.exportTrustCertificate(fullChain);
