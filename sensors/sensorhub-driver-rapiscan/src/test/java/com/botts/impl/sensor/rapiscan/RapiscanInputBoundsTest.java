@@ -160,4 +160,54 @@ public class RapiscanInputBoundsTest {
             }
         }
     }
+
+    @Test
+    public void setupNeutronConfigAndOutputRejectMalformedAndNonFiniteFramesSafely() {
+        SetupNeutronConfig cfg = new SetupNeutronConfig();
+        assertEquals(50, cfg.highBackgroundFault);
+        assertEquals(4.0, cfg.alphaValue, 1e-9);
+        assertEquals(0.504, cfg.controlLowLevelDiscriminator, 1e-9);
+
+        // Non-numeric / placeholder / NaN / Infinity SN1 and SN2 must return false without mutating config
+        assertFalse(cfg.applySetupNeutron1(new String[]{"SN1", "PLACEHOLDER", "3", "4.0", "1200.0", "1", "120"}));
+        assertFalse(cfg.applySetupNeutron1(new String[]{"SN1", "60", "3", "NaN", "1200.0", "1", "120"}));
+        assertFalse(cfg.applySetupNeutron1(new String[]{"SN1", "60", "3", "4.0", "Infinity", "1", "120"}));
+        assertFalse(cfg.applySetupNeutron1(new String[]{"SN1", null, "3", "4.0", "1200.0", "1", "120"}));
+        assertFalse(cfg.applySetupNeutron2(new String[]{"SN2", "bad", "5.04", "0.504", "5.04"}));
+        assertFalse(cfg.applySetupNeutron2(new String[]{"SN2", "0.504", "NaN", "0.504", "5.04"}));
+        assertFalse(cfg.applySetupNeutron2(new String[]{"SN2", "0.504", "5.04", null, "5.04"}));
+        assertEquals(50, cfg.highBackgroundFault);
+        assertEquals(4.0, cfg.alphaValue, 1e-9);
+        assertEquals(0.504, cfg.controlLowLevelDiscriminator, 1e-9);
+
+        // Valid frames still apply cleanly
+        assertTrue(cfg.applySetupNeutron1(new String[]{"SN1", "75", "4", "4.5", "1300.0", "2", "180"}));
+        assertTrue(cfg.applySetupNeutron2(new String[]{"SN2", "0.6", "5.1", "0.7", "5.2"}));
+        assertEquals(75, cfg.highBackgroundFault);
+        assertEquals(4.5, cfg.alphaValue, 1e-9);
+        assertEquals(0.6, cfg.controlLowLevelDiscriminator, 1e-9);
+
+        // SetupNeutronOutput must ignore malformed/non-finite frames without throwing
+        RapiscanConfig sensorCfg = new RapiscanConfig();
+        sensorCfg.serialNumber = "test-sn-bounds";
+        sensorCfg.emlConfig.emlEnabled = false;
+        RapiscanSensor sensor = new RapiscanSensor();
+        sensor.setConfiguration(sensorCfg);
+        com.botts.impl.sensor.rapiscan.output.SetupNeutronOutput out =
+                new com.botts.impl.sensor.rapiscan.output.SetupNeutronOutput(sensor);
+        out.init();
+        out.onNewMessage(
+                new String[]{"SN1", "not-an-int", "3", "4.0", "1200.0", "1", "120"},
+                new String[]{"SN2", "0.5", "5.0", "0.5", "5.0"});
+        assertNull("Malformed SN1 must not publish a record", out.getLatestRecord());
+        out.onNewMessage(
+                new String[]{"SN1", "50", "3", "4.0", "1200.0", "1", "120"},
+                new String[]{"SN2", "NaN", "5.0", "0.5", "5.0"});
+        assertNull("Non-finite SN2 must not publish a record", out.getLatestRecord());
+
+        out.onNewMessage(
+                new String[]{"SN1", "50", "3", "4.0", "1200.0", "1", "120"},
+                new String[]{"SN2", "0.5", "5.0", "0.5", "5.0"});
+        assertNotNull("Valid SN1+SN2 must publish cleanly", out.getLatestRecord());
+    }
 }

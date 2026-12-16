@@ -746,4 +746,37 @@ public class EmlArchiveAndRuntimeTest {
         byte[] bytes = padded.toByteArray();
         System.arraycopy(bytes, 0, buf, offset, Math.min(bytes.length, length));
     }
+
+    @Test
+    public void registryInvokesStatusListenersOutsideInstallLock() throws Exception {
+        EmlRuntimeRegistry registry = new EmlRuntimeRegistry();
+        java.util.concurrent.atomic.AtomicBoolean workerEnteredLockDuringCallback =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger callbacks = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        registry.addStatusListener(status -> {
+            callbacks.incrementAndGet();
+            if (!status.loaded()) {
+                return;
+            }
+            // Spawn another thread that acquires installLock via unload(); if installLock were
+            // still held during notifyListeners(), this join would time out and deadlock.
+            Thread t = new Thread(() -> {
+                registry.unload();
+                workerEnteredLockDuringCallback.set(true);
+            });
+            t.start();
+            try {
+                t.join(2_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        registry.installInMemoryAlgorithm("test-assessor", (params, lines) -> null);
+        assertTrue("Listener must run outside installLock so concurrent registry operations do not deadlock",
+                workerEnteredLockDuringCallback.get());
+        assertFalse("Registry should be unloaded cleanly after concurrent callback unload", registry.isLoaded());
+        assertEquals(2, callbacks.get());
+    }
 }
