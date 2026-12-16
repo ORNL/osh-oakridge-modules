@@ -23,6 +23,7 @@ public class StoragePressureRetention {
     private static final Duration OCR_AGE_SWEEP_INTERVAL = Duration.ofHours(1);
     private static final int MAX_OCR_AGE_DELETES_PER_CYCLE = 1_000;
     private static final int CRITICAL_USAGE_PERCENT = 92;
+    private static final int MAX_ERROR_SUMMARY_LENGTH = 240;
 
     public enum PressureTier {
         NORMAL,
@@ -40,6 +41,16 @@ public class StoragePressureRetention {
             int cumulativeSecondarySetsPruned,
             int cumulativeDeletedObjects) {}
 
+    public record MaintenanceHealthSnapshot(
+            int usagePercent,
+            PressureTier tier,
+            int consecutiveFailures,
+            long totalFailures,
+            long skippedEntryErrors,
+            Instant lastSuccessAt,
+            Instant lastFailureAt,
+            String lastErrorSummary) {}
+
     private final StoragePressureRetentionConfig config;
     private final Logger log;
     private final Path storagePath;
@@ -47,12 +58,19 @@ public class StoragePressureRetention {
     private final OcrCropRetention ocrCropRetention;
     private final Object lifecycleMonitor = new Object();
     private final Object cleanupMonitor = new Object();
+    private final Object healthMonitor = new Object();
     private ScheduledExecutorService scheduler;
     private Instant lastOcrAgeSweep;
     private long cumulativeSecondaryPrunedBytes;
     private long cumulativeDeletedBytes;
     private int cumulativeSecondarySetsPruned;
     private int cumulativeDeletedObjects;
+    private int consecutiveFailures;
+    private long totalFailures;
+    private long skippedEntryErrors;
+    private Instant lastSuccessAt;
+    private Instant lastFailureAt;
+    private String lastErrorSummary;
     private volatile PressureStatus latestStatus = new PressureStatus(
             null, 0, PressureTier.NORMAL, 0L, 0L, 0, 0);
 
@@ -162,6 +180,62 @@ public class StoragePressureRetention {
         return latestStatus;
     }
 
+    public MaintenanceHealthSnapshot getMaintenanceHealthSnapshot() {
+        PressureStatus status = latestStatus;
+        synchronized (healthMonitor) {
+            return new MaintenanceHealthSnapshot(
+                    status.usagePercent(),
+                    status.tier(),
+                    consecutiveFailures,
+                    totalFailures,
+                    skippedEntryErrors,
+                    lastSuccessAt,
+                    lastFailureAt,
+                    lastErrorSummary);
+        }
+    }
+
+    private void recordSkippedEntryError() {
+        synchronized (healthMonitor) {
+            skippedEntryErrors++;
+        }
+    }
+
+    private void recordCycleSuccess(Instant now) {
+        synchronized (healthMonitor) {
+            consecutiveFailures = 0;
+            lastSuccessAt = now;
+            lastErrorSummary = null;
+        }
+    }
+
+    private void recordCycleFailure(Throwable error) {
+        String summary = sanitizeErrorSummary(error);
+        synchronized (healthMonitor) {
+            consecutiveFailures++;
+            totalFailures++;
+            lastFailureAt = Instant.now();
+            lastErrorSummary = summary;
+        }
+    }
+
+    private static String sanitizeErrorSummary(Throwable error) {
+        if (error == null)
+            return "Storage pressure cleanup failed";
+        Throwable rootCause = error;
+        int depth = 0;
+        while (rootCause.getCause() != null && rootCause.getCause() != rootCause && depth++ < 8) {
+            rootCause = rootCause.getCause();
+        }
+        String msg = rootCause.getMessage();
+        String combined = rootCause.getClass().getSimpleName() +
+                (msg != null && !msg.isBlank() ? ": " + msg : "");
+        String singleLine = combined.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        return singleLine.length() > MAX_ERROR_SUMMARY_LENGTH
+                ? singleLine.substring(0, MAX_ERROR_SUMMARY_LENGTH - 3) + "..."
+                : singleLine;
+    }
+
     void cleanupIfNeeded() throws IOException, DataStoreException {
         synchronized (cleanupMonitor) {
             Files.createDirectories(storagePath);
@@ -253,9 +327,11 @@ public class StoragePressureRetention {
                         }
                     } catch (IOException entryIoError) {
                         lastEntryIoError = entryIoError;
+                        recordSkippedEntryError();
                         log.warn("Early storage-pressure cleanup skipping media set {} (seq={}) due to I/O error: {}",
                                 identity.mediaSetId(), queueEntry.sequence(), entryIoError.getMessage());
                     } catch (RuntimeException entryError) {
+                        recordSkippedEntryError();
                         log.warn("Early storage-pressure cleanup skipping media set {} (seq={}) due to error: {}",
                                 identity.mediaSetId(), queueEntry.sequence(), entryError.getMessage());
                     }
@@ -365,11 +441,13 @@ public class StoragePressureRetention {
                     mediaStore.deferPressureEntry(queueEntry);
             } catch (IOException entryIoError) {
                 lastEntryIoError = entryIoError;
+                recordSkippedEntryError();
                 log.warn("Storage-pressure cleanup skipping media set {} (seq={}) due to I/O error: {}",
                         identity.mediaSetId(), queueEntry.sequence(), entryIoError.getMessage());
                 if (!deferPressureEntrySafely(queueEntry))
                     break;
             } catch (RuntimeException entryError) {
+                recordSkippedEntryError();
                 log.warn("Storage-pressure cleanup skipping media set {} (seq={}) due to error: {}",
                         identity.mediaSetId(), queueEntry.sequence(), entryError.getMessage());
                 if (!deferPressureEntrySafely(queueEntry))
@@ -439,7 +517,9 @@ public class StoragePressureRetention {
     private void runSafely() {
         try {
             cleanupIfNeeded();
+            recordCycleSuccess(Instant.now());
         } catch (Exception e) {
+            recordCycleFailure(e);
             log.error("Storage pressure cleanup failed", e);
         }
     }
