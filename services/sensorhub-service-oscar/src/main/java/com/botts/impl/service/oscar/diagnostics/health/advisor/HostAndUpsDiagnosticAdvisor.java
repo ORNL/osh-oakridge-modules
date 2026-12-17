@@ -170,7 +170,7 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                         causes.add(String.format(java.util.Locale.US,
                                 "Windows WSL 2 virtual disk retains %.1f GiB of reclaimable NTFS slack from prior archives/deletions (%.1f GiB active ext4 data inside %.1f GiB VHDX)",
                                 slackBytes / gib, Math.max(0.0, ext4Bytes) / gib, Math.max(0.0, vhdxBytes) / gib));
-                        checks.add("Use the administrator-only Compact WSL Virtual Disk action in /health?tab=infrastructure (or run .\\oscar-migrate-wsl.ps1 -Mode compact -Confirm COMPACT -WaitForIdleSeconds 600) on AC power during a scheduled maintenance window.");
+                        checks.add("Notify an administrator to run Compact WSL Virtual Disk in /health?tab=infrastructure (or .\\oscar-migrate-wsl.ps1 -Mode compact -Confirm COMPACT -WaitForIdleSeconds 600) on AC power during a scheduled maintenance window.");
                     } else if (ext4Bytes > 0.0 && slackBytes >= 0.0) {
                         causes.add(String.format(java.util.Locale.US,
                                 "Windows WSL 2 virtual disk growth reflects genuine active ext4 data (%.1f GiB active, only %.1f GiB reclaimable slack)",
