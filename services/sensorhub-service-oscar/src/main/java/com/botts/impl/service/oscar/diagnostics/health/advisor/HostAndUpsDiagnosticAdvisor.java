@@ -203,6 +203,36 @@ public final class HostAndUpsDiagnosticAdvisor implements EquipmentDiagnosticAdv
                     checks.add("During a brief scheduled maintenance window, open OSCAR Maintenance Utility from the Windows Start Menu (approve the Windows UAC prompt with an Administrator account), run Install OSCAR-Linux Security Updates and/or Restart OSCAR-Linux Safely, and verify /health returns green.");
                     tags.add("WSL-GUEST-MAINTENANCE");
                 }
+                if (ctx.flag("hostBootPressure")) {
+                    double bootPct = ctx.doubleMetric("hostBootUsedPct", 0.0);
+                    long bootFreeMib = Math.round(ctx.doubleMetric("hostBootFreeBytes", 0.0) / (1024.0 * 1024.0));
+                    causes.add(String.format(java.util.Locale.US,
+                            "Ubuntu /boot partition free space is low (%d MiB free, %.1f%% used) from accumulated kernel images",
+                            bootFreeMib, bootPct));
+                    checks.add("Run 'sudo bash oscar.sh os-patch apply' (or trigger OS Patch in /health?tab=infrastructure) during a planned maintenance window to safely prune obsolete kernels while retaining the running kernel and one fallback kernel.");
+                    tags.add("LINUX-BOOT-CAPACITY");
+                }
+                if (ctx.flag("hostOsMaintenanceDue")) {
+                    boolean rebootReq = ctx.flag("hostOsRebootRequired");
+                    int pendingSec = (int) Math.round(ctx.doubleMetric("hostOsPendingSecurityUpdates", 0.0));
+                    long patchAgeDays = Math.round(ctx.doubleMetric("hostOsPatchAgeDays", -1.0));
+                    long cacheAgeDays = Math.round(ctx.doubleMetric("hostOsAptCacheAgeDays", -1.0));
+                    long eolDays = Math.round(ctx.doubleMetric("hostOsLtsEolDaysRemaining", 9999.0));
+                    if (rebootReq) {
+                        causes.add("Ubuntu host has a pending planned reboot (/var/run/reboot-required) to activate updated kernel or system libraries");
+                    }
+                    if (pendingSec > 0) {
+                        causes.add("Ubuntu host has " + pendingSec + " pending security update(s)");
+                    }
+                    if (patchAgeDays >= 90L || cacheAgeDays >= 90L) {
+                        causes.add("Ubuntu host OS patch baseline is over 90 days old (common on air-gapped sites)");
+                    }
+                    if (eolDays <= 180L) {
+                        causes.add("Ubuntu LTS standard security support is approaching or past end of life (" + ctx.stringMetric("hostOsLtsEolDate", "unknown") + ")");
+                    }
+                    checks.add("During a planned maintenance window on AC mains power, review pending updates in /health?tab=infrastructure (Host OS & Security Patches) or run 'sudo bash oscar.sh os-patch check && sudo bash oscar.sh os-patch apply --reboot' (air-gapped sites: export-manifest -> build-bundle -> apply --bundle ZIP).");
+                    tags.add("LINUX-OS-MAINTENANCE");
+                }
                 if (causes.isEmpty()) {
                     causes.add("Possible host storage, cooling, backup, or TLS maintenance condition");
                 }
