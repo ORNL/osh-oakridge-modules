@@ -874,7 +874,7 @@ Use **Back** (ou **Back to Filtered Events** / **All Events** quando aberto a pa
 Os dados disponíveis dependem do tipo de detector, integridade da câmera, retenção, idade do evento, permissões do usuário e conectividade WebID. Um painel ausente não comprova que o evento não teve dados; verifique a faixa, o fluxo, a câmera e o status de retenção.
 
 <details class="oscar-video-guide">
-  <summary>Guia em vídeo (#13, 19.4s): Revisar Mídia Retida de 5 Quadros, Saída de Arquivo Diário e Adjudicar</summary>
+  <summary>Guia em vídeo (#13, 40.5s): Revisar Mídia Retida de 5 Quadros, Saída de Arquivo Diário e Adjudicar</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1055,7 +1055,7 @@ Para fórmulas completas das regras, proteções contra falsos positivos, limite
 ![Aba Host, Energia e Regras exibindo telemetria somente leitura de hardware e armazenamento com detalhamento ao vivo de ext4 ativo e folga recuperável do VHDX WSL 2 no Windows 11, faixa de orientação de manutenção do Windows, status do certificado HTTPS e Console de Administração sem SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Guia em vídeo (#37, 71s): Triagem de Saúde Preditiva de Subsistemas, Verificação Pós-Manutenção e Matriz da Frota</summary>
+  <summary>Guia em vídeo (#37, 70s): Triagem de Saúde Preditiva de Subsistemas, Verificação Pós-Manutenção e Matriz da Frota</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1429,8 +1429,10 @@ Abra **USB Backups** (`/usb-backups`, indicado pelo **ícone de tridente USB**) 
 
 ![Console de Administração de Host Sem SSH em Status of Health mostrando o selo Connected da ponte, indicador de zero docker.sock dentro dos contêineres, todas as seis seções administrativas permitidas incluindo Compactar Disco Virtual WSL no Windows e Tarefas Recentes](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Correções de segurança do Ubuntu e Docker no Console de Administração do Host sem SSH exibindo espaço livre em /boot, atualizações pendentes, pacotes Docker retidos, fim de suporte LTS, verificação, exportação de manifesto offline, aplicação e logs redigidos](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>Guia em vídeo (#40, 68.5s): Ajustar Regras de Manutenção Preditiva Visualmente e Executar Administração de Host Sem SSH</summary>
+  <summary>Guia em vídeo (#40, 69s): Ajustar Regras de Manutenção Preditiva Visualmente e Executar Administração de Host Sem SSH</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1664,7 +1666,7 @@ Ao coletar dados para suporte, exporte um pacote censurado de diagnóstico de su
 ![Guia Rápido do Operador e exportação censurada do pacote de suporte](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>Guia em vídeo (#18, 10.9s): Usar o Guia Rápido do Operador (?) e Exportar Pacote de Suporte Censurado</summary>
+  <summary>Guia em vídeo (#18, 45.5s): Usar o Guia Rápido do Operador (?) e Exportar Pacote de Suporte Censurado</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

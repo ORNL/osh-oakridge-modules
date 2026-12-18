@@ -1429,6 +1429,8 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 ![وحدة تحكم إدارة المضيف دون SSH في حالة سلامة النظام تعرض شارة الجسر المتصل ومؤشر صفر docker.sock داخل الحاويات والأقسام الستة لقائمة السماح بما في ذلك ضغط قرص WSL الافتراضي على Windows والمهام الإدارية الأخيرة](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![قسم تحديثات أمان نظام Ubuntu وDocker داخل وحدة إدارة المضيف دون SSH ويعرض المساحة الحرة لقسم /boot والتحديثات الأمنية المعلقة وتجميد حزم Docker وتاريخ انتهاء دعم LTS وفحص التحديثات وتصدير قائمة عدم الاتصال وتطبيق التحديثات وسجلات الحاويات المنقحة](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
   <summary>دليل فيديو (#40، 68.5 ثانية): ضبط قواعد الصيانة التنبؤية مرئياً وتشغيل إدارة المضيف دون SSH</summary>
 

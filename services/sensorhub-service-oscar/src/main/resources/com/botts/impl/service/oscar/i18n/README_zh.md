@@ -1429,6 +1429,8 @@ OSCAR 4.5.18 (Gelato) 采用面向 10 年期、50 通道规模设计的 PostgreS
 
 ![健康状态中的零 SSH 主机管理控制台，展示已连接桥接徽章、容器内零 docker.sock 指示器、包含 Windows 压缩 WSL 虚拟磁盘控件在内的全部六大白名单宿主机管理分区以及近期主机管理任务列表](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![零 SSH 宿主机管理控制台中的 Ubuntu 宿主系统与 Docker 安全补丁区域，显示 /boot 可用空间、待安装安全更新、Docker 锁定状态、LTS 截止日期、检查更新、导出离线清单、应用更新与脱敏容器日志](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
   <summary>视频指南（#40，68.5 秒）：可视化微调预测性维护规则并执行零 SSH 主机管理</summary>
 

@@ -874,7 +874,7 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 Доступность данных зависит от типа детектора, исправности камер, политики хранения, возраста события, прав пользователя и доступности WebID. Отсутствие панели не доказывает, что у события не было данных — проверьте состояние полосы, потока, камеры и параметров хранения.
 
 <details class="oscar-video-guide">
-  <summary>Видеоинструкция (#13, 19.4s): Просмотр удерживаемых 5-кадровых медиафайлов, вывода суточного файла и адъюдикация</summary>
+  <summary>Видеоинструкция (#13, 40.5s): Просмотр удерживаемых 5-кадровых медиафайлов, вывода суточного файла и адъюдикация</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1055,7 +1055,7 @@ OSCAR выполняет взаимную нормализацию полос п
 ![Вкладка «Хост, питание и правила» с телеметрией оборудования и хранилища только для чтения, разбивкой активного ext4 и освобождаемого пространства VHDX WSL 2 в Windows 11, баннером рекомендаций по обслуживанию Windows, статусом сертификата HTTPS и консолью администрирования хоста без SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Видеоинструкция (#37, 71s): Сортировка предиктивного состояния подсистем, проверка после обслуживания и матрица парка</summary>
+  <summary>Видеоинструкция (#37, 70s): Сортировка предиктивного состояния подсистем, проверка после обслуживания и матрица парка</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1429,8 +1429,10 @@ Viewer кэширует предустановленные диапазоны д
 
 ![Консоль администрирования хоста без SSH на странице Status of Health со значком подключённого моста, индикатором отсутствия docker.sock внутри контейнеров, всеми шестью разрешёнными разделами включая сжатие виртуального диска WSL в Windows и последними задачами](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Раздел обновлений безопасности Ubuntu и Docker в консоли администрирования хоста без SSH: свободное место /boot, ожидающие обновления безопасности, удержание пакетов Docker, дата окончания LTS, проверка, экспорт офлайн-манифеста, применение и очищенные логи контейнеров](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>Видеоинструкция (#40, 68.5s): Визуальная настройка правил предиктивного обслуживания и администрирование хоста без SSH</summary>
+  <summary>Видеоинструкция (#40, 69s): Визуальная настройка правил предиктивного обслуживания и администрирование хоста без SSH</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1664,7 +1666,7 @@ Viewer кэширует предустановленные диапазоны д
 ![Краткое руководство оператора и экспорт обезличенного пакета поддержки](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>Видеоинструкция (#18, 10.9s): Использование краткого руководства оператора (?) и экспорт обезличенного пакета поддержки</summary>
+  <summary>Видеоинструкция (#18, 45.5s): Использование краткого руководства оператора (?) и экспорт обезличенного пакета поддержки</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

@@ -874,7 +874,7 @@ OSCAR Viewer کنسول کا ہر صفحہ اور اوپری بار/لین کن�
 دستیاب ڈیٹا ڈیٹیکٹر کی قسم، کیمرے کی صحت، ریٹینشن، ایونٹ کی عمر، صارف کی اجازتوں، اور `WebID` کنیکٹیویٹی پر منحصر ہوتا ہے۔ کسی پینل کا نہ ہونا اس بات کا ثبوت نہیں کہ ایونٹ میں ڈیٹا موجود نہیں تھا؛ لین، اسٹریم، کیمرہ، اور ریٹینشن اسٹیٹس کی تصدیق کریں۔
 
 <details class="oscar-video-guide">
-  <summary>ویڈیو گائیڈ (#13، 19.4s): محفوظ شدہ 5-فریم میڈیا، ڈیلی فائل آؤٹ پٹ کا جائزہ اور ایڈجوڈیکیشن</summary>
+  <summary>ویڈیو گائیڈ (#13، 40.5s): محفوظ شدہ 5-فریم میڈیا، ڈیلی فائل آؤٹ پٹ کا جائزہ اور ایڈجوڈیکیشن</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1055,7 +1055,7 @@ OSCAR کسی انٹرنیٹ سروس سے رابطہ کیے بغیر ایک مخ
 ![Host, Power & Rules ٹیب جو ریڈ اونلی ہوسٹ ہارڈویئر اور اسٹوریج ہیلتھ ٹیلی میٹری، Windows 11 WSL 2 VHDX فعال ext4 اور قابلِ بحالی جگہ کی تفصیل، Windows Maintenance Guidance بینر، HTTPS گیٹ وے سرٹیفکیٹ کی کیفیت اور Zero-SSH Host Administration Console دکھا رہا ہے](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>ویڈیو گائیڈ (#37، 71s): پیش گوئی پر مبنی سب سسٹم ہیلتھ، بعد از مرمت تصدیق اور فلیٹ میٹرکس کا ٹرائیج</summary>
+  <summary>ویڈیو گائیڈ (#37، 70s): پیش گوئی پر مبنی سب سسٹم ہیلتھ، بعد از مرمت تصدیق اور فلیٹ میٹرکس کا ٹرائیج</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1429,8 +1429,10 @@ OSCAR 4.5.18 (Gelato) ایک ٹائرڈ PostgreSQL 19.0 + PostGIS 3.7.0 اور A
 
 ![اسٹیٹس آف ہیلتھ پر Zero-SSH Host Administration Console جو منسلک برج بیج، کنٹینرز کے اندر صفر docker.sock انڈیکیٹر، Windows پر Compact WSL Virtual Disk کنٹرول سمیت تمام چھ اجازت یافتہ سیکشنز، اور حالیہ Host-Admin Tasks دکھا رہا ہے](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Zero-SSH ہوسٹ ایڈمنسٹریشن کنسول میں Ubuntu Host OS اور Docker سیکیورٹی پیچنگ سیکشن، جو /boot خالی جگہ، زیر التواء سیکیورٹی اپ ڈیٹس، Docker ہولڈز، LTS EOL، اپ ڈیٹ چیک، ایئر گیپڈ مینی فیسٹ ایکسپورٹ، اپ ڈیٹ اطلاق اور محفوظ کنٹینر لاگز دکھاتا ہے](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>ویڈیو گائیڈ (#40، 68.5s): Predictive Maintenance اصولوں کو بصری طور پر ایڈجسٹ کریں اور Zero-SSH ہوسٹ ایڈمنسٹریشن چلائیں</summary>
+  <summary>ویڈیو گائیڈ (#40، 69s): Predictive Maintenance اصولوں کو بصری طور پر ایڈجسٹ کریں اور Zero-SSH ہوسٹ ایڈمنسٹریشن چلائیں</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1664,7 +1666,7 @@ OSCAR 4.5.18 (Gelato) ایک ٹائرڈ PostgreSQL 19.0 + PostGIS 3.7.0 اور A
 ![آپریٹر کوئیک گائیڈ اور ریڈیکٹڈ سپورٹ بنڈل ایکسپورٹ](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>ویڈیو گائیڈ (#18، 10.9s): آپریٹر کوئیک گائیڈ (?) استعمال کریں اور ریڈیکٹڈ سپورٹ بنڈل ایکسپورٹ کریں</summary>
+  <summary>ویڈیو گائیڈ (#18، 45.5s): آپریٹر کوئیک گائیڈ (?) استعمال کریں اور ریڈیکٹڈ سپورٹ بنڈل ایکسپورٹ کریں</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

@@ -889,7 +889,7 @@ Use **Copiar UUID** para que otro operador pueda buscar el mismo evento. **Copia
 La disponibilidad depende del detector, cámara, retención, antigüedad, permisos y conectividad WebID. Un panel vacío no demuestra ausencia de datos: compruebe carril, flujo, cámara y retención.
 
 <details class="oscar-video-guide">
-  <summary>Videoguía (#13, 19.4s): Revisar los 5 fotogramas retenidos, el archivo diario y adjudicar</summary>
+  <summary>Videoguía (#13, 40.5s): Revisar los 5 fotogramas retenidos, el archivo diario y adjudicar</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1067,7 +1067,7 @@ Para consultar fórmulas completas, salvaguardas contra falsos positivos, límit
 ![Pestaña Host, energía y reglas mostrando telemetría de solo lectura de hardware y almacenamiento con desglose en vivo de ext4 activo y espacio recuperable del VHDX de WSL 2 en Windows 11, el aviso de guía de mantenimiento en Windows, el estado del certificado HTTPS y la Consola de administración sin SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Videoguía (#37, 71s): Diagnosticar salud predictiva de subsistemas, verificación post-mantenimiento y matriz de flota</summary>
+  <summary>Videoguía (#37, 70s): Diagnosticar salud predictiva de subsistemas, verificación post-mantenimiento y matriz de flota</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1432,8 +1432,10 @@ Abra **Copias USB** (`/usb-backups`, identificada por el **icono de tridente USB
 
 ![Consola de administración del servidor sin SSH en Estado de salud mostrando la insignia Conectado del puente, el indicador de cero docker.sock en contenedores, las seis secciones autorizadas incluyendo Compactar disco virtual WSL en Windows y las tareas recientes](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Parches de seguridad del SO Ubuntu y Docker en la Consola de Administración del Host sin SSH mostrando espacio libre en /boot, actualizaciones pendientes, paquetes Docker bloqueados, fin de soporte LTS, comprobación, exportación de manifiesto sin conexión, aplicación y registros redactados](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>Videoguía (#40, 68.5s): Ajustar visualmente las reglas de mantenimiento predictivo y ejecutar la administración del servidor sin SSH</summary>
+  <summary>Videoguía (#40, 69s): Ajustar visualmente las reglas de mantenimiento predictivo y ejecutar la administración del servidor sin SSH</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1665,7 +1667,7 @@ Para soporte técnico, exporte un paquete de diagnóstico saneado (`.zip`):
 ![Guía rápida del operador y exportación de paquete de soporte saneado](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>Videoguía (#18, 10.9s): Usar la Guía rápida (?) y exportar paquete de soporte redactado</summary>
+  <summary>Videoguía (#18, 45.5s): Usar la Guía rápida (?) y exportar paquete de soporte redactado</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

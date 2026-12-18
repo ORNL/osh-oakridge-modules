@@ -874,7 +874,7 @@ Lane System ইনিশিয়ালাইজ হওয়ার সময়
 উপলব্ধ ডেটা ডিটেক্টরের ধরন, ক্যামেরার স্বাস্থ্য, সংরক্ষণ নীতি, ইভেন্টের বয়স, ব্যবহারকারীর অনুমতি এবং WebID সংযোগের ওপর নির্ভর করে। কোনো প্যানেল অনুপস্থিত থাকা প্রমাণ করে না যে ইভেন্টটিতে কোনো ডেটা ছিল না; লেন, স্ট্রিম, ক্যামেরা এবং সংরক্ষণ অবস্থা যাচাই করুন।
 
 <details class="oscar-video-guide">
-  <summary>ভিডিও গাইড (#13, 19.4s): সংরক্ষিত 5-ফ্রেম মিডিয়া, Daily File Output পর্যালোচনা ও অ্যাডজুডিকেট করা</summary>
+  <summary>ভিডিও গাইড (#13, 40.5s): সংরক্ষিত 5-ফ্রেম মিডিয়া, Daily File Output পর্যালোচনা ও অ্যাডজুডিকেট করা</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1055,7 +1055,7 @@ Rapiscan ট্যাম্পার বার্তাগুলো পর্য
 ![Host, Power & Rules ট্যাব যেখানে রিড-অনলি হোস্ট হার্ডওয়্যার ও স্টোরেজ হেলথ টেলিমেট্রি, Windows 11 WSL 2 VHDX সক্রিয় ext4 ও পুনরুদ্ধারযোগ্য স্ল্যাক বিশ্লেষণ, Windows Maintenance Guidance ব্যানার, HTTPS সার্টিফিকেট অবস্থা এবং Zero-SSH Host Administration Console দেখা যাচ্ছে](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>ভিডিও গাইড (#37, 71s): Predictive Subsystem Health ট্রায়াজ, রক্ষণাবেক্ষণ-পরবর্তী যাচাইকরণ ও ফ্লিট ম্যাট্রিক্স</summary>
+  <summary>ভিডিও গাইড (#37, 70s): Predictive Subsystem Health ট্রায়াজ, রক্ষণাবেক্ষণ-পরবর্তী যাচাইকরণ ও ফ্লিট ম্যাট্রিক্স</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1429,8 +1429,10 @@ Continual এবং Occasional USB NVMe ব্যাকআপ ড্রাইভ
 
 ![Status of Health-এ Zero-SSH Host Administration Console যেখানে Connected ব্রिज ব্যাজ, কনটেইনারের ভেতরে শূন্য docker.sock নির্দেশক, Windows-এ Compact WSL Virtual Disk নিয়ন্ত্রণসহ অনুমোদিত ছয়টি বিভাগ এবং Recent Host-Admin Tasks দেখা যাচ্ছে](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Zero-SSH হোস্ট অ্যাডমিনিস্ট্রেশন কনসোলের মধ্যে Ubuntu Host OS ও Docker নিরাপত্তা প্যাচিং অংশ, যেখানে /boot ফাঁকা স্থান, মুলতুবি নিরাপত্তা আপডেট, Docker হোল্ড, LTS EOL, আপডেট যাচাই, এয়ার-গ্যাপড ম্যানিফেস্ট এক্সপোর্ট, আপডেট প্রয়োগ এবং সংবেদনশীল তথ্যমুক্ত কনটেইনার লগ দেখা যায়](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>ভিডিও গাইড (#40, 68.5s): ভিজ্যুয়ালি প্রেডিক্টিভ মেইনটেন্যান্স নিয়ম টিউন করা ও জিরো-SSH হোস্ট অ্যাডমিনিস্ট্রেশন চালানো</summary>
+  <summary>ভিডিও গাইড (#40, 69s): ভিজ্যুয়ালি প্রেডিক্টিভ মেইনটেন্যান্স নিয়ম টিউন করা ও জিরো-SSH হোস্ট অ্যাডমিনিস্ট্রেশন চালানো</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1664,7 +1666,7 @@ Continual এবং Occasional USB NVMe ব্যাকআপ ড্রাইভ
 ![অপারেটর কুইক গাইড এবং রিড্যাক্টেড সাপোর্ট বান্ডেল এক্সপোর্ট](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>ভিডিও গাইড (#18, 10.9s): অপারেটর কুইক গাইড (?) ব্যবহার ও রিড্যাক্টেড সাপোর্ট বান্ডেল এক্সপোর্ট করা</summary>
+  <summary>ভিডিও গাইড (#18, 45.5s): অপারেটর কুইক গাইড (?) ব্যবহার ও রিড্যাক্টেড সাপোর্ট বান্ডেল এক্সপোর্ট করা</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

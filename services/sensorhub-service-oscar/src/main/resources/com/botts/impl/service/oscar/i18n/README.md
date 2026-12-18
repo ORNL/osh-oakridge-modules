@@ -903,7 +903,7 @@ Use **Back** (or **Back to Filtered Events** / **All Events** when opened from a
 Available data depends on detector type, camera health, retention, event age, user permissions, and WebID connectivity. A missing panel is not proof that the event had no data; verify the lane, stream, camera, and retention status.
 
 <details class="oscar-video-guide">
-  <summary>Video guide (#13, 19.4s): Review Retained 5-Frame Media, Daily File Output &amp; Adjudicate</summary>
+  <summary>Video guide (#13, 40.5s): Review Retained 5-Frame Media, Daily File Output &amp; Adjudicate</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1084,7 +1084,7 @@ For full rule formulas, false-positive suppression guards, tunable `[min, max]` 
 ![Host, Power & Rules tab displaying read-only Host Hardware & Storage Health telemetry with live Windows 11 WSL 2 VHDX active ext4 and reclaimable slack breakdown, the Windows Maintenance Guidance banner, HTTPS Gateway Certificate status, and the Zero-SSH Host Administration Console](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Video guide (#37, 71s): Triage Predictive Subsystem Health, Post-Maintenance Verification &amp; Fleet Matrix</summary>
+  <summary>Video guide (#37, 70s): Triage Predictive Subsystem Health, Post-Maintenance Verification &amp; Fleet Matrix</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1458,8 +1458,10 @@ Open **USB Backups** (`/usb-backups`, marked by the **USB-trident icon**) to ins
 
 ![Zero-SSH Host Administration Console on Status of Health showing the Connected bridge badge, zero docker.sock inside containers indicator, all six allowlisted host administration sections including the Windows Compact WSL Virtual Disk control, and Recent Host-Admin Tasks](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Ubuntu Host OS & Docker Security Patching inside the Zero-SSH Host Administration Console showing /boot free space, pending security updates, Docker package holds, LTS EOL, Check OS Updates, Export Air-Gapped Manifest, Apply OS Updates, and Redacted Container Logs](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>Video guide (#40, 68.5s): Tune Predictive Maintenance Rules Visually &amp; Run Zero-SSH Host Administration</summary>
+  <summary>Video guide (#40, 69s): Tune Predictive Maintenance Rules Visually &amp; Run Zero-SSH Host Administration</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1696,7 +1698,7 @@ When collecting support data, export a redacted troubleshooting support bundle (
 ![Operator Quick Guide and redacted support bundle export](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>Video guide (#18, 10.9s): Use Operator Quick Guide (?) &amp; Export Redacted Support Bundle</summary>
+  <summary>Video guide (#18, 45.5s): Use Operator Quick Guide (?) &amp; Export Redacted Support Bundle</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

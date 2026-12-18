@@ -888,7 +888,7 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 Η διαθεσιμότητα εξαρτάται από ανιχνευτή, κάμερα, διατήρηση, ηλικία, δικαιώματα και WebID. Κενός πίνακας δεν αποδεικνύει απουσία δεδομένων: ελέγξτε λωρίδα, ροή, κάμερα και διατήρηση.
 
 <details class="oscar-video-guide">
-  <summary>Βιντεοοδηγός (#13, 19.4s): Έλεγχος διατηρούμενων 5 καρέ, ημερήσιου αρχείου &amp; υποβολή αξιολόγησης</summary>
+  <summary>Βιντεοοδηγός (#13, 40.5s): Έλεγχος διατηρούμενων 5 καρέ, ημερήσιου αρχείου &amp; υποβολή αξιολόγησης</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1066,7 +1066,7 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 ![Καρτέλα Συστήματος, Ισχύος και Κανόνων με τηλεμετρία υλικού και αποθήκευσης μόνο για ανάγνωση, ζωντανή ανάλυση ενεργού ext4 και ανακτήσιμου χώρου VHDX σε WSL 2 Windows 11, πλαίσιο οδηγιών συντήρησης Windows, κατάσταση πιστοποιητικού HTTPS και Κονσόλα διαχείρισης χωρίς SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Βιντεοοδηγός (#37, 71s): Αξιολόγηση προγνωστικής υγείας υποσυστημάτων, επαλήθευση μετά τη συντήρηση &amp; πίνακας στόλου</summary>
+  <summary>Βιντεοοδηγός (#37, 70s): Αξιολόγηση προγνωστικής υγείας υποσυστημάτων, επαλήθευση μετά τη συντήρηση &amp; πίνακας στόλου</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1431,8 +1431,10 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 ![Κονσόλα διαχείρισης συστήματος χωρίς SSH στην Κατάσταση υγείας με την ένδειξη Συνδεδεμένο της γέφυρας, τη σήμανση μηδενικού docker.sock εντός κοντέινερ, τις έξι εγκεκριμένες ενότητες συμπεριλαμβανομένης της συμπύκνωσης εικονικού δίσκου WSL σε Windows και τις πρόσφατες εργασίες](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Ενημερώσεις ασφαλείας Ubuntu και Docker στην κονσόλα διαχείρισης κεντρικού υπολογιστή χωρίς SSH με ελεύθερο χώρο /boot, εκκρεμείς ενημερώσεις, κλειδωμένα πακέτα Docker, λήξη LTS, έλεγχο, εξαγωγή offline manifest, εφαρμογή και αρχεία καταγραφής με απόκρυψη](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>Βιντεοοδηγός (#40, 68.5s): Οπτική ρύθμιση κανόνων προγνωστικής συντήρησης &amp; εκτέλεση διαχείρισης συστήματος χωρίς SSH</summary>
+  <summary>Βιντεοοδηγός (#40, 69s): Οπτική ρύθμιση κανόνων προγνωστικής συντήρησης &amp; εκτέλεση διαχείρισης συστήματος χωρίς SSH</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1664,7 +1666,7 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 ![Γρήγορος οδηγός χειριστή και εξαγωγή αποκαθαρμένου πακέτου υποστήριξης](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>Βιντεοοδηγός (#18, 10.9s): Χρήση Γρήγορου οδηγού (?) &amp; εξαγωγή πακέτου υποστήριξης με απόκρυψη μυστικών</summary>
+  <summary>Βιντεοοδηγός (#18, 45.5s): Χρήση Γρήγορου οδηγού (?) &amp; εξαγωγή πακέτου υποστήριξης με απόκρυψη μυστικών</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">

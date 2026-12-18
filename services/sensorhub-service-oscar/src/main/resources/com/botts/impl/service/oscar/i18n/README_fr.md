@@ -888,7 +888,7 @@ Utilisez **Copier l'UUID** pour permettre à un autre opérateur de rechercher l
 Les données disponibles dépendent du détecteur, de la caméra, de la conservation, de l'ancienneté, des droits et de WebID. Un panneau vide ne prouve pas l'absence de données: vérifiez voie, flux, caméra et conservation.
 
 <details class="oscar-video-guide">
-  <summary>Guide vidéo (#13, 19.4s) : Examiner les 5 images conservées, le fichier quotidien et adjuger</summary>
+  <summary>Guide vidéo (#13, 40.5s) : Examiner les 5 images conservées, le fichier quotidien et adjuger</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/13-event-details-adjudication-and-daily-file.mp4" type="video/mp4">
@@ -1066,7 +1066,7 @@ Pour les formules complètes, les garde-fous contre les faux positifs, les borne
 ![Onglet Hôte, alimentation et règles affichant la télémétrie en lecture seule du matériel et du stockage avec détail ext4 actif et espace récupérable du VHDX WSL 2 sous Windows 11, le bandeau d’orientation de maintenance Windows, l’état du certificat HTTPS et la Console d’administration hôte sans SSH](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/64-predictive-subsystem-health-infrastructure.png)
 
 <details class="oscar-video-guide">
-  <summary>Guide vidéo (#37, 71s) : Trier la santé prédictive des sous-systèmes, la vérification après maintenance et la matrice de flotte</summary>
+  <summary>Guide vidéo (#37, 70s) : Trier la santé prédictive des sous-systèmes, la vérification après maintenance et la matrice de flotte</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/37-predictive-subsystem-health.mp4" type="video/mp4">
@@ -1431,8 +1431,10 @@ Ouvrez **Sauvegardes USB** (`/usb-backups`, repéré par l'**icône de trident U
 
 ![Console d’administration hôte sans SSH dans État de santé affichant le badge Connecté du pont, l’indicateur zéro docker.sock dans les conteneurs, les six sections d’administration autorisées incluant le compactage du disque virtuel WSL sous Windows et les tâches récentes](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/69-host-admin-zero-ssh-console.png)
 
+![Correctifs de sécurité Ubuntu et Docker dans la console d'administration hôte sans SSH affichant l'espace libre /boot, les mises à jour en attente, les paquets Docker gelés, la fin de vie LTS, la vérification, l'export de manifeste hors ligne, l'application et les journaux expurgés](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/75-ubuntu-os-docker-security-patching.png)
+
 <details class="oscar-video-guide">
-  <summary>Guide vidéo (#40, 68.5s) : Régler visuellement les règles de maintenance prédictive et exécuter l’administration hôte sans SSH</summary>
+  <summary>Guide vidéo (#40, 69s) : Régler visuellement les règles de maintenance prédictive et exécuter l’administration hôte sans SSH</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/40-visual-diagnostic-rule-editor-and-host-admin-console.mp4" type="video/mp4">
@@ -1664,7 +1666,7 @@ Pour l'assistance technique, exportez une archive de diagnostic expurgée (`.zip
 ![Guide rapide opérateur et exportation d'archive d'assistance expurgée](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/34-viewer-help-support-bundle.png)
 
 <details class="oscar-video-guide">
-  <summary>Guide vidéo (#18, 10.9s) : Utiliser le Guide rapide (?) et exporter l’archive d’assistance masquée</summary>
+  <summary>Guide vidéo (#18, 45.5s) : Utiliser le Guide rapide (?) et exporter l’archive d’assistance masquée</summary>
 
   <video controls loading="lazy" width="720" height="405" preload="none" playsinline>
     <source src="/video-guides/videos/18-operator-help-and-support-bundle.mp4" type="video/mp4">
