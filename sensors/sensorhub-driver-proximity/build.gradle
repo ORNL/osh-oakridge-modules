@@ -4,7 +4,7 @@ version = "1.0.0"
 
 dependencies {
     implementation "org.sensorhub:sensorhub-core:${oshCoreVersion}"
-    implementation "com.pi4j:pi4j-core:1.2"
+    implementation "com.pi4j:pi4j-core:1.4"
     testImplementation("junit:junit:4.13.2")
 }
 
