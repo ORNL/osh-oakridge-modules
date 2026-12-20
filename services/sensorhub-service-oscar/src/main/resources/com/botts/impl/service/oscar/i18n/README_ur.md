@@ -728,6 +728,8 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 ![OSCAR-MIKE Phone Detector in /admin and Live Telemetry on /map](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/72-oscar-mike-phone-admin-and-map.png)
 
+![OSCAR-MIKE فون QR پیئرنگ اور لین باؤنڈ oscar_mob_* Bearer ٹوکن لائف سائیکل](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/76-phone-qr-pairing-and-token-lifecycle.png)
+
 <details class="oscar-video-guide">
   <summary>ویڈیو گائیڈ (#43): OSCAR-MIKE فون ڈیٹیکٹرز، mobile-ingest کردار اور Hub</summary>
 

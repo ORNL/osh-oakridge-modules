@@ -743,6 +743,8 @@ Lane02,lane02,true,35.8859,-84.2119,north-gate;secondary,Aspect,192.0.2.11,502,1
 
 ![Τηλέφωνο OSCAR-MIKE στο /admin και ζωντανή τηλεμετρία στον /map](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/72-oscar-mike-phone-admin-and-map.png)
 
+![Κωδικός QR σύζευξης OSCAR-MIKE και κύκλος ζωής Bearer token oscar_mob_*](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/76-phone-qr-pairing-and-token-lifecycle.png)
+
 <details class="oscar-video-guide">
   <summary>Βιντεοοδηγός (#43): Τηλέφωνα OSCAR-MIKE, Ρόλος mobile-ingest &amp; Διαδρομή Hub</summary>
 

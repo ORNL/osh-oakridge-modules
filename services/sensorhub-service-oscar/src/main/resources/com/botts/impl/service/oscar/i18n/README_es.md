@@ -743,6 +743,8 @@ En `/admin/` → **Detectores Móviles** → **Añadir detector móvil**, selecc
 
 ![Teléfono OSCAR-MIKE en /admin y telemetría en vivo en /map](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/72-oscar-mike-phone-admin-and-map.png)
 
+![Código QR de emparejamiento OSCAR-MIKE y ciclo de vida del token Bearer oscar_mob_*](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/76-phone-qr-pairing-and-token-lifecycle.png)
+
 <details class="oscar-video-guide">
   <summary>Videoguía (#43): Detectores Telefónicos OSCAR-MIKE, Rol mobile-ingest y Ruta Hub</summary>
 

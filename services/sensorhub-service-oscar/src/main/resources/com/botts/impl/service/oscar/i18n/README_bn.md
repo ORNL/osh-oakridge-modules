@@ -728,6 +728,8 @@ Lane System ইনিশিয়ালাইজ হওয়ার সময়
 
 ![OSCAR-MIKE Phone Detector in /admin and Live Telemetry on /map](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/72-oscar-mike-phone-admin-and-map.png)
 
+![OSCAR-MIKE ফোন QR পেয়ারিং ও লেন-বাউন্ড oscar_mob_* Bearer টোকেন লাইফসাইকেল](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/76-phone-qr-pairing-and-token-lifecycle.png)
+
 <details class="oscar-video-guide">
   <summary>ভিডিও গাইড (#43): OSCAR-MIKE ফোন ডিটেক্টর, mobile-ingest ভূমিকা ও Hub</summary>
 
