@@ -759,6 +759,8 @@ In addition to `RS-350` backpacks and `Kromek D5` walkers, `/admin/` → **Mobil
 
 ![OSCAR-MIKE Phone Detector Provisioning in /admin and Live Telemetry Popup on /map](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/72-oscar-mike-phone-admin-and-map.png)
 
+![Pair OSCAR-MIKE Phone QR Code and Lane-Bound oscar_mob_* Bearer Token Lifecycle](https://raw.githubusercontent.com/ORNL/osh-oakridge-modules/main/docs/oscar-operator-manual/images/76-phone-qr-pairing-and-token-lifecycle.png)
+
 <details class="oscar-video-guide">
   <summary>Video guide (#43): Configure OSCAR-MIKE Phone Detectors, mobile-ingest Role &amp; Hub Ingest</summary>
 
