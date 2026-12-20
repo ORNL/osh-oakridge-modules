@@ -87,6 +87,31 @@ public class N42ValidationAndEmlSupplyChainTest {
     }
 
     @Test
+    public void validateSpectroscopicXmlAcceptsRadSamplerDataAndEnforcesSameSecurityGuards() {
+        String sycloneXml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                + "<RadSamplerData xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">"
+                + "<PileUpRejectionOn>true</PileUpRejectionOn><Neutrons>1</Neutrons>"
+                + "</RadSamplerData>";
+        // Secondary inspection / WebID accepts RadComm Syclone <RadSamplerData>
+        RADHelper.validateSpectroscopicXml(sycloneXml.getBytes(StandardCharsets.UTF_8));
+        // Strict phone-ingest validateN42Xml still rejects non-N42 roots
+        assertThrows(IllegalArgumentException.class,
+                () -> RADHelper.validateN42Xml(sycloneXml.getBytes(StandardCharsets.UTF_8)));
+
+        // XXE / DOCTYPE inside <RadSamplerData> must still fail closed
+        String sycloneXxe = "<?xml version=\"1.0\"?>\n"
+                + "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>\n"
+                + "<RadSamplerData><Note>&xxe;</Note></RadSamplerData>";
+        assertThrows(IllegalArgumentException.class,
+                () -> RADHelper.validateSpectroscopicXml(sycloneXxe.getBytes(StandardCharsets.UTF_8)));
+
+        // Arbitrary HTML/SVG roots must still fail closed
+        String htmlPayload = "<html><body><script>alert(1)</script></body></html>";
+        assertThrows(IllegalArgumentException.class,
+                () -> RADHelper.validateSpectroscopicXml(htmlPayload.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    @Test
     public void emlSupplyChainPolicyEnforcesSha256AllowlistAndEd25519Signatures() throws Exception {
         Path archive = tmp.newFile("custom-eml.zip").toPath();
         byte[] payload = "fake-eml-archive-bytes-v4520".getBytes(StandardCharsets.UTF_8);
