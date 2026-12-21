@@ -260,13 +260,26 @@ public final class AdminLaneAndServiceFacade {
         validateMobileDetectorConfigJson(configObj);
         if (!configObj.has("uniqueID") || configObj.get("uniqueID").isJsonNull()
                 || configObj.get("uniqueID").getAsString().isBlank()) {
-            String slug = name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-").replaceAll("(^-|-$)", "");
+            // OSCAR-MIKE lane keys are at most 64 characters (PhonePushSensor.LANE_KEY).
+            // Build the slug linearly to avoid polynomial regex backtracking on untrusted names.
+            StringBuilder slugBuilder = new StringBuilder(Math.min(name.length(), 64));
+            boolean prevDash = true;
+            for (int i = 0; i < name.length() && slugBuilder.length() < 64; i++) {
+                char c = Character.toLowerCase(name.charAt(i));
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                    slugBuilder.append(c);
+                    prevDash = false;
+                } else if (!prevDash) {
+                    slugBuilder.append('-');
+                    prevDash = true;
+                }
+            }
+            while (slugBuilder.length() > 0 && slugBuilder.charAt(slugBuilder.length() - 1) == '-') {
+                slugBuilder.setLength(slugBuilder.length() - 1);
+            }
+            String slug = slugBuilder.toString();
             if (slug.isEmpty()) {
                 slug = UUID.randomUUID().toString().substring(0, 8);
-            }
-            if (slug.length() > 64) {
-                // OSCAR-MIKE lane keys are at most 64 characters (PhonePushSensor.LANE_KEY)
-                slug = slug.substring(0, 64).replaceAll("-+$", "");
             }
             configObj.addProperty("uniqueID", "urn:osh:system:lane:" + slug);
         }
