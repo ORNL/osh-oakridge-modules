@@ -121,7 +121,9 @@ final class PasskeyAndInviteFlowHandler {
             response.sendRedirect(response.encodeRedirectURL(redirectTarget));
         } catch (IllegalArgumentException | SecurityException e) {
             htmlRenderer.renderEnrollPage(request, response, rawToken.trim(), previewProfile, redirectTarget,
-                    lang, true, e.getMessage(), rpSupported);
+                    lang, true,
+                    "Unable to complete enrollment. Verify that your password meets the 14-character policy and the invite link is still valid.",
+                    rpSupported);
         }
     }
 

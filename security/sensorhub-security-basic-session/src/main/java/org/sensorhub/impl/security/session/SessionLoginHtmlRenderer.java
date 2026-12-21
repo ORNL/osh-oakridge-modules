@@ -407,7 +407,7 @@ final class SessionLoginHtmlRenderer {
                 .append(".error{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:.6rem .75rem;border-radius:.4rem;font-size:.9rem;margin:.75rem 0}")
                 .append("</style></head><body><main><h1>").append(escapeHtml(welcomeTitle)).append("</h1>");
 
-        if (rawToken == null || profile == null) {
+        if (rawToken == null || profile == null || !rawToken.matches("^[A-Za-z0-9._-]{8,256}$")) {
             bodyHtml.append("<p class=\"error\" role=\"alert\">").append(escapeHtml(invalidInviteMsg)).append("</p>")
                     .append("<a class=\"btn-link primary-btn\" href=\"").append(LOGIN_PATH).append("\">")
                     .append(escapeHtml(copy.submit)).append("</a></main></body></html>");
@@ -563,20 +563,18 @@ final class SessionLoginHtmlRenderer {
         if (underscore >= 0)
             cleaned = cleaned.substring(0, underscore);
         switch (cleaned) {
-            case "en":
-            case "es":
-            case "fr":
-            case "el":
-            case "zh":
-            case "hi":
-            case "ar":
-            case "bn":
-            case "pt":
-            case "ru":
-            case "ur":
-                return cleaned;
-            default:
-                return null;
+            case "en": return "en";
+            case "es": return "es";
+            case "fr": return "fr";
+            case "el": return "el";
+            case "zh": return "zh";
+            case "hi": return "hi";
+            case "ar": return "ar";
+            case "bn": return "bn";
+            case "pt": return "pt";
+            case "ru": return "ru";
+            case "ur": return "ur";
+            default: return null;
         }
     }
 
@@ -591,17 +589,12 @@ final class SessionLoginHtmlRenderer {
     static String escapeHtml(String value) {
         if (value == null)
             return "";
-        StringBuilder escaped = new StringBuilder(value.length());
-        for (int i = 0; i < value.length(); i++) {
-            switch (value.charAt(i)) {
-                case '&': escaped.append("&amp;"); break;
-                case '"': escaped.append("&quot;"); break;
-                case '<': escaped.append("&lt;"); break;
-                case '>': escaped.append("&gt;"); break;
-                default: escaped.append(value.charAt(i));
-            }
-        }
-        return escaped.toString();
+        return value
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
     }
 
     private static String renderLanguageLink(String code, String label, String activeLang, String encodedContinue) {

@@ -510,7 +510,31 @@ public class CambioConverter {
         if (!SAFE_EXTENSION_BODY.matcher(extBody).matches()) {
             throw new IOException("Invalid spectrum file extension: must match ^[a-zA-Z0-9]{1,8}$");
         }
-        return "." + extBody;
+        switch (extBody.toLowerCase(Locale.ROOT)) {
+            case "n42": return ".n42";
+            case "spe": return ".spe";
+            case "chn": return ".chn";
+            case "xml": return ".xml";
+            case "pcf": return ".pcf";
+            case "spc": return ".spc";
+            case "cnf": return ".cnf";
+            case "tka": return ".tka";
+            case "txt": return ".txt";
+            case "csv": return ".csv";
+            case "phd": return ".phd";
+            case "mca": return ".mca";
+            case "dat": return ".dat";
+            case "bin": return ".bin";
+            case "json": return ".json";
+            case "lis": return ".lis";
+            case "lzs": return ".lzs";
+            case "mps": return ".mps";
+            case "aram": return ".aram";
+            case "htm": return ".htm";
+            case "html": return ".html";
+            case "tmp": return ".tmp";
+            default: return ".bin";
+        }
     }
 
     public File createTempFile(InputStream inputStream, String filename) throws IOException {
@@ -542,12 +566,14 @@ public class CambioConverter {
     }
 
     static File createDataTempFile(String prefix, String extension) throws IOException {
-        if (extension != null && !extension.isEmpty()) {
-            if (!extension.startsWith(".") || !SAFE_EXTENSION_BODY.matcher(extension.substring(1)).matches()) {
-                throw new IOException("Invalid temporary file extension");
-            }
+        String safeExtension = (extension == null || extension.isEmpty()) ? "" : sanitizeTempExtension("f" + extension);
+        Path tempDir = dataTempDirectory().toPath().toRealPath();
+        Path created = Files.createTempFile(tempDir, prefix, safeExtension).toAbsolutePath().normalize();
+        if (!created.startsWith(tempDir)) {
+            Files.deleteIfExists(created);
+            throw new IOException("Temporary file resolved outside managed data temp directory");
         }
-        return File.createTempFile(prefix, extension, dataTempDirectory());
+        return created.toFile();
     }
 
     static File dataTempDirectory() throws IOException {

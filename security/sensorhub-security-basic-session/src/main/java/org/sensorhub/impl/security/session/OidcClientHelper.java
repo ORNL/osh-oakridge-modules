@@ -116,6 +116,12 @@ public final class OidcClientHelper {
             long expiresAt
     ) {}
 
+    String resolveTrustedAuthorizationEndpoint(BasicSessionConfig config) throws IOException, InterruptedException {
+        HttpClient client = clientFor(config);
+        CachedDiscovery disc = discover(client, config.oidcIssuerUrl);
+        return disc.authorizationEndpoint();
+    }
+
     public String buildAuthorizationUrl(BasicSessionConfig config,
                                         String redirectUri,
                                         String state,

@@ -196,6 +196,10 @@ final class SessionLifecycleHelper {
     }
 
     void setSessionCookie(HttpServletResponse response, String value, boolean persistentCookie) {
+        if (value == null || !value.matches("^[A-Za-z0-9._~+/-]{1,512}$")) {
+            throw new IllegalArgumentException("Invalid session cookie token");
+        }
+        String safeValue = value.replace("\r", "").replace("\n", "");
         String maxAgeAttr = "";
         if (persistentCookie) {
             long effectiveMaxAge = persistentCookieMaxAgeSeconds;
@@ -204,7 +208,7 @@ final class SessionLifecycleHelper {
             }
             maxAgeAttr = "; Max-Age=" + effectiveMaxAge;
         }
-        response.addHeader("Set-Cookie", cookieName + "=" + value + maxAgeAttr + cookieAttributes());
+        response.addHeader("Set-Cookie", cookieName + "=" + safeValue + maxAgeAttr + cookieAttributes());
     }
 
     void expireCookie(HttpServletResponse response) {
@@ -216,7 +220,11 @@ final class SessionLifecycleHelper {
     }
 
     void setLanguageCookie(HttpServletResponse response, String lang) {
-        response.addHeader("Set-Cookie", LANGUAGE_COOKIE_NAME + "=" + lang
+        String safeLang = SessionLoginHtmlRenderer.normalizeSupportedLanguage(lang);
+        if (safeLang == null) {
+            safeLang = "en";
+        }
+        response.addHeader("Set-Cookie", LANGUAGE_COOKIE_NAME + "=" + safeLang
                 + "; Path=/; Max-Age=" + LANGUAGE_COOKIE_MAX_AGE
                 + "; SameSite=Lax" + (secureCookie ? "; Secure" : ""));
     }

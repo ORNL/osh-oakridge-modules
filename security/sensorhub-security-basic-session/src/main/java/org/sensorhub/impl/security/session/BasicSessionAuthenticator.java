@@ -512,10 +512,12 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             credentialAuth.invalidateBasicAuthCache(username);
             response.sendRedirect(response.encodeRedirectURL(redirectTarget));
         } catch (SecurityException e) {
-            htmlRenderer.renderPasswordChange(response, HttpServletResponse.SC_FORBIDDEN, e.getMessage(),
+            htmlRenderer.renderPasswordChange(response, HttpServletResponse.SC_FORBIDDEN,
+                    "Current password is incorrect.",
                     redirectTarget, copy, requireCurrentPassword);
         } catch (IllegalArgumentException e) {
-            htmlRenderer.renderPasswordChange(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage(),
+            htmlRenderer.renderPasswordChange(response, HttpServletResponse.SC_BAD_REQUEST,
+                    "New password does not satisfy the password policy (minimum 14 characters).",
                     redirectTarget, copy, requireCurrentPassword);
         }
     }
@@ -543,8 +545,14 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
 
         String callbackUri = sessionHelper.buildExternalOrigin(request) + LOGIN_OIDC_CALLBACK_PATH;
         try {
+            String expectedEndpoint = oidcClient.resolveTrustedAuthorizationEndpoint(config);
             String authUrl = oidcClient.buildAuthorizationUrl(
                     config, callbackUri, stateChallenge.challenge(), nonce, codeVerifier);
+            if (expectedEndpoint == null || expectedEndpoint.isBlank()
+                    || !authUrl.startsWith(expectedEndpoint)
+                    || authUrl.indexOf('\r') >= 0 || authUrl.indexOf('\n') >= 0) {
+                throw new IllegalStateException("OIDC authorization URL failed trusted endpoint verification");
+            }
             response.sendRedirect(authUrl);
         } catch (Exception e) {
             log.warn("OIDC discovery/redirect failed (internet/IdP may be offline): {}", e.getMessage());
@@ -599,8 +607,9 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             log.warn("OIDC callback rejected due to local account collision: {}", collision.getMessage());
             syslogForwarder.forwardAuthFailure(
                     "oidc", null, clientIp, HttpServletResponse.SC_FORBIDDEN,
-                    collision.getMessage(), LOGIN_OIDC_CALLBACK_PATH);
-            htmlRenderer.renderLoginWithStatus(response, HttpServletResponse.SC_FORBIDDEN, collision.getMessage(),
+                    "OIDC local account collision", LOGIN_OIDC_CALLBACK_PATH);
+            htmlRenderer.renderLoginWithStatus(response, HttpServletResponse.SC_FORBIDDEN,
+                    "A local OSCAR account with this username already exists. Contact your site administrator.",
                     pending.redirectTarget(), lang);
         } catch (Exception e) {
             log.warn("OIDC callback verification failed: {}", e.getMessage());
