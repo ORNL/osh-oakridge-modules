@@ -304,11 +304,11 @@ public final class OidcClientHelper {
         return built;
     }
 
-    private static List<Path> collectPemCertificateFiles(Path configuredPath) throws IOException {
+    static List<Path> collectPemCertificateFiles(Path configuredPath) throws IOException {
         if (!Files.exists(configuredPath, LinkOption.NOFOLLOW_LINKS))
-            throw new IOException("Configured OIDC CA certificate path does not exist: " + configuredPath);
+            throw new IOException("Configured CA certificate path does not exist: " + configuredPath);
         if (Files.isSymbolicLink(configuredPath))
-            throw new IOException("Configured OIDC CA certificate path must not be a symbolic link: " + configuredPath);
+            throw new IOException("Configured CA certificate path must not be a symbolic link: " + configuredPath);
 
         List<Path> files = new ArrayList<>();
         if (Files.isRegularFile(configuredPath, LinkOption.NOFOLLOW_LINKS)) {

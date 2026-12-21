@@ -1517,6 +1517,86 @@ public class BasicSessionAuthenticatorTest
             assertNotNull("resolveTlsSpkiSha256(false) still hashes CA cert",
                 BasicSessionAuthenticator.resolveTlsSpkiSha256(false));
 
+            // 2-tier OSCAR Local Site Root CA (Issuer = CN=OSCAR Local Root CA (<cn>)) produces a valid SPKI pin
+            // and yields the EXACT SAME pin across a planned same-key leaf renewal (different serial & validity).
+            java.time.Instant now = java.time.Instant.now();
+            KeyPair localRootCaKeys = TestX509CertUtil.generateEcKeyPair();
+            KeyPair leafKeys = TestX509CertUtil.generateEcKeyPair();
+            java.security.cert.X509Certificate localRootCa = TestX509CertUtil.issueCert(
+                "OSCAR Local Root CA (lan.oscar.local)", null, localRootCaKeys.getPrivate(),
+                "OSCAR Local Root CA (lan.oscar.local)", null, localRootCaKeys.getPublic(),
+                true, List.of(), List.of(),
+                now.minusSeconds(3600), now.plusSeconds(10L * 365 * 86_400));
+            java.security.cert.X509Certificate leafV1 = TestX509CertUtil.issueCert(
+                "OSCAR Local Root CA (lan.oscar.local)", null, localRootCaKeys.getPrivate(),
+                "lan.oscar.local", null, leafKeys.getPublic(),
+                false, List.of("lan.oscar.local"), List.of(),
+                now.minusSeconds(3600), now.plusSeconds(365L * 86_400));
+            java.security.cert.X509Certificate leafV2RenewedSameKey = TestX509CertUtil.issueCert(
+                "OSCAR Local Root CA (lan.oscar.local)", null, localRootCaKeys.getPrivate(),
+                "lan.oscar.local", null, leafKeys.getPublic(),
+                false, List.of("lan.oscar.local"), List.of(),
+                now.plusSeconds(60), now.plusSeconds(2L * 365 * 86_400));
+
+            Path twoTierDir = tempFolder.newFolder("two-tier-pki").toPath();
+            Path leafV1File = twoTierDir.resolve("tls_certificate.pem");
+            Files.writeString(leafV1File, TestX509CertUtil.toPem(leafV1), StandardCharsets.UTF_8);
+            System.setProperty("oscar.tls.cert.path", leafV1File.toString());
+            String twoTierPinV1 = BasicSessionAuthenticator.resolveTlsSpkiSha256(true);
+            assertNotNull("2-tier Local Root CA leaf cert must produce SPKI pin", twoTierPinV1);
+            assertEquals(32, java.util.Base64.getDecoder().decode(twoTierPinV1).length);
+
+            Path leafV2File = twoTierDir.resolve("tls_certificate_renewed.pem");
+            Files.writeString(leafV2File, TestX509CertUtil.toPem(leafV2RenewedSameKey), StandardCharsets.UTF_8);
+            System.setProperty("oscar.tls.cert.path", leafV2File.toString());
+            String twoTierPinV2 = BasicSessionAuthenticator.resolveTlsSpkiSha256(true);
+            assertEquals("Same-key renewed 2-tier leaf cert must keep identical spkiSha256", twoTierPinV1, twoTierPinV2);
+
+            // Multi-RDN spoofed issuer (CN=OSCAR Local Root CA (...),O=External CA) MUST be rejected
+            KeyPair spoofCaKeys = TestX509CertUtil.generateEcKeyPair();
+            java.security.cert.X509Certificate spoofLeaf = TestX509CertUtil.issueCert(
+                "OSCAR Local Root CA (lan.oscar.local)", "External CA", spoofCaKeys.getPrivate(),
+                "lan.oscar.local", null, leafKeys.getPublic(),
+                false, List.of("lan.oscar.local"), List.of(),
+                now.minusSeconds(3600), now.plusSeconds(365L * 86_400));
+            Path spoofFile = tempFolder.newFile("spoof-ca-leaf.pem").toPath();
+            Files.writeString(spoofFile, TestX509CertUtil.toPem(spoofLeaf), StandardCharsets.UTF_8);
+            System.setProperty("oscar.tls.cert.path", spoofFile.toString());
+            assertEquals("Multi-RDN external CA must not auto-pin", null,
+                BasicSessionAuthenticator.resolveTlsSpkiSha256(true));
+
+            // Sibling local-ca.crt cryptographic verification also recognizes local PKI while still rejecting external CA
+            Path siblingDir = tempFolder.newFolder("sibling-ca-pki").toPath();
+            KeyPair customLocalCaKeys = TestX509CertUtil.generateEcKeyPair();
+            java.security.cert.X509Certificate customLocalCa = TestX509CertUtil.issueCert(
+                "Site Offline PKI Root", null, customLocalCaKeys.getPrivate(),
+                "Site Offline PKI Root", null, customLocalCaKeys.getPublic(),
+                true, List.of(), List.of(),
+                now.minusSeconds(3600), now.plusSeconds(10L * 365 * 86_400));
+            java.security.cert.X509Certificate customLocalLeaf = TestX509CertUtil.issueCert(
+                "Site Offline PKI Root", null, customLocalCaKeys.getPrivate(),
+                "site-node.local", null, leafKeys.getPublic(),
+                false, List.of("site-node.local"), List.of(),
+                now.minusSeconds(3600), now.plusSeconds(365L * 86_400));
+            Files.writeString(siblingDir.resolve("local-ca.crt"), TestX509CertUtil.toPem(customLocalCa), StandardCharsets.UTF_8);
+            Path customLeafFile = siblingDir.resolve("tls_certificate.pem");
+            Files.writeString(customLeafFile, TestX509CertUtil.toPem(customLocalLeaf), StandardCharsets.UTF_8);
+            System.setProperty("oscar.tls.cert.path", customLeafFile.toString());
+            assertEquals("Leaf signed by sibling local-ca.crt must produce SPKI pin", twoTierPinV1,
+                BasicSessionAuthenticator.resolveTlsSpkiSha256(true));
+
+            // External CA cert next to an unrelated local-ca.crt must STILL return null
+            Path externalInSiblingDir = siblingDir.resolve("external-leaf.pem");
+            Files.writeString(externalInSiblingDir, caSignedPem, StandardCharsets.UTF_8);
+            System.setProperty("oscar.tls.cert.path", externalInSiblingDir.toString());
+            assertEquals("External CA cert must not verify against unrelated sibling local-ca.crt", null,
+                BasicSessionAuthenticator.resolveTlsSpkiSha256(true));
+
+            // Also verify sibling local-ca.crt with the standard 2-tier root cert present
+            Files.writeString(twoTierDir.resolve("local-ca.crt"), TestX509CertUtil.toPem(localRootCa), StandardCharsets.UTF_8);
+            System.setProperty("oscar.tls.cert.path", leafV1File.toString());
+            assertEquals(twoTierPinV1, BasicSessionAuthenticator.resolveTlsSpkiSha256(true));
+
             // When accessed through Mode-3 Federation Hub (X-Oscar-Tunnel-Secret present),
             // POST /admin/mobile-tokens must omit spkiSha256 even if a self-signed cert is mounted locally.
             System.setProperty("oscar.tls.cert.path", selfSignedFile.toString());
