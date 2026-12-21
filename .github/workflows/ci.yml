@@ -81,6 +81,7 @@ jobs:
             --tests org.sensorhub.impl.utils.rad.output.OccupancyOutputConcurrencyTest \
             --tests org.sensorhub.impl.utils.rad.model.OccupancyExtendedSchemaCompatibilityTest \
             --tests org.sensorhub.impl.utils.rad.RadHelperXxeAndExtensionPolicyTest \
+            --tests org.sensorhub.impl.utils.rad.SpectroscopyAdversarialParserTest \
             --tests org.sensorhub.impl.utils.rad.webid.WebIdAnalyzerXmlEscapingTest
 
           ./gradlew --no-parallel \
