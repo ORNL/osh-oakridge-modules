@@ -19,6 +19,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -553,7 +554,17 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                     || authUrl.indexOf('\r') >= 0 || authUrl.indexOf('\n') >= 0) {
                 throw new IllegalStateException("OIDC authorization URL failed trusted endpoint verification");
             }
-            response.sendRedirect(authUrl);
+            URI expectedUri = URI.create(expectedEndpoint);
+            URI authUri = URI.create(authUrl);
+            String trustedHost = expectedUri.getHost();
+            if (trustedHost != null && !trustedHost.isBlank()
+                    && trustedHost.equals(authUri.getHost())
+                    && Objects.equals(expectedUri.getScheme(), authUri.getScheme())
+                    && expectedUri.getPort() == authUri.getPort()) {
+                response.sendRedirect(authUri.toASCIIString());
+            } else {
+                throw new IllegalStateException("OIDC authorization URL host did not match trusted discovery endpoint");
+            }
         } catch (Exception e) {
             log.warn("OIDC discovery/redirect failed (internet/IdP may be offline): {}", e.getMessage());
             syslogForwarder.forwardAuthFailure(

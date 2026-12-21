@@ -106,12 +106,12 @@ final class SessionLoginHtmlRenderer {
                                String lang) throws IOException {
         LoginCopy copy = LoginCopy.forLanguage(lang);
         String error = (errorText != null && !errorText.isBlank())
-                ? "<p class=\"error\" role=\"alert\">" + escapeHtml(errorText) + "</p>"
+                ? "<p class=\"error\" role=\"alert\">" + htmlEscape(errorText) + "</p>"
                 : "";
         String continueInput = "<input type=\"hidden\" name=\"continue\" value=\""
-                + escapeHtml(redirectTarget) + "\">";
+                + htmlEscape(redirectTarget) + "\">";
         String langInput = "<input type=\"hidden\" name=\"lang\" value=\""
-                + escapeHtml(copy.lang) + "\">";
+                + htmlEscape(copy.lang) + "\">";
         String encodedContinue = URLEncoder.encode(redirectTarget, StandardCharsets.UTF_8);
 
         String keepSignedInHtml = "";
@@ -119,16 +119,16 @@ final class SessionLoginHtmlRenderer {
             keepSignedInHtml = "<input type=\"hidden\" name=\"keepSignedInPresent\" value=\"1\">"
                     + "<label class=\"checkbox-row\" for=\"keep-signed-in\">"
                     + "<input id=\"keep-signed-in\" name=\"keepSignedIn\" type=\"checkbox\" value=\"true\" checked>"
-                    + "<span>" + escapeHtml(copy.keepSignedIn) + "</span></label>";
+                    + "<span>" + htmlEscape(copy.keepSignedIn) + "</span></label>";
         }
 
         String passkeySection = "<div id=\"passkey-section\" class=\"alt-auth\" hidden>"
-                + "<div class=\"divider\"><span>" + escapeHtml(copy.orDivider) + "</span></div>"
+                + "<div class=\"divider\"><span>" + htmlEscape(copy.orDivider) + "</span></div>"
                 + "<button type=\"button\" id=\"passkey-signin-btn\" class=\"secondary-btn\""
-                + " data-unknown-msg=\"" + escapeHtml(copy.passkeyUnknown) + "\""
-                + " data-error-msg=\"" + escapeHtml(copy.passkeyFailed) + "\""
-                + " data-blocked-msg=\"" + escapeHtml(copy.passkeyBlocked) + "\">"
-                + escapeHtml(copy.passkeySignIn) + "</button>"
+                + " data-unknown-msg=\"" + htmlEscape(copy.passkeyUnknown) + "\""
+                + " data-error-msg=\"" + htmlEscape(copy.passkeyFailed) + "\""
+                + " data-blocked-msg=\"" + htmlEscape(copy.passkeyBlocked) + "\">"
+                + htmlEscape(copy.passkeySignIn) + "</button>"
                 + "<p id=\"passkey-status\" class=\"error\" role=\"alert\" hidden></p>"
                 + "</div>";
 
@@ -138,12 +138,12 @@ final class SessionLoginHtmlRenderer {
                     ? "Organization SSO"
                     : config.oidcProviderName.trim();
             String ssoLabel = copy.ssoSignInPrefix + " " + provider;
-            String oidcHref = LOGIN_OIDC_PATH + "?continue=" + escapeHtml(encodedContinue);
+            String oidcHref = LOGIN_OIDC_PATH + "?continue=" + htmlEscape(encodedContinue);
             oidcSection = "<div class=\"alt-auth\"><a class=\"sso-link\" href=\"" + oidcHref + "\">"
-                    + escapeHtml(ssoLabel) + "</a></div>";
+                    + htmlEscape(ssoLabel) + "</a></div>";
         }
 
-        String langNav = "<nav class=\"langs\" aria-label=\"" + escapeHtml(copy.languageAria) + "\">"
+        String langNav = "<nav class=\"langs\" aria-label=\"" + htmlEscape(copy.languageAria) + "\">"
                 + renderLanguageLink("en", "English", copy.lang, encodedContinue)
                 + "<span aria-hidden=\"true\">&middot;</span>"
                 + renderLanguageLink("es", "Espa\u00f1ol", copy.lang, encodedContinue)
@@ -167,10 +167,10 @@ final class SessionLoginHtmlRenderer {
                 + renderLanguageLink("ur", "\u0627\u0631\u062f\u0648", copy.lang, encodedContinue)
                 + "</nav>";
 
-        String page = "<!doctype html><html lang=\"" + escapeHtml(copy.lang)
+        String page = "<!doctype html><html lang=\"" + htmlEscape(copy.lang)
                 + "\" dir=\"" + directionForLanguage(copy.lang) + "\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<title>" + escapeHtml(copy.title) + "</title><style>"
+                + "<title>" + htmlEscape(copy.title) + "</title><style>"
                 + "body{font:16px system-ui,-apple-system,sans-serif;background:#f4f6f8;color:#0f172a;"
                 + "display:grid;place-items:center;min-height:100vh;margin:0}"
                 + "main{background:#fff;padding:2rem;border-radius:.65rem;box-shadow:0 6px 24px #0f172a18;"
@@ -197,22 +197,22 @@ final class SessionLoginHtmlRenderer {
                 + ".langs{margin-top:1.35rem;padding-top:.85rem;border-top:1px solid #e2e8f0;"
                 + "display:flex;flex-wrap:wrap;justify-content:center;gap:.45rem;font-size:.875rem;color:#475569}"
                 + ".langs a{color:#0f4c81;text-decoration:none}.langs a[aria-current=\"true\"]{font-weight:700;color:#0f172a;text-decoration:underline}"
-                + "</style></head><body><main><h1>OSCAR</h1><p class=\"sub\">" + escapeHtml(copy.subtitle) + "</p>"
+                + "</style></head><body><main><h1>OSCAR</h1><p class=\"sub\">" + htmlEscape(copy.subtitle) + "</p>"
                 + error + "<form method=\"post\" action=\"" + LOGIN_PATH + "\">"
                 + continueInput + langInput
-                + "<label for=\"username\">" + escapeHtml(copy.username) + "</label>"
+                + "<label for=\"username\">" + htmlEscape(copy.username) + "</label>"
                 + "<input id=\"username\" name=\"username\" type=\"text\" required maxlength=\"256\" autofocus"
                 + " autocomplete=\"username webauthn\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\" enterkeyhint=\"next\">"
-                + "<label for=\"current-password\">" + escapeHtml(copy.password) + "</label>"
+                + "<label for=\"current-password\">" + htmlEscape(copy.password) + "</label>"
                 + "<div class=\"pw-wrap\">"
                 + "<input id=\"current-password\" name=\"password\" type=\"password\" required maxlength=\"4096\""
                 + " autocomplete=\"current-password\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\" enterkeyhint=\"done\">"
                 + "<button type=\"button\" id=\"toggle-password\" class=\"pw-toggle\" aria-controls=\"current-password\""
-                + " aria-pressed=\"false\" data-show-label=\"" + escapeHtml(copy.showPassword) + "\""
-                + " data-hide-label=\"" + escapeHtml(copy.hidePassword) + "\" hidden>" + escapeHtml(copy.showPassword) + "</button>"
+                + " aria-pressed=\"false\" data-show-label=\"" + htmlEscape(copy.showPassword) + "\""
+                + " data-hide-label=\"" + htmlEscape(copy.hidePassword) + "\" hidden>" + htmlEscape(copy.showPassword) + "</button>"
                 + "</div>"
                 + keepSignedInHtml
-                + "<button type=\"submit\">" + escapeHtml(copy.submit) + "</button></form>"
+                + "<button type=\"submit\">" + htmlEscape(copy.submit) + "</button></form>"
                 + passkeySection
                 + oidcSection
                 + langNav
@@ -235,18 +235,18 @@ final class SessionLoginHtmlRenderer {
                               LoginCopy copy,
                               boolean requireCurrentPassword) throws IOException {
         String error = (errorMsg != null && !errorMsg.isBlank())
-                ? "<p class=\"error\" role=\"alert\">" + escapeHtml(errorMsg) + "</p>"
+                ? "<p class=\"error\" role=\"alert\">" + htmlEscape(errorMsg) + "</p>"
                 : "";
         String currentPasswordHtml = requireCurrentPassword
-                ? "<label for=\"current-password\">" + escapeHtml(copy.currentPasswordLabel) + "</label>"
+                ? "<label for=\"current-password\">" + htmlEscape(copy.currentPasswordLabel) + "</label>"
                 + "<input id=\"current-password\" name=\"currentPassword\" type=\"password\" required maxlength=\"4096\""
                 + " autocomplete=\"current-password\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\" autofocus>"
                 : "";
         String newPasswordAutofocus = requireCurrentPassword ? "" : " autofocus";
-        String page = "<!doctype html><html lang=\"" + escapeHtml(copy.lang)
+        String page = "<!doctype html><html lang=\"" + htmlEscape(copy.lang)
                 + "\" dir=\"" + directionForLanguage(copy.lang) + "\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<title>" + escapeHtml(copy.changePasswordTitle) + "</title><style>"
+                + "<title>" + htmlEscape(copy.changePasswordTitle) + "</title><style>"
                 + "body{font:16px system-ui,-apple-system,sans-serif;background:#f4f6f8;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0}"
                 + "main{background:#fff;padding:2rem;border-radius:.65rem;box-shadow:0 6px 24px #0f172a18;width:min(25rem,calc(100% - 2.5rem))}"
                 + "h1{margin:0 0 .35rem;font-size:1.35rem}p{margin:0 0 1rem;color:#475569;font-size:.92rem}"
@@ -256,24 +256,24 @@ final class SessionLoginHtmlRenderer {
                 + ".pw-toggle{width:auto;margin:0;background:#f8fafc;border:1px solid #cbd5e1;cursor:pointer;font-size:.875rem}"
                 + "button[type=submit]{margin-top:1.35rem;background:#0f4c81;color:#fff;border:none;font-weight:600;cursor:pointer}"
                 + ".error{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:.6rem .75rem;border-radius:.4rem}"
-                + "</style></head><body><main><h1>" + escapeHtml(copy.changePasswordTitle) + "</h1>"
-                + "<p>" + escapeHtml(copy.changePasswordSubtitle) + "</p>"
+                + "</style></head><body><main><h1>" + htmlEscape(copy.changePasswordTitle) + "</h1>"
+                + "<p>" + htmlEscape(copy.changePasswordSubtitle) + "</p>"
                 + error
                 + "<form method=\"post\" action=\"" + LOGIN_PASSWORD_CHANGE_PATH + "\">"
-                + "<input type=\"hidden\" name=\"continue\" value=\"" + escapeHtml(redirectTarget) + "\">"
+                + "<input type=\"hidden\" name=\"continue\" value=\"" + htmlEscape(redirectTarget) + "\">"
                 + currentPasswordHtml
-                + "<label for=\"new-password\">" + escapeHtml(copy.newPasswordLabel) + "</label>"
+                + "<label for=\"new-password\">" + htmlEscape(copy.newPasswordLabel) + "</label>"
                 + "<div class=\"pw-wrap\">"
                 + "<input id=\"new-password\" name=\"newPassword\" type=\"password\" required minlength=\"14\" maxlength=\"512\""
                 + " autocomplete=\"new-password\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\"" + newPasswordAutofocus + ">"
                 + "<button type=\"button\" id=\"toggle-new-password\" class=\"pw-toggle\" aria-controls=\"new-password\""
-                + " aria-pressed=\"false\" data-show-label=\"" + escapeHtml(copy.showPassword) + "\""
-                + " data-hide-label=\"" + escapeHtml(copy.hidePassword) + "\" hidden>" + escapeHtml(copy.showPassword) + "</button>"
+                + " aria-pressed=\"false\" data-show-label=\"" + htmlEscape(copy.showPassword) + "\""
+                + " data-hide-label=\"" + htmlEscape(copy.hidePassword) + "\" hidden>" + htmlEscape(copy.showPassword) + "</button>"
                 + "</div>"
-                + "<label for=\"confirm-password\">" + escapeHtml(copy.confirmPasswordLabel) + "</label>"
+                + "<label for=\"confirm-password\">" + htmlEscape(copy.confirmPasswordLabel) + "</label>"
                 + "<input id=\"confirm-password\" name=\"confirmPassword\" type=\"password\" required minlength=\"14\" maxlength=\"512\""
                 + " autocomplete=\"new-password\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\">"
-                + "<button type=\"submit\">" + escapeHtml(copy.savePasswordButton) + "</button></form>"
+                + "<button type=\"submit\">" + htmlEscape(copy.savePasswordButton) + "</button></form>"
                 + "<script src=\"" + LOGIN_JS_PATH + "\" defer></script></main></body></html>";
 
         byte[] body = page.getBytes(StandardCharsets.UTF_8);
@@ -382,10 +382,10 @@ final class SessionLoginHtmlRenderer {
         }
 
         StringBuilder bodyHtml = new StringBuilder();
-        bodyHtml.append("<!doctype html><html lang=\"").append(escapeHtml(copy.lang))
+        bodyHtml.append("<!doctype html><html lang=\"").append(htmlEscape(copy.lang))
                 .append("\" dir=\"").append(directionForLanguage(copy.lang)).append("\"><head><meta charset=\"utf-8\">")
                 .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-                .append("<title>").append(escapeHtml(welcomeTitle)).append("</title><style>")
+                .append("<title>").append(htmlEscape(welcomeTitle)).append("</title><style>")
                 .append("body{font:16px system-ui,-apple-system,sans-serif;background:#f4f6f8;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0}")
                 .append("main{background:#fff;padding:2rem;border-radius:.65rem;box-shadow:0 6px 24px #0f172a18;width:min(27rem,calc(100% - 2.5rem))}")
                 .append("h1{margin:0 0 .3rem;font-size:1.45rem}p.sub{margin:0 0 1rem;color:#475569;font-size:.93rem}")
@@ -405,12 +405,12 @@ final class SessionLoginHtmlRenderer {
                 .append(".divider{display:flex;align-items:center;gap:.65rem;color:#64748b;font-size:.82rem;margin:1.1rem 0}")
                 .append(".divider::before,.divider::after{content:\"\";flex:1;border-top:1px solid #e2e8f0}")
                 .append(".error{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:.6rem .75rem;border-radius:.4rem;font-size:.9rem;margin:.75rem 0}")
-                .append("</style></head><body><main><h1>").append(escapeHtml(welcomeTitle)).append("</h1>");
+                .append("</style></head><body><main><h1>").append(htmlEscape(welcomeTitle)).append("</h1>");
 
         if (rawToken == null || profile == null || !rawToken.matches("^[A-Za-z0-9._-]{8,256}$")) {
-            bodyHtml.append("<p class=\"error\" role=\"alert\">").append(escapeHtml(invalidInviteMsg)).append("</p>")
+            bodyHtml.append("<p class=\"error\" role=\"alert\">").append(htmlEscape(invalidInviteMsg)).append("</p>")
                     .append("<a class=\"btn-link primary-btn\" href=\"").append(LOGIN_PATH).append("\">")
-                    .append(escapeHtml(copy.submit)).append("</a></main></body></html>");
+                    .append(htmlEscape(copy.submit)).append("</a></main></body></html>");
             byte[] errBytes = bodyHtml.toString().getBytes(StandardCharsets.UTF_8);
             response.setStatus(HttpServletResponse.SC_GONE);
             response.setContentType("text/html; charset=UTF-8");
@@ -428,44 +428,44 @@ final class SessionLoginHtmlRenderer {
                 ? "All Lanes"
                 : String.join(", ", profile.allowedViews);
 
-        bodyHtml.append("<p class=\"sub\">").append(escapeHtml(welcomeSub)).append("</p>")
+        bodyHtml.append("<p class=\"sub\">").append(htmlEscape(welcomeSub)).append("</p>")
                 .append("<div class=\"badge-box\"><div><strong>")
-                .append(escapeHtml(profile.displayName != null ? profile.displayName : profile.userId))
-                .append("</strong> (@").append(escapeHtml(profile.userId)).append(")</div>")
+                .append(htmlEscape(profile.displayName != null ? profile.displayName : profile.userId))
+                .append("</strong> (@").append(htmlEscape(profile.userId)).append(")</div>")
                 .append("<div style=\"margin-top:.25rem;color:#475569\">Role: <strong>")
-                .append(escapeHtml(primaryRole.toUpperCase(Locale.ROOT)))
-                .append("</strong> &middot; Gates: <strong>").append(escapeHtml(scopeSummary)).append("</strong></div></div>");
+                .append(htmlEscape(primaryRole.toUpperCase(Locale.ROOT)))
+                .append("</strong> &middot; Gates: <strong>").append(htmlEscape(scopeSummary)).append("</strong></div></div>");
 
         if (failed && errorMessage != null) {
-            bodyHtml.append("<p class=\"error\" role=\"alert\">").append(escapeHtml(errorMessage)).append("</p>");
+            bodyHtml.append("<p class=\"error\" role=\"alert\">").append(htmlEscape(errorMessage)).append("</p>");
         }
 
         if (rpSupported) {
             bodyHtml.append("<div id=\"enroll-passkey-section\" hidden>")
                     .append("<input id=\"enroll-passkey-name\" type=\"text\" maxlength=\"64\" placeholder=\"")
-                    .append(escapeHtml(passkeyNamePlaceholder)).append("\">")
+                    .append(htmlEscape(passkeyNamePlaceholder)).append("\">")
                     .append("<button type=\"button\" id=\"enroll-passkey-btn\" class=\"primary-btn\" data-error-msg=\"")
-                    .append(escapeHtml(copy.passkeyFailed))
+                    .append(htmlEscape(copy.passkeyFailed))
                     .append("\" data-blocked-msg=\"")
-                    .append(escapeHtml(copy.passkeyBlocked)).append("\">")
-                    .append(escapeHtml(passkeySetupBtn)).append("</button>")
+                    .append(htmlEscape(copy.passkeyBlocked)).append("\">")
+                    .append(htmlEscape(passkeySetupBtn)).append("</button>")
                     .append("<p id=\"enroll-passkey-status\" class=\"error\" role=\"alert\" hidden></p>")
-                    .append("<div class=\"divider\"><span>").append(escapeHtml(copy.orDivider)).append("</span></div>")
+                    .append("<div class=\"divider\"><span>").append(htmlEscape(copy.orDivider)).append("</span></div>")
                     .append("</div>");
         }
 
         bodyHtml.append("<form method=\"post\" action=\"").append(LOGIN_ENROLL_PASSWORD_PATH).append("\">")
-                .append("<input type=\"hidden\" id=\"enroll-token\" name=\"token\" value=\"").append(escapeHtml(rawToken)).append("\">")
-                .append("<input type=\"hidden\" name=\"continue\" value=\"").append(escapeHtml(redirectTarget)).append("\">")
-                .append("<label for=\"new-password\">").append(escapeHtml(copy.newPasswordLabel)).append(" (14+)</label>")
+                .append("<input type=\"hidden\" id=\"enroll-token\" name=\"token\" value=\"").append(htmlEscape(rawToken)).append("\">")
+                .append("<input type=\"hidden\" name=\"continue\" value=\"").append(htmlEscape(redirectTarget)).append("\">")
+                .append("<label for=\"new-password\">").append(htmlEscape(copy.newPasswordLabel)).append(" (14+)</label>")
                 .append("<div class=\"pw-wrap\">")
                 .append("<input id=\"new-password\" name=\"newPassword\" type=\"password\" required minlength=\"14\" maxlength=\"512\"")
                 .append(" autocomplete=\"new-password\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\">")
                 .append("<button type=\"button\" id=\"toggle-new-password\" class=\"pw-toggle\" aria-controls=\"new-password\"")
-                .append(" aria-pressed=\"false\" data-show-label=\"").append(escapeHtml(copy.showPassword)).append("\"")
-                .append(" data-hide-label=\"").append(escapeHtml(copy.hidePassword)).append("\" hidden>")
-                .append(escapeHtml(copy.showPassword)).append("</button></div>")
-                .append("<label for=\"confirm-password\">").append(escapeHtml(copy.confirmPasswordLabel)).append("</label>")
+                .append(" aria-pressed=\"false\" data-show-label=\"").append(htmlEscape(copy.showPassword)).append("\"")
+                .append(" data-hide-label=\"").append(htmlEscape(copy.hidePassword)).append("\" hidden>")
+                .append(htmlEscape(copy.showPassword)).append("</button></div>")
+                .append("<label for=\"confirm-password\">").append(htmlEscape(copy.confirmPasswordLabel)).append("</label>")
                 .append("<input id=\"confirm-password\" name=\"confirmPassword\" type=\"password\" required minlength=\"14\" maxlength=\"512\"")
                 .append(" autocomplete=\"new-password\" spellcheck=\"false\" autocorrect=\"off\" autocapitalize=\"none\">");
 
@@ -473,11 +473,11 @@ final class SessionLoginHtmlRenderer {
             bodyHtml.append("<input type=\"hidden\" name=\"keepSignedInPresent\" value=\"1\">")
                     .append("<label class=\"checkbox-row\" for=\"keep-signed-in\">")
                     .append("<input id=\"keep-signed-in\" name=\"keepSignedIn\" type=\"checkbox\" value=\"true\" checked>")
-                    .append("<span>").append(escapeHtml(copy.keepSignedIn)).append("</span></label>");
+                    .append("<span>").append(htmlEscape(copy.keepSignedIn)).append("</span></label>");
         }
 
         bodyHtml.append("<button type=\"submit\" class=\"").append(rpSupported ? "secondary-btn" : "primary-btn").append("\">")
-                .append(escapeHtml(copy.savePasswordButton)).append("</button></form>")
+                .append(htmlEscape(copy.savePasswordButton)).append("</button></form>")
                 .append("<script src=\"").append(LOGIN_JS_PATH).append("\" defer></script></main></body></html>");
 
         byte[] outBytes = bodyHtml.toString().getBytes(StandardCharsets.UTF_8);
@@ -496,11 +496,11 @@ final class SessionLoginHtmlRenderer {
             throws IOException {
         String lang = resolveLoginLanguage(request);
         String[] copy = NO_WEB_ACCESS_COPY.getOrDefault(lang, NO_WEB_ACCESS_COPY.get("en"));
-        String body = escapeHtml(copy[1]).replace("%s", "<strong>" + escapeHtml(username) + "</strong>");
+        String body = htmlEscape(copy[1]).replace("%s", "<strong>" + htmlEscape(username) + "</strong>");
         String dirAttr = isRtlLanguage(lang) ? " dir=\"rtl\"" : "";
-        String page = "<!doctype html><html lang=\"" + escapeHtml(lang) + "\"" + dirAttr + "><head><meta charset=\"utf-8\">"
+        String page = "<!doctype html><html lang=\"" + htmlEscape(lang) + "\"" + dirAttr + "><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<title>" + escapeHtml(copy[0]) + "</title><style>"
+                + "<title>" + htmlEscape(copy[0]) + "</title><style>"
                 + "body{font:16px system-ui,-apple-system,sans-serif;background:#f4f6f8;color:#0f172a;"
                 + "display:grid;place-items:center;min-height:100vh;margin:0}"
                 + "main{background:#fff;padding:2rem;border-radius:.65rem;box-shadow:0 6px 24px #0f172a18;"
@@ -508,9 +508,9 @@ final class SessionLoginHtmlRenderer {
                 + "h1{margin:0 0 .75rem;font-size:1.4rem}p{margin:0 0 1.25rem;color:#334155;line-height:1.45}"
                 + "a.btn{display:block;padding:.7rem;background:#0f4c81;color:#fff;border-radius:.4rem;"
                 + "font-weight:600;text-align:center;text-decoration:none}a.btn:hover{background:#0c3b66}"
-                + "</style></head><body><main><h1>" + escapeHtml(copy[0]) + "</h1>"
+                + "</style></head><body><main><h1>" + htmlEscape(copy[0]) + "</h1>"
                 + "<p>" + body + "</p>"
-                + "<a class=\"btn\" href=\"" + LOGOUT_PATH + "\">" + escapeHtml(copy[2]) + "</a>"
+                + "<a class=\"btn\" href=\"" + LOGOUT_PATH + "\">" + htmlEscape(copy[2]) + "</a>"
                 + "</main></body></html>";
         byte[] bodyBytes = page.getBytes(StandardCharsets.UTF_8);
         response.setStatus(HttpServletResponse.SC_FORBIDDEN);
@@ -586,7 +586,7 @@ final class SessionLoginHtmlRenderer {
         return isRtlLanguage(lang) ? "rtl" : "ltr";
     }
 
-    static String escapeHtml(String value) {
+    static String htmlEscape(String value) {
         if (value == null)
             return "";
         return value
@@ -600,8 +600,8 @@ final class SessionLoginHtmlRenderer {
     private static String renderLanguageLink(String code, String label, String activeLang, String encodedContinue) {
         String currentAttr = code.equals(activeLang) ? " aria-current=\"true\"" : "";
         String dirAttr = isRtlLanguage(code) ? " dir=\"rtl\"" : "";
-        return "<a href=\"" + LOGIN_PATH + "?lang=" + code + "&amp;continue=" + escapeHtml(encodedContinue)
-                + "\" lang=\"" + code + "\"" + dirAttr + currentAttr + ">" + escapeHtml(label) + "</a>";
+        return "<a href=\"" + LOGIN_PATH + "?lang=" + code + "&amp;continue=" + htmlEscape(encodedContinue)
+                + "\" lang=\"" + code + "\"" + dirAttr + currentAttr + ">" + htmlEscape(label) + "</a>";
     }
 
     static final class LoginCopy {

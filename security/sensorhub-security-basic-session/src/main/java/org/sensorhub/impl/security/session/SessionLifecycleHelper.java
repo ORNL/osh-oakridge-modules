@@ -199,7 +199,7 @@ final class SessionLifecycleHelper {
         if (value == null || !value.matches("^[A-Za-z0-9._~+/-]{1,512}$")) {
             throw new IllegalArgumentException("Invalid session cookie token");
         }
-        String safeValue = value.replace("\r", "").replace("\n", "");
+        String safeValue = value.replaceAll("[\r\n]", "");
         String maxAgeAttr = "";
         if (persistentCookie) {
             long effectiveMaxAge = persistentCookieMaxAgeSeconds;
