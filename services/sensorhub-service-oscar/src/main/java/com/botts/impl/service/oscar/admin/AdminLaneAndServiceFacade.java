@@ -18,7 +18,6 @@ import com.botts.impl.system.lane.LaneSystem;
 import com.botts.impl.system.lane.config.AspectRPMConfig;
 import com.botts.impl.system.lane.config.AxisCameraConfig;
 import com.botts.impl.system.lane.config.CustomCameraConfig;
-import com.botts.impl.system.lane.config.D5RPMConfig;
 import com.botts.impl.system.lane.config.FFMpegConfig;
 import com.botts.impl.system.lane.config.LaneConfig;
 import com.botts.impl.system.lane.config.LaneOptionsConfig;
@@ -68,7 +67,7 @@ import java.util.UUID;
 /**
  * Typed domain facade supporting OSCAR Viewer's curated Admin tabs:
  * OSCAR Service settings, Lane management, CSV Lane Spreadsheet sync
- * (export/preview/import), Mobile Detectors (RS-350 / Kromek D5 / OSCAR-MIKE phone),
+ * (export/preview/import), Mobile Detectors (RS-350 / OSCAR-MIKE phone),
  * and Site Diagram upload/bounds/lane pin placement.
  */
 public final class AdminLaneAndServiceFacade {
@@ -811,7 +810,7 @@ public final class AdminLaneAndServiceFacade {
                 String cls = objClass.getAsString();
                 if (!MobileDetectorSystem.isSupportedDetectorConfig(cls)) {
                     throw new IllegalArgumentException(
-                            "Mobile Detector supports RS-350, Kromek D5 or OSCAR-MIKE phone detectors only");
+                            "Mobile Detector supports RS-350 or OSCAR-MIKE phone detectors only");
                 }
                 // A phone dials in, so drop the inherited endpoint fields it does not use.
                 MobileDetectorSystem.SUPPORTED_DETECTOR_CONFIGS.stream()
@@ -864,9 +863,6 @@ public final class AdminLaneAndServiceFacade {
         }
         if (cfg instanceof RS350RPMConfig) {
             return "RS350";
-        }
-        if (cfg instanceof D5RPMConfig) {
-            return "KROMEK_D5";
         }
         if (cfg instanceof PhoneRPMConfig) {
             return "OSCAR_MIKE_PHONE";
