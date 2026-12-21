@@ -21,7 +21,7 @@ dependencies {
 
     testImplementation 'org.sensorhub:sensorhub-datastore-h2:' + oshCoreVersion
     testImplementation 'org.sensorhub:sensorhub-service-consys:' + oshCoreVersion
-    testImplementation 'org.duckdb:duckdb_jdbc:1.5.6.0'
+    testImplementation 'org.duckdb:duckdb_jdbc:2.0.1.0'
     testImplementation project(':sensorhub-driver-aspect')
     testImplementation project(':sensorhub-driver-rapiscan')
     testImplementation project(':sensorhub-driver-rs350')
