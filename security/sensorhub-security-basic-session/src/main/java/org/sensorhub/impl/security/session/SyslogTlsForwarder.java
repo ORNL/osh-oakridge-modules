@@ -10,6 +10,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
@@ -98,6 +99,7 @@ final class SyslogTlsForwarder implements AutoCloseable {
     private final AtomicLong lastSentAtMillis = new AtomicLong();
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicLong configGeneration = new AtomicLong();
+    private final Object backoffLock = new Object();
 
     private volatile ConfigSnapshot activeConfig = ConfigSnapshot.DISABLED;
     private volatile ArrayBlockingQueue<String> queue;
@@ -141,6 +143,7 @@ final class SyslogTlsForwarder implements AutoCloseable {
         if (endpointChanged) {
             this.configGeneration.incrementAndGet();
             closeSocketQuietly();
+            wakeBackoffWaiter();
         }
         this.running = true;
         if (this.workerThread == null || !this.workerThread.isAlive()) {
@@ -240,6 +243,7 @@ final class SyslogTlsForwarder implements AutoCloseable {
 
     private void stopWorkerLocked() {
         closeSocketQuietly();
+        wakeBackoffWaiter();
         Thread t = this.workerThread;
         this.workerThread = null;
         if (t != null) {
@@ -251,6 +255,12 @@ final class SyslogTlsForwarder implements AutoCloseable {
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+    }
+
+    private void wakeBackoffWaiter() {
+        synchronized (backoffLock) {
+            backoffLock.notifyAll();
         }
     }
 
@@ -307,7 +317,7 @@ final class SyslogTlsForwarder implements AutoCloseable {
                     lastSentAtMillis.set(System.currentTimeMillis());
                     backoffMs = initialBackoffMs;
                     delivered = true;
-                } catch (IOException firstErr) {
+                } catch (IOException | RuntimeException firstErr) {
                     closeSocketQuietly();
                     // One immediate reconnect attempt if a previously healthy socket went stale
                     if (hadOpenSocket && running && activeConfig.active()) {
@@ -323,7 +333,7 @@ final class SyslogTlsForwarder implements AutoCloseable {
                             lastSentAtMillis.set(System.currentTimeMillis());
                             backoffMs = initialBackoffMs;
                             delivered = true;
-                        } catch (IOException retryErr) {
+                        } catch (IOException | RuntimeException retryErr) {
                             closeSocketQuietly();
                             recordDeliveryFailure(retryErr);
                         }
@@ -337,13 +347,26 @@ final class SyslogTlsForwarder implements AutoCloseable {
                     if (!running) {
                         break;
                     }
+                    if (configGeneration.get() != targetGen) {
+                        backoffMs = initialBackoffMs;
+                        continue;
+                    }
                     long sleepDuration = backoffMs;
                     backoffMs = Math.min(MAX_BACKOFF_MS, Math.max(initialBackoffMs, backoffMs * 2L));
-                    try {
-                        Thread.sleep(sleepDuration);
-                    } catch (InterruptedException ie) {
+                    synchronized (backoffLock) {
                         if (!running) {
                             break;
+                        }
+                        if (configGeneration.get() != targetGen) {
+                            backoffMs = initialBackoffMs;
+                        } else {
+                            try {
+                                backoffLock.wait(sleepDuration);
+                            } catch (InterruptedException ie) {
+                                if (!running) {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -353,10 +376,11 @@ final class SyslogTlsForwarder implements AutoCloseable {
         }
     }
 
-    private void recordDeliveryFailure(IOException err) {
+    private void recordDeliveryFailure(Exception err) {
         failedCount.incrementAndGet();
         String msg = err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName();
-        lastError = sanitizeMsg(msg);
+        String sanitized = sanitizeMsg(msg);
+        lastError = sanitized.isEmpty() ? err.getClass().getSimpleName() : sanitized;
         long now = System.currentTimeMillis();
         if (now - lastWarnLogMillis >= WARN_LOG_INTERVAL_MS) {
             lastWarnLogMillis = now;
@@ -368,9 +392,10 @@ final class SyslogTlsForwarder implements AutoCloseable {
     }
 
     private SSLSocket openTlsSocket(ConfigSnapshot cfg) throws IOException {
-        SSLContext sslContext = resolveSslContext(cfg.caPath());
-        SSLSocket socket = (SSLSocket) sslContext.getSocketFactory().createSocket();
+        SSLSocket socket = null;
         try {
+            SSLContext sslContext = resolveSslContext(cfg.caPath());
+            socket = (SSLSocket) sslContext.getSocketFactory().createSocket();
             socket.connect(new InetSocketAddress(cfg.host(), cfg.port()), connectTimeoutMs);
             socket.setSoTimeout(soTimeoutMs);
             socket.setTcpNoDelay(true);
@@ -390,9 +415,11 @@ final class SyslogTlsForwarder implements AutoCloseable {
             socket.startHandshake();
             return socket;
         } catch (IOException | RuntimeException e) {
-            try {
-                socket.close();
-            } catch (IOException ignored) {
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
             }
             if (e instanceof IOException io) {
                 throw io;
@@ -411,14 +438,20 @@ final class SyslogTlsForwarder implements AutoCloseable {
     }
 
     private SSLContext resolveSslContext(String rawCaPath) throws IOException {
-        if (rawCaPath == null || rawCaPath.isBlank()) {
+        String caPath;
+        try {
+            caPath = validateCaCertificatePath(rawCaPath);
+        } catch (IllegalArgumentException e) {
+            throw new IOException(e.getMessage(), e);
+        }
+        if (caPath.isEmpty()) {
             try {
                 return SSLContext.getDefault();
             } catch (GeneralSecurityException e) {
                 throw new IOException("Default SSLContext unavailable", e);
             }
         }
-        Path path = Path.of(rawCaPath.trim()).toAbsolutePath().normalize();
+        Path path = Path.of(caPath).toAbsolutePath().normalize();
         List<Path> certFiles = OidcClientHelper.collectPemCertificateFiles(path);
         StringBuilder fp = new StringBuilder();
         for (Path certFile : certFiles) {
@@ -679,12 +712,56 @@ final class SyslogTlsForwarder implements AutoCloseable {
                 : DEFAULT_PORT;
         String caPath = config.syslogTlsTrustedCaCertificatePath == null
                 ? ""
-                : config.syslogTlsTrustedCaCertificatePath.trim();
+                : stripAsciiSpaces(config.syslogTlsTrustedCaCertificatePath);
         int facility = (config.syslogTlsFacility >= 0 && config.syslogTlsFacility <= 23)
                 ? config.syslogTlsFacility
                 : DEFAULT_FACILITY;
         String appName = sanitizeAppName(config.syslogTlsAppName);
         return new ConfigSnapshot(true, host, port, caPath, facility, appName, config.syslogTlsForwardAuthFailures);
+    }
+
+    static String validateCaCertificatePath(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException(
+                        "syslogTlsTrustedCaCertificatePath must not contain control characters or NUL bytes");
+            }
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (trimmed.length() > 4096) {
+            throw new IllegalArgumentException(
+                    "syslogTlsTrustedCaCertificatePath exceeds maximum length (4096 characters)");
+        }
+        if (trimmed.indexOf('"') >= 0) {
+            throw new IllegalArgumentException(
+                    "syslogTlsTrustedCaCertificatePath must not contain embedded double quotes");
+        }
+        try {
+            Path.of(trimmed);
+        } catch (InvalidPathException e) {
+            throw new IllegalArgumentException(
+                    "syslogTlsTrustedCaCertificatePath is not a valid file path: " + e.getReason(), e);
+        }
+        return trimmed;
+    }
+
+    private static String stripAsciiSpaces(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end && s.charAt(start) == ' ') {
+            start++;
+        }
+        while (end > start && s.charAt(end - 1) == ' ') {
+            end--;
+        }
+        return s.substring(start, end);
     }
 
     static boolean containsControlOrWhitespace(String s) {

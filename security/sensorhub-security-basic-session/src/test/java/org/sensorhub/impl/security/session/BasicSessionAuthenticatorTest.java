@@ -1638,6 +1638,163 @@ public class BasicSessionAuthenticatorTest
             assertEquals(hubResp.bodyUtf8(), 201, hubResp.status);
             assertFalse("Hub-tunneled pairing payload must NOT embed local self-signed spkiSha256",
                 hubResp.bodyUtf8().contains("spkiSha256"));
+            auth.close();
+        } finally {
+            if (prevProp == null) {
+                System.clearProperty("oscar.tls.cert.path");
+            } else {
+                System.setProperty("oscar.tls.cert.path", prevProp);
+            }
+        }
+    }
+
+    @Test
+    public void unverifiedTunnelSecretHeaderDoesNotSuppressSpkiOrSpoofAuditAuthMode() throws Exception
+    {
+        String selfSignedPem =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBijCCAS+gAwIBAgIUbpgfEwJ5dT4BipVJBK5KgNiZoCswCgYIKoZIzj0EAwIw\n" +
+            "GjEYMBYGA1UEAwwPb3NjYXItbGFuLmxvY2FsMB4XDTI2MTIxOTIyMDczNVoXDTM2\n" +
+            "MTIxNjIyMDczNVowGjEYMBYGA1UEAwwPb3NjYXItbGFuLmxvY2FsMFkwEwYHKoZI\n" +
+            "zj0CAQYIKoZIzj0DAQcDQgAEjC/ZYKloIGWodr7DYY9CtCfTveSNUJwdIZsOtUxC\n" +
+            "dhvc0LvnF/nSJ5AV3S4kBxVlNIMqR6f52oPKpIN5MvvMZaNTMFEwHQYDVR0OBBYE\n" +
+            "FN1TGsN3GB2eRoznTLPEljtv/aHMMB8GA1UdIwQYMBaAFN1TGsN3GB2eRoznTLPE\n" +
+            "ljtv/aHMMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAMEwMMeL\n" +
+            "nkKXsycp0FRZHG7JiQ5fUE7JMcNQCEteGv4sAiEA+ZP5XEFxIf4g0k08L+WxN+AG\n" +
+            "0clqu1yn4hyA01Np0OY=\n" +
+            "-----END CERTIFICATE-----\n";
+
+        Path selfSignedFile = tempFolder.newFile("spoof-test-self-signed.pem").toPath();
+        Files.writeString(selfSignedFile, selfSignedPem, StandardCharsets.UTF_8);
+
+        String prevProp = System.getProperty("oscar.tls.cert.path");
+        try {
+            System.setProperty("oscar.tls.cert.path", selfSignedFile.toString());
+            String lanPin = BasicSessionAuthenticator.resolveTlsSpkiSha256(true);
+            assertNotNull("self-signed cert must produce SPKI pin", lanPin);
+
+            Path storePath = tempFolder.newFile("tunnel-spoof-store.json").toPath();
+            Files.deleteIfExists(storePath);
+            Path auditPath = storePath.resolveSibling(OscarSettingsAuditLog.AUDIT_FILENAME);
+            Files.deleteIfExists(auditPath);
+
+            InMemoryUserRegistry registry = new InMemoryUserRegistry();
+            registry.addAdmin("admin", "AdminPass123!");
+            BasicSessionConfig cfg = new BasicSessionConfig();
+            cfg.persistSessions = true;
+            cfg.trustedTunnelSsoEnabled = true;
+            cfg.trustedTunnelSharedSecret = "0123456789abcdef0123456789abcdef";
+
+            BasicSessionAuthenticator auth = createAuthenticator(cfg, storePath, registry);
+            try {
+                Cookie[] adminCookie = {signIn(auth, "admin", "AdminPass123!")};
+
+                // 1. Dummy/wrong X-Oscar-Tunnel-Secret must NOT suppress tlsSpkiSha256 on GET /admin/overview,
+                //    GET /admin/mobile-tokens, or POST /admin/mobile-tokens, and must NOT spoof authMode="trusted-tunnel".
+                Map<String, String> spoofHeaders = new HashMap<>();
+                spoofHeaders.put("Content-Type", "application/json");
+                spoofHeaders.put("Accept", "application/json");
+                spoofHeaders.put("Host", "lan.oscar.local");
+                spoofHeaders.put("Origin", "https://lan.oscar.local");
+                spoofHeaders.put("Sec-Fetch-Site", "same-origin");
+                spoofHeaders.put("X-Oscar-Tunnel-Secret", "spoofed-wrong-tunnel-secret-9999");
+                spoofHeaders.put("X-Authentik-Username", "spoofed-hub-admin");
+
+                ResponseCapture overviewSpoof = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("GET", "/sensorhub/session/admin/overview",
+                    Map.of(), adminCookie, spoofHeaders, new byte[0]), overviewSpoof.proxy(), true);
+                assertEquals(200, overviewSpoof.status);
+                assertTrue("Dummy tunnel secret must NOT suppress tlsSpkiSha256 on GET /admin/overview",
+                    overviewSpoof.bodyUtf8().contains("\"tlsSpkiSha256\":\"" + lanPin + "\""));
+
+                ResponseCapture listSpoof = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("GET", "/sensorhub/session/admin/mobile-tokens",
+                    Map.of(), adminCookie, spoofHeaders, new byte[0]), listSpoof.proxy(), true);
+                assertEquals(200, listSpoof.status);
+                assertTrue("Dummy tunnel secret must NOT suppress tlsSpkiSha256 on GET /admin/mobile-tokens",
+                    listSpoof.bodyUtf8().contains("\"tlsSpkiSha256\":\"" + lanPin + "\""));
+
+                byte[] createBody = "{\"label\":\"LAN Spoof Check\",\"laneKey\":\"phone-spoof\",\"expiresInDays\":30}"
+                    .getBytes(StandardCharsets.UTF_8);
+                ResponseCapture createSpoof = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("POST", "/sensorhub/session/admin/mobile-tokens",
+                    Map.of(), adminCookie, spoofHeaders, createBody), createSpoof.proxy(), true);
+                assertEquals(createSpoof.bodyUtf8(), 201, createSpoof.status);
+                assertTrue("Dummy tunnel secret must NOT suppress spkiSha256 on POST /admin/mobile-tokens",
+                    createSpoof.bodyUtf8().contains("\"spkiSha256\":\"" + lanPin + "\""));
+
+                // Verify settings audit log recorded authMode="session" (not spoofed "trusted-tunnel")
+                OscarSettingsAuditLog auditLog = new OscarSettingsAuditLog(auditPath);
+                OscarSettingsAuditLog.QueryResult afterSpoof = auditLog.query(20, 0, null, null, null, null);
+                assertEquals(1, afterSpoof.entries().size());
+                assertEquals("Dummy tunnel secret must NOT spoof authMode=trusted-tunnel",
+                    "session", afterSpoof.entries().get(0).authMode);
+
+                // 2. Genuine verified tunnel secret + user header DOES omit tlsSpkiSha256 and records authMode="trusted-tunnel"
+                Map<String, String> verifiedHubHeaders = new HashMap<>(spoofHeaders);
+                verifiedHubHeaders.put("Host", "site.hub.example.org");
+                verifiedHubHeaders.put("Origin", "https://site.hub.example.org");
+                verifiedHubHeaders.put("X-Oscar-Tunnel-Secret", cfg.trustedTunnelSharedSecret);
+                verifiedHubHeaders.put("X-Authentik-Username", "sso-admin");
+                verifiedHubHeaders.put("X-Authentik-Groups", "oscar-admins");
+
+                ResponseCapture overviewHub = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("GET", "/sensorhub/session/admin/overview",
+                    Map.of(), null, verifiedHubHeaders, new byte[0]), overviewHub.proxy(), true);
+                assertEquals(200, overviewHub.status);
+                assertFalse("Verified Hub tunnel must omit local self-signed tlsSpkiSha256 on GET /admin/overview",
+                    overviewHub.bodyUtf8().contains("tlsSpkiSha256"));
+
+                ResponseCapture listHub = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("GET", "/sensorhub/session/admin/mobile-tokens",
+                    Map.of(), null, verifiedHubHeaders, new byte[0]), listHub.proxy(), true);
+                assertEquals(200, listHub.status);
+                assertFalse("Verified Hub tunnel must omit local self-signed tlsSpkiSha256 on GET /admin/mobile-tokens",
+                    listHub.bodyUtf8().contains("tlsSpkiSha256"));
+
+                byte[] createHubBody = "{\"label\":\"Hub Verified Phone\",\"laneKey\":\"phone-hub-verified\",\"expiresInDays\":30}"
+                    .getBytes(StandardCharsets.UTF_8);
+                ResponseCapture createHub = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("POST", "/sensorhub/session/admin/mobile-tokens",
+                    Map.of(), null, verifiedHubHeaders, createHubBody), createHub.proxy(), true);
+                assertEquals(createHub.bodyUtf8(), 201, createHub.status);
+                assertFalse("Verified Hub tunnel must omit local self-signed spkiSha256 on POST /admin/mobile-tokens",
+                    createHub.bodyUtf8().contains("spkiSha256"));
+
+                OscarSettingsAuditLog.QueryResult afterHub = auditLog.query(20, 0, null, null, null, null);
+                assertEquals(2, afterHub.entries().size());
+                assertEquals("Verified Hub tunnel request must record authMode=trusted-tunnel",
+                    "trusted-tunnel", afterHub.entries().get(0).authMode);
+
+                // 3. When trustedTunnelSsoEnabled is false, even a matching header value must NOT suppress SPKI or spoof authMode
+                cfg.trustedTunnelSsoEnabled = false;
+                Map<String, String> disabledTunnelHeaders = new HashMap<>(spoofHeaders);
+                disabledTunnelHeaders.put("X-Oscar-Tunnel-Secret", cfg.trustedTunnelSharedSecret);
+                disabledTunnelHeaders.put("X-Authentik-Username", "sso-admin");
+
+                ResponseCapture disabledList = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("GET", "/sensorhub/session/admin/mobile-tokens",
+                    Map.of(), adminCookie, disabledTunnelHeaders, new byte[0]), disabledList.proxy(), true);
+                assertEquals(200, disabledList.status);
+                assertTrue("Disabled trustedTunnelSsoEnabled must NOT suppress tlsSpkiSha256",
+                    disabledList.bodyUtf8().contains("\"tlsSpkiSha256\":\"" + lanPin + "\""));
+
+                byte[] disabledCreateBody = "{\"label\":\"Disabled Tunnel Phone\",\"laneKey\":\"phone-disabled-tunnel\",\"expiresInDays\":30}"
+                    .getBytes(StandardCharsets.UTF_8);
+                ResponseCapture disabledCreate = new ResponseCapture();
+                auth.validateRequest(createRequestWithBody("POST", "/sensorhub/session/admin/mobile-tokens",
+                    Map.of(), adminCookie, disabledTunnelHeaders, disabledCreateBody), disabledCreate.proxy(), true);
+                assertEquals(disabledCreate.bodyUtf8(), 201, disabledCreate.status);
+                assertTrue("Disabled trustedTunnelSsoEnabled must NOT suppress spkiSha256",
+                    disabledCreate.bodyUtf8().contains("\"spkiSha256\":\"" + lanPin + "\""));
+
+                OscarSettingsAuditLog.QueryResult afterDisabled = auditLog.query(20, 0, null, null, null, null);
+                assertEquals(3, afterDisabled.entries().size());
+                assertEquals("Disabled trustedTunnelSsoEnabled must record authMode=session",
+                    "session", afterDisabled.entries().get(0).authMode);
+            } finally {
+                auth.close();
+            }
         } finally {
             if (prevProp == null) {
                 System.clearProperty("oscar.tls.cert.path");

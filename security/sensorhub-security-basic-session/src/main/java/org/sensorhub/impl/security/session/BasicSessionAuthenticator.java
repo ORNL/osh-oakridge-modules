@@ -960,7 +960,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("mobileTokens", mobTokens);
-            boolean viaPublicHubTunnel = request.getHeader("X-Oscar-Tunnel-Secret") != null;
+            boolean viaPublicHubTunnel = credentialAuth.hasVerifiedTunnelSecret(request);
             String spki = viaPublicHubTunnel ? null : resolveTlsSpkiSha256(true);
             if (spki != null) {
                 out.put("tlsSpkiSha256", spki);
@@ -978,7 +978,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
                     : 0;
             CreatedMobileToken created = identityStore.createMobileToken(label, laneKey, expiresInDays, adminUsername);
             String baseUrl = SessionLifecycleHelper.resolveExternalBaseUrl(request);
-            boolean viaPublicHubTunnel = request.getHeader("X-Oscar-Tunnel-Secret") != null;
+            boolean viaPublicHubTunnel = credentialAuth.hasVerifiedTunnelSecret(request);
             String spki = viaPublicHubTunnel ? null : resolveTlsSpkiSha256(true);
             Map<String, Object> pairing = new LinkedHashMap<>();
             pairing.put("v", 1);
@@ -1110,7 +1110,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         } else if (clientIp.contains(",")) {
             clientIp = clientIp.substring(0, clientIp.indexOf(',')).trim();
         }
-        String authMode = request != null && request.getHeader("X-Oscar-Tunnel-Secret") != null
+        String authMode = credentialAuth.extractVerifiedTunnelRawUser(request) != null
                 ? "trusted-tunnel"
                 : "session";
         String outcome = httpStatus == 401 || httpStatus == 403 ? "denied"
@@ -1232,35 +1232,53 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
             config.trustedTunnelAutoProvisionViewer = body.get("trustedTunnelAutoProvisionViewer").getAsBoolean();
         }
 
-        // Opt-in SIEM Syslog-over-TLS settings
-        if (body.has("syslogTlsEnabled") && body.get("syslogTlsEnabled").isJsonPrimitive()) {
-            config.syslogTlsEnabled = body.get("syslogTlsEnabled").getAsBoolean();
-        }
-        if (body.has("syslogTlsHost")) {
+        // Opt-in SIEM Syslog-over-TLS settings (validate all inputs before mutating config)
+        boolean hasSyslogHost = body.has("syslogTlsHost");
+        String validatedSyslogHost = null;
+        if (hasSyslogHost) {
             String host = SessionLifecycleHelper.getJsonString(body, "syslogTlsHost");
             String trimmed = host == null ? "" : host.trim();
             if (!trimmed.isEmpty() && (trimmed.length() > 255 || SyslogTlsForwarder.containsControlOrWhitespace(trimmed))) {
                 throw new IllegalArgumentException("syslogTlsHost must be a valid hostname or IP address without whitespace");
             }
-            config.syslogTlsHost = trimmed;
+            validatedSyslogHost = trimmed;
         }
+        Integer validatedSyslogPort = null;
         if (body.has("syslogTlsPort") && body.get("syslogTlsPort").isJsonPrimitive()) {
             int port = body.get("syslogTlsPort").getAsInt();
             if (port < 1 || port > 65535) {
                 throw new IllegalArgumentException("syslogTlsPort must be between 1 and 65535");
             }
-            config.syslogTlsPort = port;
+            validatedSyslogPort = port;
         }
-        if (body.has("syslogTlsTrustedCaCertificatePath")) {
+        boolean hasSyslogCaPath = body.has("syslogTlsTrustedCaCertificatePath");
+        String validatedSyslogCaPath = null;
+        if (hasSyslogCaPath) {
             String caPath = SessionLifecycleHelper.getJsonString(body, "syslogTlsTrustedCaCertificatePath");
-            config.syslogTlsTrustedCaCertificatePath = caPath == null ? "" : caPath.trim();
+            validatedSyslogCaPath = SyslogTlsForwarder.validateCaCertificatePath(caPath);
         }
+        Integer validatedSyslogFacility = null;
         if (body.has("syslogTlsFacility") && body.get("syslogTlsFacility").isJsonPrimitive()) {
             int facility = body.get("syslogTlsFacility").getAsInt();
             if (facility < 0 || facility > 23) {
                 throw new IllegalArgumentException("syslogTlsFacility must be between 0 and 23");
             }
-            config.syslogTlsFacility = facility;
+            validatedSyslogFacility = facility;
+        }
+        if (body.has("syslogTlsEnabled") && body.get("syslogTlsEnabled").isJsonPrimitive()) {
+            config.syslogTlsEnabled = body.get("syslogTlsEnabled").getAsBoolean();
+        }
+        if (hasSyslogHost) {
+            config.syslogTlsHost = validatedSyslogHost;
+        }
+        if (validatedSyslogPort != null) {
+            config.syslogTlsPort = validatedSyslogPort;
+        }
+        if (hasSyslogCaPath) {
+            config.syslogTlsTrustedCaCertificatePath = validatedSyslogCaPath;
+        }
+        if (validatedSyslogFacility != null) {
+            config.syslogTlsFacility = validatedSyslogFacility;
         }
         if (body.has("syslogTlsAppName")) {
             String app = SessionLifecycleHelper.getJsonString(body, "syslogTlsAppName");
@@ -1347,7 +1365,7 @@ public class BasicSessionAuthenticator extends LoginAuthenticator {
         out.put("users", users);
         out.put("federationTokens", tokens);
         out.put("mobileTokens", mobileTokens);
-        boolean viaPublicHubTunnel = request.getHeader("X-Oscar-Tunnel-Secret") != null;
+        boolean viaPublicHubTunnel = credentialAuth.hasVerifiedTunnelSecret(request);
         String tlsSpki = viaPublicHubTunnel ? null : resolveTlsSpkiSha256(true);
         if (tlsSpki != null) {
             out.put("tlsSpkiSha256", tlsSpki);
