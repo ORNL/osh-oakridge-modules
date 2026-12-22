@@ -334,7 +334,13 @@ public class FFMPEGSensor extends FFMPEGSensorBase<FFMPEGConfig> {
             }
             startStream();
         } catch (Exception e) {
-            recordConnectionError(e);
+            boolean shouldRecord;
+            synchronized (reconnectLock) {
+                shouldRecord = reconnectEnabled;
+            }
+            if (shouldRecord) {
+                recordConnectionError(e);
+            }
             discardFailedStream();
             scheduleReconnect(e);
             return;

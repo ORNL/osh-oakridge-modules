@@ -187,6 +187,7 @@ public abstract class FFMPEGSensorBase<FFMPEGconfigType extends FFMPEGConfig> ex
 
     @Override
     protected void doStop() throws SensorHubException {
+        clearConnectionError();
         publishConnectionStatus(false);
         try {
             super.doStop();
@@ -197,6 +198,7 @@ public abstract class FFMPEGSensorBase<FFMPEGconfigType extends FFMPEGConfig> ex
             }
             releaseStreamLease();
             shutdownExecutor();
+            clearConnectionError();
         }
     }
 

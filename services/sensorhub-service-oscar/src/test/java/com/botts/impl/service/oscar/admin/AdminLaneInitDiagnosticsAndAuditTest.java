@@ -437,6 +437,145 @@ public class AdminLaneInitDiagnosticsAndAuditTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void stoppedCameraSuppressesStaleLastConnectionErrorWithoutModuleCurrentError() {
+        // 1. STOPPED camera with stale lastConnectionError and NO module currentError -> suppressed
+        FFMPEGSensor stoppedCamNoErr = new FFMPEGSensor() {
+            {
+                FFMPEGConfig fc = new FFMPEGConfig();
+                fc.id = "cam-stopped-1";
+                fc.name = "LaneStop - Video 0";
+                fc.connection.connectionString = "rtsp://192.0.2.50:554/stream0";
+                setConfiguration(fc);
+                recordConnectionError(new SensorHubException("RTSP stream unavailable"));
+            }
+            @Override public ModuleEvent.ModuleState getCurrentState() { return ModuleEvent.ModuleState.STOPPED; }
+            @Override public boolean isStarted() { return false; }
+            @Override public boolean isConnected() { return false; }
+        };
+
+        // 2. STOPPED camera WITH an explicit module currentError (e.g., reconnect attempts exhausted) -> preserved
+        FFMPEGSensor stoppedCamWithModuleErr = new FFMPEGSensor() {
+            {
+                FFMPEGConfig fc = new FFMPEGConfig();
+                fc.id = "cam-stopped-err";
+                fc.name = "LaneStop - Video 1";
+                fc.connection.connectionString = "rtsp://192.0.2.51:554/stream1";
+                setConfiguration(fc);
+                recordConnectionError(new SensorHubException("stale connection error"));
+            }
+            @Override public ModuleEvent.ModuleState getCurrentState() { return ModuleEvent.ModuleState.STOPPED; }
+            @Override public boolean isStarted() { return false; }
+            @Override public boolean isConnected() { return false; }
+            @Override public Throwable getCurrentError() {
+                return new SensorHubException("Video input stream is unavailable",
+                        new ConnectException("Connection refused"));
+            }
+        };
+
+        // 3. LOADED / STOPPING cameras without module currentError -> also suppressed
+        FFMPEGSensor loadedCam = new FFMPEGSensor() {
+            {
+                recordConnectionError(new SensorHubException("stale loaded error"));
+            }
+            @Override public ModuleEvent.ModuleState getCurrentState() { return ModuleEvent.ModuleState.LOADED; }
+            @Override public boolean isStarted() { return false; }
+            @Override public boolean isConnected() { return false; }
+        };
+        FFMPEGSensor stoppingCam = new FFMPEGSensor() {
+            {
+                recordConnectionError(new SensorHubException("stale stopping error"));
+            }
+            @Override public ModuleEvent.ModuleState getCurrentState() { return ModuleEvent.ModuleState.STOPPING; }
+            @Override public boolean isStarted() { return false; }
+            @Override public boolean isConnected() { return false; }
+        };
+
+        assertNull(AdminModuleService.activeCameraConnectionError(stoppedCamNoErr));
+        assertNull(AdminModuleService.activeCameraConnectionError(loadedCam));
+        assertNull(AdminModuleService.activeCameraConnectionError(stoppingCam));
+
+        LaneConfig laneCfg = new LaneConfig();
+        laneCfg.id = "lane-stopped-1";
+        laneCfg.name = "LaneStop";
+        laneCfg.uniqueID = "urn:osh:system:lane:lanestop";
+        laneCfg.autoStart = false;
+        laneCfg.laneOptionsConfig = new LaneOptionsConfig();
+        CustomCameraConfig c0 = new CustomCameraConfig();
+        c0.remoteHost = "192.0.2.50:554";
+        c0.streamPath = "/stream0";
+        CustomCameraConfig c1 = new CustomCameraConfig();
+        c1.remoteHost = "192.0.2.51:554";
+        c1.streamPath = "/stream1";
+        laneCfg.laneOptionsConfig.ffmpegConfig = List.of(c0, c1);
+
+        LaneSystem stubLane = new LaneSystem() {
+            @Override public String getLocalID() { return "lane-stopped-1"; }
+            @Override public String getName() { return "LaneStop"; }
+            @Override public LaneConfig getConfiguration() { return laneCfg; }
+            @Override public ModuleEvent.ModuleState getCurrentState() { return ModuleEvent.ModuleState.STOPPED; }
+            @Override public boolean isStarted() { return false; }
+            @Override public Map<String, ? extends IDataProducerModule<?>> getMembers() {
+                Map<String, IDataProducerModule<?>> m = new LinkedHashMap<>();
+                m.put("cam0", stoppedCamNoErr);
+                m.put("cam1", stoppedCamWithModuleErr);
+                return m;
+            }
+        };
+
+        ModuleRegistry reg = new ModuleRegistry(null, null) {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> Collection<T> getLoadedModules(Class<T> moduleType) {
+                if (LaneSystem.class.equals(moduleType)) {
+                    return (Collection<T>) List.of(stubLane);
+                }
+                return List.of();
+            }
+
+            @Override
+            public Collection<IModule<?>> getLoadedModules() {
+                return List.of(stubLane);
+            }
+        };
+        ISensorHub hub = (ISensorHub) Proxy.newProxyInstance(
+                ISensorHub.class.getClassLoader(),
+                new Class<?>[]{ISensorHub.class},
+                (p, m, a) -> "getModuleRegistry".equals(m.getName()) ? reg : null);
+
+        AdminModuleService moduleService = new AdminModuleService(hub, LOG);
+        AdminLaneAndServiceFacade facade = new AdminLaneAndServiceFacade(hub, moduleService, LOG);
+
+        // Top-level summarizeModule on a stopped camera without currentError suppresses lastError
+        Map<String, Object> stoppedCamSummary = moduleService.summarizeModule(stoppedCamNoErr, Locale.ENGLISH);
+        assertNull("Stopped camera summary without currentError must suppress lastConnectionError",
+                stoppedCamSummary.get("lastError"));
+
+        // Lane summary suppresses cam0 stale error while preserving cam1 explicit module currentError
+        Map<String, Object> lanesResp = facade.listLanes(Locale.ENGLISH);
+        List<Map<String, Object>> lanes = (List<Map<String, Object>>) lanesResp.get("lanes");
+        assertEquals(1, lanes.size());
+        Map<String, Object> laneSummary = lanes.get(0);
+        List<Map<String, Object>> cameras = (List<Map<String, Object>>) laneSummary.get("cameras");
+        assertEquals(2, cameras.size());
+        assertNull("Stopped camera without currentError must have null lastError in lane summary",
+                cameras.get(0).get("lastError"));
+        assertTrue("Stopped camera with module currentError must still surface that error",
+                String.valueOf(cameras.get(1).get("lastError")).contains("Connection refused"));
+
+        List<Map<String, Object>> subsystems = (List<Map<String, Object>>) laneSummary.get("subsystems");
+        assertEquals(2, subsystems.size());
+        assertNull("Stopped subsystem without currentError must suppress lastConnectionError",
+                subsystems.get(0).get("lastError"));
+        assertTrue(String.valueOf(subsystems.get(1).get("lastError")).contains("Connection refused"));
+
+        // collectLiveModuleFailureReasons skips stopped camera without currentError
+        List<String> failures = AdminLaneAndServiceFacade.collectLiveModuleFailureReasons(stoppedCamNoErr);
+        assertTrue("Expected no failure reasons for stopped camera without currentError: " + failures,
+                failures.isEmpty());
+    }
+
+    @Test
     public void postAndPutLaneWithUnreachableRpmReturn201And200WithWarningAuditEntries() throws Exception {
         int closedPort1;
         int closedPort2;

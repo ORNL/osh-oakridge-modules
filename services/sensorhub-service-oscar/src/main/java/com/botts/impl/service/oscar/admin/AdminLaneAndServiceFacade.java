@@ -915,8 +915,8 @@ public final class AdminLaneAndServiceFacade {
             return failures;
         }
         String topErr = AdminModuleService.safeErrorMessage(module.getCurrentError());
-        if (topErr == null && module instanceof FFMPEGSensorBase<?> cam && !cam.isConnected()) {
-            topErr = AdminModuleService.safeStatusMessage(cam.getLastConnectionError());
+        if (topErr == null && module instanceof FFMPEGSensorBase<?> cam) {
+            topErr = AdminModuleService.activeCameraConnectionError(cam);
         }
         if (topErr != null) {
             failures.add(topErr);
@@ -927,8 +927,8 @@ public final class AdminLaneAndServiceFacade {
                     continue;
                 }
                 String childErr = AdminModuleService.safeErrorMessage(child.getCurrentError());
-                if (childErr == null && child instanceof FFMPEGSensorBase<?> cam && !cam.isConnected()) {
-                    childErr = AdminModuleService.safeStatusMessage(cam.getLastConnectionError());
+                if (childErr == null && child instanceof FFMPEGSensorBase<?> cam) {
+                    childErr = AdminModuleService.activeCameraConnectionError(cam);
                 }
                 if (childErr != null) {
                     String label = safeString(child.getName());
@@ -971,7 +971,7 @@ public final class AdminLaneAndServiceFacade {
                 cam.put("connected", match.isConnected());
                 String camError = AdminModuleService.safeErrorMessage(match.getCurrentError());
                 if (camError == null) {
-                    camError = AdminModuleService.safeStatusMessage(match.getLastConnectionError());
+                    camError = AdminModuleService.activeCameraConnectionError(match);
                 }
                 cam.put("lastError", camError);
                 cam.put("statusMessage", AdminModuleService.safeStatusMessage(match.getStatusMessage()));

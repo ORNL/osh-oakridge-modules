@@ -413,6 +413,26 @@ public class FFMPEGSensorReconnectTest {
         assertNull("Successful online transition must clear lastConnectionError", sensor.getLastConnectionError());
     }
 
+    @Test
+    public void doStopClearsLastConnectionErrorAndSuppressesPostDisableReconnectError() throws SensorHubException {
+        sensor.getConfiguration().connectionConfig.reconnectAttempts = -1;
+        sensor.getConfiguration().connectionConfig.reconnectPeriod = 60_000;
+        sensor.failOpen = true;
+        sensor.openErrorMessage = "RTSP 503 Service Unavailable on rtsp://192.0.2.50:554/stream";
+
+        sensor.doInit();
+        sensor.doStart();
+        assertNotNull("Expected recorded connection error while offline", sensor.getLastConnectionError());
+
+        sensor.doStop();
+        assertNull("doStop() must clear stale lastConnectionError", sensor.getLastConnectionError());
+
+        // A racing reconnect attempt after disableReconnect() must not re-populate lastConnectionError.
+        sensor.attemptStreamReconnect();
+        assertNull("Reconnect attempt after stop must not repopulate lastConnectionError",
+                sensor.getLastConnectionError());
+    }
+
     private void initializeWithUnavailableSource() throws SensorHubException {
         sensor.failOpen = true;
         sensor.doInit();

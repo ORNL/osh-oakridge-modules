@@ -856,7 +856,7 @@ public final class AdminModuleService {
         map.put("autoStart", cfg != null && cfg.autoStart);
         String topErr = err != null ? safeErrorMessage(err) : null;
         if (topErr == null && mod instanceof FFMPEGSensorBase<?> ffmpegCam) {
-            topErr = safeStatusMessage(ffmpegCam.getLastConnectionError());
+            topErr = activeCameraConnectionError(ffmpegCam);
         }
         map.put("lastError", topErr);
         map.put("statusMessage", safeStatusMessage(mod.getStatusMessage()));
@@ -894,7 +894,7 @@ public final class AdminModuleService {
                     childMap.put("connected", child instanceof ISensorModule<?> s ? s.isConnected() : null);
                     String childErr = child.getCurrentError() != null ? safeErrorMessage(child.getCurrentError()) : null;
                     if (childErr == null && child instanceof FFMPEGSensorBase<?> ffmpegCam) {
-                        childErr = safeStatusMessage(ffmpegCam.getLastConnectionError());
+                        childErr = activeCameraConnectionError(ffmpegCam);
                     }
                     childMap.put("lastError", childErr);
                     childMap.put("statusMessage", safeStatusMessage(child.getStatusMessage()));
@@ -905,6 +905,22 @@ public final class AdminModuleService {
             map.put("subsystemsCount", children.size());
         }
         return map;
+    }
+
+    static String activeCameraConnectionError(FFMPEGSensorBase<?> cam) {
+        if (cam == null || cam.isConnected()) {
+            return null;
+        }
+        ModuleEvent.ModuleState state = cam.getCurrentState();
+        if (state == ModuleEvent.ModuleState.STOPPED
+                || state == ModuleEvent.ModuleState.STOPPING
+                || state == ModuleEvent.ModuleState.LOADED) {
+            return null;
+        }
+        if (state == null && !cam.isStarted()) {
+            return null;
+        }
+        return safeStatusMessage(cam.getLastConnectionError());
     }
 
     static String classifyCategory(IModule<?> mod) {
