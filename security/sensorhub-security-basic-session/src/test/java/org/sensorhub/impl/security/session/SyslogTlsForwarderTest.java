@@ -366,6 +366,104 @@ public class SyslogTlsForwarderTest {
         }
     }
 
+    @Test
+    public void rejectsInvalidCaPathInPolicyAndKeepsWorkerAliveOnDirectInvalidConfig() throws Exception {
+        Path storePath = tempFolder.newFile("siem-invalid-ca.json").toPath();
+        Files.deleteIfExists(storePath);
+        InMemoryUserRegistry registry = new InMemoryUserRegistry();
+        registry.addAdmin("admin", "StrongAdminPassword!23");
+
+        // 1. Policy update rejects NUL bytes, control characters, and embedded quotes without mutating config
+        BasicSessionConfig policyCfg = new BasicSessionConfig();
+        BasicSessionAuthenticator policyAuth = createAuthenticator(policyCfg, storePath, registry);
+        try {
+            Cookie adminCookie = signIn(policyAuth, "admin", "StrongAdminPassword!23");
+
+            String[] invalidBodies = {
+                    "{\"syslogTlsEnabled\":true,\"syslogTlsHost\":\"siem.example.test\",\"syslogTlsTrustedCaCertificatePath\":\"/etc/ssl/bad\\u0000ca.pem\"}",
+                    "{\"syslogTlsEnabled\":true,\"syslogTlsHost\":\"siem.example.test\",\"syslogTlsTrustedCaCertificatePath\":\"/etc/ssl/bad\\nca.pem\"}",
+                    "{\"syslogTlsEnabled\":true,\"syslogTlsHost\":\"siem.example.test\",\"syslogTlsTrustedCaCertificatePath\":\"/etc/ssl/\\\"quoted\\\".pem\"}"
+            };
+            for (String invalidBody : invalidBodies) {
+                ResponseCapture resp = new ResponseCapture();
+                policyAuth.validateRequest(createJsonRequest("PUT", "/sensorhub/session/admin/policy",
+                        invalidBody, new Cookie[]{adminCookie}, "portal.example.test"), resp.proxy(), true);
+                assertEquals("Invalid CA path must be rejected with 400: " + invalidBody, 400, resp.status);
+                assertFalse("Rejected policy update must not enable SIEM", policyCfg.syslogTlsEnabled);
+                assertEquals("Rejected policy update must not persist invalid CA path",
+                        "", policyCfg.syslogTlsTrustedCaCertificatePath);
+            }
+            assertEquals("Zero SIEM worker threads may spawn after rejected policy updates",
+                    0, countThreadsNamed(SyslogTlsForwarder.WORKER_THREAD_NAME));
+        } finally {
+            policyAuth.close();
+        }
+
+        // 2. Even if an invalid CA path (containing NUL byte) is supplied directly via config,
+        //    the worker thread must NOT die; it must record lastError and resume delivery after reconfigure.
+        LoopbackTlsCollector liveCollector = startLoopbackCollector();
+        BasicSessionConfig directCfg = new BasicSessionConfig();
+        directCfg.syslogTlsEnabled = true;
+        directCfg.syslogTlsHost = "localhost";
+        directCfg.syslogTlsPort = liveCollector.port;
+        directCfg.syslogTlsTrustedCaCertificatePath = "/etc/ssl/bad\u0000ca.pem";
+        directCfg.syslogTlsForwardAuthFailures = true;
+
+        SyslogTlsForwarder forwarder = new SyslogTlsForwarder(
+                directCfg, LoggerFactory.getLogger(SyslogTlsForwarderTest.class));
+        try {
+            forwarder.setTimeoutsForTesting(200, 200, 25L);
+            Thread originalWorker = findWorkerThread(SyslogTlsForwarder.WORKER_THREAD_NAME);
+            assertNotNull("Expected active SIEM worker thread", originalWorker);
+
+            forwarder.forwardAuthFailure("basic", "operator", "192.0.2.55", 401, "Invalid CA test", "/api");
+
+            long deadline = System.currentTimeMillis() + 5_000L;
+            Map<String, Object> telemetry = forwarder.telemetrySummary();
+            while (System.currentTimeMillis() < deadline
+                    && ((Number) telemetry.get("failedCount")).longValue() < 1L) {
+                Thread.sleep(25L);
+                telemetry = forwarder.telemetrySummary();
+            }
+
+            assertTrue("Expected failedCount >= 1 for invalid CA path: " + telemetry,
+                    ((Number) telemetry.get("failedCount")).longValue() >= 1L);
+            String recordedErr = String.valueOf(telemetry.get("lastError"));
+            assertFalse("Expected non-empty lastError for invalid CA path", recordedErr.isBlank());
+            assertTrue("Original worker thread must survive invalid CA path without dying", originalWorker.isAlive());
+            assertEquals("Worker thread must still be running", 1, countThreadsNamed(SyslogTlsForwarder.WORKER_THREAD_NAME));
+
+            // Reconfigure with valid collector CA cert and verify the surviving worker delivers new events
+            directCfg.syslogTlsTrustedCaCertificatePath = liveCollector.caCertFile.toString();
+            forwarder.reconfigure(directCfg);
+            assertTrue("Original worker thread should continue handling reconfigured endpoint", originalWorker.isAlive());
+
+            forwarder.forwardAuthFailure("basic", "operator", "192.0.2.55", 401, "Recovered after CA fix", "/api");
+            String delivered = liveCollector.awaitMessage(5_000L);
+            assertRfc5424Frame(delivered, 84, "oscar", "auth.failure.basic");
+            assertTrue("Expected recovered failure message, got: " + delivered,
+                    delivered.contains("Recovered after CA fix"));
+
+            Map<String, Object> recoveredTelemetry = forwarder.telemetrySummary();
+            assertTrue(((Number) recoveredTelemetry.get("sentCount")).longValue() >= 1L);
+            assertEquals("", recoveredTelemetry.get("lastError"));
+        } finally {
+            forwarder.close();
+            liveCollector.close();
+        }
+        assertEquals("Worker thread must exit cleanly on close()",
+                0, countThreadsNamed(SyslogTlsForwarder.WORKER_THREAD_NAME));
+    }
+
+    private static Thread findWorkerThread(String name) {
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (name.equals(t.getName()) && t.isAlive()) {
+                return t;
+            }
+        }
+        return null;
+    }
+
     private static void assertRfc5424Frame(String msg, int expectedPri, String expectedApp, String expectedMsgId) {
         assertNotNull("Expected RFC 5424 syslog frame but timed out", msg);
         assertTrue("Expected <" + expectedPri + ">1 header, got: " + msg,

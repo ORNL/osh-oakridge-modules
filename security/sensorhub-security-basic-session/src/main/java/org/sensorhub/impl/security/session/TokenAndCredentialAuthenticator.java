@@ -161,19 +161,22 @@ final class TokenAndCredentialAuthenticator {
         return new UserAuthentication(AUTH_METHOD, sessionHelper.withoutCredentials(fed.serviceUserId));
     }
 
-    String extractVerifiedTunnelRawUser(HttpServletRequest request) {
-        if (!config.trustedTunnelSsoEnabled)
-            return null;
+    boolean hasVerifiedTunnelSecret(HttpServletRequest request) {
+        if (request == null || !config.trustedTunnelSsoEnabled)
+            return false;
         String sharedSecret = config.trustedTunnelSharedSecret;
         if (sharedSecret == null || sharedSecret.length() < 16)
-            return null;
+            return false;
 
         String providedSecret = request.getHeader("X-Oscar-Tunnel-Secret");
-        if (providedSecret == null || !MessageDigest.isEqual(
+        return providedSecret != null && MessageDigest.isEqual(
                 sharedSecret.getBytes(StandardCharsets.UTF_8),
-                providedSecret.getBytes(StandardCharsets.UTF_8))) {
+                providedSecret.getBytes(StandardCharsets.UTF_8));
+    }
+
+    String extractVerifiedTunnelRawUser(HttpServletRequest request) {
+        if (!hasVerifiedTunnelSecret(request))
             return null;
-        }
 
         String headerName = (config.trustedTunnelUserHeader == null || config.trustedTunnelUserHeader.isBlank())
                 ? "X-Authentik-Username"
