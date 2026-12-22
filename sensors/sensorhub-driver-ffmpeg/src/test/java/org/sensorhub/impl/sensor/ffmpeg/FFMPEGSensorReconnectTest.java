@@ -431,6 +431,19 @@ public class FFMPEGSensorReconnectTest {
         sensor.attemptStreamReconnect();
         assertNull("Reconnect attempt after stop must not repopulate lastConnectionError",
                 sensor.getLastConnectionError());
+
+        // A concurrent stop/disableReconnect() while doStart() is inside openStream() must neither
+        // repopulate lastConnectionError on failure nor publish Online on late completion.
+        sensor.onBeforeOpen = sensor::disableReconnect;
+        sensor.failOpen = true;
+        sensor.doStart();
+        assertNull("doStart() failure after concurrent stop must not repopulate lastConnectionError",
+                sensor.getLastConnectionError());
+
+        sensor.failOpen = false;
+        sensor.doStart();
+        assertConnectionStatus(false);
+        sensor.onBeforeOpen = null;
     }
 
     private void initializeWithUnavailableSource() throws SensorHubException {
@@ -450,6 +463,7 @@ public class FFMPEGSensorReconnectTest {
     private static class TestFFMPEGSensor extends FFMPEGSensor {
         boolean failOpen;
         boolean failStart;
+        Runnable onBeforeOpen;
         String openErrorMessage = "source unavailable";
         Boolean connectionStatusObservedAtOpen;
         Boolean connectionStatusObservedAtStart;
@@ -459,6 +473,9 @@ public class FFMPEGSensorReconnectTest {
 
         @Override
         protected void openStream() throws SensorHubException {
+            if (onBeforeOpen != null) {
+                onBeforeOpen.run();
+            }
             connectionStatusObservedAtOpen = currentConnectionStatus();
             if (failOpen)
                 throw new SensorHubException(openErrorMessage);
