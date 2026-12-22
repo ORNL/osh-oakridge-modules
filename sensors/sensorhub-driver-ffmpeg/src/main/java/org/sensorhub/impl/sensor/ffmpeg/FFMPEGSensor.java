@@ -112,6 +112,7 @@ public class FFMPEGSensor extends FFMPEGSensorBase<FFMPEGConfig> {
             // the frames.
             startStream();
         } catch (SensorHubException e) {
+            recordConnectionError(e);
             discardFailedStream();
             scheduleReconnect(e);
             return;
@@ -333,6 +334,7 @@ public class FFMPEGSensor extends FFMPEGSensorBase<FFMPEGConfig> {
             }
             startStream();
         } catch (Exception e) {
+            recordConnectionError(e);
             discardFailedStream();
             scheduleReconnect(e);
             return;
