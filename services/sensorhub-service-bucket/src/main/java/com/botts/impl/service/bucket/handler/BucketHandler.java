@@ -130,11 +130,11 @@ public class BucketHandler implements IResourceHandler {
             String nextUrl = null;
             if (nextCursor != null) {
                 if (isSafeHeaderValue(nextCursor)) {
-                    resp.setHeader("X-OSCAR-Next-Cursor", nextCursor);
+                    resp.setHeader("X-OSCAR-Next-Cursor", stripHeaderCrLf(nextCursor));
                 }
                 nextUrl = buildNextPageUrl(ctx.getRequest().getRequestURL().toString(), prefix, nextCursor, limit, envelope);
                 if (nextUrl != null && isSafeLinkTarget(nextUrl)) {
-                    resp.setHeader("Link", "<" + nextUrl + ">; rel=\"next\"");
+                    resp.setHeader("Link", "<" + stripHeaderCrLf(nextUrl) + ">; rel=\"next\"");
                 }
             }
 
@@ -227,6 +227,10 @@ public class BucketHandler implements IResourceHandler {
         return isSafeHeaderValue(url) && url.indexOf('<') < 0 && url.indexOf('>') < 0;
     }
 
+    private static String stripHeaderCrLf(String value) {
+        return value.replaceAll("[\\r\\n\\p{Cntrl}]", "");
+    }
+
     private static boolean isValidListingPrefix(String prefix) {
         if (prefix.startsWith("/") || prefix.indexOf('\0') >= 0 || prefix.chars().anyMatch(Character::isISOControl)) {
             return false;
@@ -299,7 +303,7 @@ public class BucketHandler implements IResourceHandler {
                 // Add permissions for this bucket
                 sec.addBucket(bucketName);
                 ctx.getResponse().setStatus(HttpServletResponse.SC_CREATED);
-                ctx.getResponse().setHeader("Location", ctx.getRequest().getRequestURL().toString());
+                ctx.getResponse().setHeader("Location", ctx.getRelativeRequestPath());
             } catch (DataStoreException e) {
                 throw ServiceErrors.internalError(IBucketStore.FAILED_CREATE_BUCKET + bucketName);
             }

@@ -174,7 +174,7 @@ public class DefaultObjectHandler implements IObjectHandler {
             throw ServiceErrors.internalError(IBucketStore.FAILED_CREATE_OBJECT + bucketName);
 
         ctx.getResponse().setStatus(HttpServletResponse.SC_CREATED);
-        ctx.getResponse().setHeader("Location", ctx.getResourceURL(newObjectKey));
+        ctx.getResponse().setHeader("Location", ctx.getRelativeResourcePath(newObjectKey));
     }
 
     // /buckets/{bucketName}/{newOrExistingObjectKey}
@@ -205,7 +205,7 @@ public class DefaultObjectHandler implements IObjectHandler {
         }
 
         ctx.getResponse().setStatus(successStatus);
-        ctx.getResponse().setHeader("Location", ctx.getResourceURL(objectKey));
+        ctx.getResponse().setHeader("Location", ctx.getRelativeResourcePath(objectKey));
     }
 
     // /buckets/{bucketName}/{objectKey}

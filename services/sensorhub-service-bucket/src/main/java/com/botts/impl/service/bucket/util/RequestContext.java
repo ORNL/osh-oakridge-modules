@@ -80,6 +80,34 @@ public class RequestContext {
         return url;
     }
 
+    public String getRelativeRequestPath() {
+        return sanitizeRelativePath(request.getRequestURI());
+    }
+
+    public String getRelativeResourcePath(String resource) {
+        String base = sanitizeRelativePath(request.getRequestURI());
+        String cleanResource = resource == null ? "" : resource.replaceAll("[\\r\\n\\p{Cntrl}]", "");
+        while (cleanResource.startsWith("/")) {
+            cleanResource = cleanResource.substring(1);
+        }
+        if (cleanResource.isEmpty()) {
+            return base;
+        }
+        return base.endsWith("/") ? base + cleanResource : base + "/" + cleanResource;
+    }
+
+    private static String sanitizeRelativePath(String rawUri) {
+        String clean = rawUri == null ? "/" : rawUri.replaceAll("[\\r\\n\\p{Cntrl}]", "");
+        // Ensure a single leading slash so Location is always a safe origin-relative path (never //host)
+        while (clean.startsWith("//")) {
+            clean = clean.substring(1);
+        }
+        if (!clean.startsWith("/")) {
+            clean = "/" + clean;
+        }
+        return clean;
+    }
+
     public BucketSecurity getSecurityHandler() {
         return servlet.getSecurityHandler();
     }

@@ -268,7 +268,7 @@ public class BucketServlet extends HttpServlet {
                 break;
 
             default:
-                sendError(SC_INTERNAL_SERVER_ERROR, e.getMessage(), req, resp);
+                sendError(SC_INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MSG, req, resp);
         }
     }
 
@@ -282,15 +282,40 @@ public class BucketServlet extends HttpServlet {
                     var json =
                             "{\n" +
                                     "  \"status\": " + code + ",\n" +
-                                    "  \"message\": \"" + msg.replace("\"", "\\\"") + "\"\n" +
+                                    "  \"message\": \"" + escapeJsonString(msg) + "\"\n" +
                                     "}";
-                    resp.getOutputStream().write(json.getBytes());
+                    resp.getOutputStream().write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 }
             } else
                 resp.sendError(code, msg);
         } catch (IOException e) {
             log.error("Could not send error response", e);
         }
+    }
+
+    private static String escapeJsonString(String value) {
+        if (value == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(value.length() + 8);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\r' -> sb.append("\\r");
+                case '\n' -> sb.append("\\n");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.toString();
     }
 
     public BucketSecurity getSecurityHandler() {
