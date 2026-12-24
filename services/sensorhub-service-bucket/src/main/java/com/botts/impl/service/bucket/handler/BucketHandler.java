@@ -129,12 +129,16 @@ public class BucketHandler implements IResourceHandler {
             String nextCursor = (page.truncated() && page.nextCursor() != null) ? page.nextCursor() : null;
             String nextUrl = null;
             if (nextCursor != null) {
-                if (isSafeHeaderValue(nextCursor)) {
-                    resp.setHeader("X-OSCAR-Next-Cursor", stripHeaderCrLf(nextCursor));
+                String safeCursor = nextCursor.replace("\r", "").replace("\n", "");
+                if (!safeCursor.contains("\r") && !safeCursor.contains("\n") && isSafeHeaderValue(safeCursor)) {
+                    resp.setHeader("X-OSCAR-Next-Cursor", safeCursor);
                 }
                 nextUrl = buildNextPageUrl(ctx.getRequest().getRequestURL().toString(), prefix, nextCursor, limit, envelope);
-                if (nextUrl != null && isSafeLinkTarget(nextUrl)) {
-                    resp.setHeader("Link", "<" + stripHeaderCrLf(nextUrl) + ">; rel=\"next\"");
+                if (nextUrl != null) {
+                    String safeNextUrl = nextUrl.replace("\r", "").replace("\n", "");
+                    if (!safeNextUrl.contains("\r") && !safeNextUrl.contains("\n") && isSafeLinkTarget(safeNextUrl)) {
+                        resp.setHeader("Link", "<" + safeNextUrl + ">; rel=\"next\"");
+                    }
                 }
             }
 
@@ -227,10 +231,6 @@ public class BucketHandler implements IResourceHandler {
         return isSafeHeaderValue(url) && url.indexOf('<') < 0 && url.indexOf('>') < 0;
     }
 
-    private static String stripHeaderCrLf(String value) {
-        return value.replaceAll("[\\r\\n\\p{Cntrl}]", "");
-    }
-
     private static boolean isValidListingPrefix(String prefix) {
         if (prefix.startsWith("/") || prefix.indexOf('\0') >= 0 || prefix.chars().anyMatch(Character::isISOControl)) {
             return false;
@@ -303,7 +303,10 @@ public class BucketHandler implements IResourceHandler {
                 // Add permissions for this bucket
                 sec.addBucket(bucketName);
                 ctx.getResponse().setStatus(HttpServletResponse.SC_CREATED);
-                ctx.getResponse().setHeader("Location", ctx.getRelativeRequestPath());
+                String location = ctx.getRelativeRequestPath().replace("\r", "").replace("\n", "");
+                if (location.startsWith("/") && !location.startsWith("//") && !location.contains("://")) {
+                    ctx.getResponse().setHeader("Location", location);
+                }
             } catch (DataStoreException e) {
                 throw ServiceErrors.internalError(IBucketStore.FAILED_CREATE_BUCKET + bucketName);
             }

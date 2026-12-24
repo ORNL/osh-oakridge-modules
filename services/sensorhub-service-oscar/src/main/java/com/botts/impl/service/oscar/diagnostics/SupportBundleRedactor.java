@@ -139,8 +139,6 @@ public final class SupportBundleRedactor {
 
     private static final Pattern COOKIE_HEADER_PATTERN = Pattern.compile(
             "(?i)(\\b(?:Cookie|Set-Cookie)[ \\t]*:[ \\t]*)([A-Za-z0-9._-]+)=([^;\\s\"',]+)((?:[ \\t]*;[ \\t]*[A-Za-z0-9._-]+=[^;\\s\"',]+)*)");
-    private static final Pattern COOKIE_PAIR_PATTERN = Pattern.compile(
-            "(?<![A-Za-z0-9._-])([A-Za-z0-9._-]+)=([^;\\s\"',]+)");
 
     private static final Pattern OSCAR_TOKEN_PATTERN = Pattern.compile(
             "\\boscar_(?:fed|inv)_[A-Za-z0-9]{4,32}_[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])");
@@ -298,7 +296,7 @@ public final class SupportBundleRedactor {
                     if (rest == null || rest.isEmpty()) {
                         return prefix;
                     }
-                    return prefix + COOKIE_PAIR_PATTERN.matcher(rest).replaceAll("$1=" + REDACTED);
+                    return prefix + redactCookiePairs(rest);
                 },
                 count -> {
                     if (stats != null) stats.cookiesRedacted += count;
@@ -596,6 +594,33 @@ public final class SupportBundleRedactor {
         }
         char first = input.charAt(start);
         return (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
+    }
+
+    private static String redactCookiePairs(String rest) {
+        if (rest == null || rest.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(rest.length() + 16);
+        int pos = 0;
+        int len = rest.length();
+        while (pos < len) {
+            int semi = rest.indexOf(';', pos);
+            int segEnd = (semi < 0) ? len : semi;
+            String segment = rest.substring(pos, segEnd);
+            int eq = segment.indexOf('=');
+            if (eq > 0 && eq + 1 < segment.length()) {
+                out.append(segment, 0, eq + 1).append(REDACTED);
+            } else {
+                out.append(segment);
+            }
+            if (semi >= 0) {
+                out.append(';');
+                pos = semi + 1;
+            } else {
+                break;
+            }
+        }
+        return out.toString();
     }
 
     private static String redactPemPrivateKeyBlocks(String input, RedactionStats stats) {

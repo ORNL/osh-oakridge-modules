@@ -7,6 +7,8 @@ import com.google.gson.stream.JsonWriter;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -81,31 +83,43 @@ public class RequestContext {
     }
 
     public String getRelativeRequestPath() {
-        return sanitizeRelativePath(request.getRequestURI());
+        String base = resolveBaseServletPath();
+        if (bucketName == null || bucketName.isBlank()) {
+            return base;
+        }
+        return base + "/" + encodePathSegment(bucketName);
     }
 
     public String getRelativeResourcePath(String resource) {
-        String base = sanitizeRelativePath(request.getRequestURI());
-        String cleanResource = resource == null ? "" : resource.replaceAll("[\\r\\n\\p{Cntrl}]", "");
-        while (cleanResource.startsWith("/")) {
-            cleanResource = cleanResource.substring(1);
-        }
-        if (cleanResource.isEmpty()) {
+        String base = getRelativeRequestPath();
+        if (resource == null || resource.isEmpty()) {
             return base;
         }
-        return base.endsWith("/") ? base + cleanResource : base + "/" + cleanResource;
+        StringBuilder path = new StringBuilder(base);
+        for (String seg : resource.split("/")) {
+            if (seg.isEmpty()) {
+                continue;
+            }
+            path.append('/').append(encodePathSegment(seg));
+        }
+        return path.toString();
     }
 
-    private static String sanitizeRelativePath(String rawUri) {
-        String clean = rawUri == null ? "/" : rawUri.replaceAll("[\\r\\n\\p{Cntrl}]", "");
-        // Ensure a single leading slash so Location is always a safe origin-relative path (never //host)
-        while (clean.startsWith("//")) {
-            clean = clean.substring(1);
+    private String resolveBaseServletPath() {
+        String ctxPath = request.getContextPath();
+        String srvPath = request.getServletPath();
+        String combined = (ctxPath == null ? "" : ctxPath) + (srvPath == null ? "" : srvPath);
+        if (combined.isEmpty() || !combined.startsWith("/") || combined.startsWith("//")) {
+            return "/buckets";
         }
-        if (!clean.startsWith("/")) {
-            clean = "/" + clean;
+        while (combined.length() > 1 && combined.endsWith("/")) {
+            combined = combined.substring(0, combined.length() - 1);
         }
-        return clean;
+        return combined;
+    }
+
+    private static String encodePathSegment(String segment) {
+        return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     public BucketSecurity getSecurityHandler() {
