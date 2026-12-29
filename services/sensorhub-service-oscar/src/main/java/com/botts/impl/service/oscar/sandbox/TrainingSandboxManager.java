@@ -2020,6 +2020,10 @@ public final class TrainingSandboxManager implements Closeable {
         long verifiedLabs = rows.stream()
                 .filter(r -> "verified".equalsIgnoreCase(r.status()))
                 .count();
+        long manualLabs = rows.stream()
+                .filter(r -> "completed".equalsIgnoreCase(r.status()))
+                .count();
+        long completedLabCount = verifiedLabs + manualLabs;
         int visibleLabCount = totalVisibleLabs > 0
                 ? Math.max(totalVisibleLabs, rows.size())
                 : Math.max(rows.size(), 1);
@@ -2067,14 +2071,14 @@ public final class TrainingSandboxManager implements Closeable {
 
         if (rows.isEmpty()) {
             tableRows.add(List.of(
-                    activeTrack.toUpperCase(Locale.ROOT),
+                    formatPdfTrackLabel(activeTrack),
                     "SANDBOX-SESSION",
                     "Interactive Sandbox Exploration",
                     "COMPLETED"));
             digestInput.append("|row=SANDBOX-SESSION:COMPLETED");
         } else {
             for (CompletedLabRecord r : rows) {
-                String trackCell = sanitizePdfTrackOrId(r.trackId());
+                String trackCell = formatPdfTrackLabel(r.trackId());
                 String labIdCell = sanitizePdfTrackOrId(r.labId());
                 String canonicalKey = sanitizePdfTrackOrId(r.effectiveCanonicalId());
                 String titleCell = resolvePdfSafeLabTitle(canonicalKey, r.labTitle());
@@ -2102,13 +2106,22 @@ public final class TrainingSandboxManager implements Closeable {
                     now
             ));
 
+            String completedLabsSubtitle;
+            if (manualLabs > 0) {
+                completedLabsSubtitle = verifiedLabs + " auto-verified | " + manualLabs + " completed";
+            } else if (serverVerifiedSignals > 0) {
+                completedLabsSubtitle = verifiedLabs + " auto-verified | " + serverVerifiedSignals + " server-checked";
+            } else if (verifiedLabs > 0) {
+                completedLabsSubtitle = verifiedLabs + " auto-verified";
+            } else {
+                completedLabsSubtitle = trainingFlowSummary;
+            }
+
             pdf.drawKpiCards(List.of(
                     new PdfDocumentBuilder.KpiCard(
-                            "Verified Labs",
-                            verifiedLabs + " / " + visibleLabCount,
-                            serverVerifiedSignals > 0
-                                    ? ("Server-verified telemetry: " + serverVerifiedSignals + " labs")
-                                    : trainingFlowSummary,
+                            "Completed Labs",
+                            completedLabCount + " / " + visibleLabCount,
+                            completedLabsSubtitle,
                             PdfDocumentBuilder.ACCENT_GREEN),
                     new PdfDocumentBuilder.KpiCard(
                             "Practice Occupancies",
@@ -2156,6 +2169,7 @@ public final class TrainingSandboxManager implements Closeable {
         receiptJson.put("traineeName", safeTrainee);
         receiptJson.put("startedAt", startedAt.toString());
         receiptJson.put("generatedAt", now.toString());
+        receiptJson.put("completedLabs", completedLabCount);
         receiptJson.put("verifiedLabs", verifiedLabs);
         receiptJson.put("visibleLabCount", visibleLabCount);
         receiptJson.put("serverCrossCheckedLabs", serverVerifiedSignals);
@@ -2243,6 +2257,17 @@ public final class TrainingSandboxManager implements Closeable {
         return key.isEmpty() || "-".equals(key)
                 ? "OSCAR Hands-On Training Module"
                 : "OSCAR Hands-On Training Module (" + key + ")";
+    }
+
+    private static String formatPdfTrackLabel(String rawTrackId) {
+        String key = sanitizePdfTrackOrId(rawTrackId).toLowerCase(Locale.ROOT);
+        return switch (key) {
+            case "operator" -> "Operator Core";
+            case "supervisor" -> "Supervisor Core";
+            case "administrator" -> "Admin Core";
+            case "specialty" -> "Optional Specialty";
+            default -> sanitizePdfTrackOrId(rawTrackId);
+        };
     }
 
     private static String sanitizePdfTrackOrId(String raw) {
