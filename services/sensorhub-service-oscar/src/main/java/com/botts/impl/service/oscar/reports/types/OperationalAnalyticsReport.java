@@ -359,16 +359,17 @@ public class OperationalAnalyticsReport extends Report {
                 : null;
 
         if (backfillIncomplete) {
+            String titleSuffix = partialCoverage ? " — Partial Window Coverage" : "";
             String title;
             StringBuilder body = new StringBuilder();
             if ("RUNNING".equals(bfState)) {
-                title = "Historical Archive Backfill In Progress — Partial Window Coverage";
+                title = "Historical Archive Backfill In Progress" + titleSuffix;
                 body.append("Historical archive backfill is currently in progress");
             } else if ("PAUSED".equals(bfState)) {
-                title = "Historical Archive Backfill Paused — Partial Window Coverage";
+                title = "Historical Archive Backfill Paused" + titleSuffix;
                 body.append("Historical archive backfill is currently paused");
             } else {
-                title = "Historical Archive Backfill Incomplete — Partial Window Coverage";
+                title = "Historical Archive Backfill Incomplete" + titleSuffix;
                 body.append("Historical archive backfill stopped with an error");
             }
             if (bf.monthsTotal > 0) {
