@@ -2352,4 +2352,106 @@ public class BasicSessionAuthenticatorTest
         assertEquals(401, raceResp3.status);
         assertEquals("Deleted user must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
     }
+
+    @Test
+    public void legacyPasswordRehashNeverRewritesDisabledOrRotatedRealmPassword() throws Exception
+    {
+        Path storePath = tempFolder.newFile("legacy-rehash-race-guard.json").toPath();
+        Files.deleteIfExists(storePath);
+        final String legacyPass = "LegacyStrongPassword!123";
+        final String rotatedPass = "RotatedStrongPassword!456";
+        final java.util.concurrent.atomic.AtomicInteger getUserCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean disableMidVerify = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean rotateMidVerify = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<OscarIdentityStore> storeRef = new java.util.concurrent.atomic.AtomicReference<>();
+
+        InMemoryUserRegistry registry = new InMemoryUserRegistry();
+        registry.addAdmin("admin", "StrongAdminPassword!23");
+        UserConfig legacyUser = new UserConfig();
+        legacyUser.userID = "legacyop";
+        legacyUser.name = "Legacy Operator";
+        legacyUser.password = PasswordHasher.hashLegacySha1(legacyPass, 10);
+        legacyUser.roles.add("operator");
+        registry.put("legacyop", legacyUser);
+
+        ISecurityManager racingSecurityManager = (ISecurityManager) Proxy.newProxyInstance(
+            ISecurityManager.class.getClassLoader(),
+            new Class<?>[] {ISecurityManager.class},
+            (proxy, method, args) -> {
+                if ("getUserRegistry".equals(method.getName()))
+                    return registry;
+                if ("getUserInfo".equals(method.getName())) {
+                    String uid = (String) args[0];
+                    IUserInfo info = registry.get(uid);
+                    if ("legacyop".equals(uid)) {
+                        int call = getUserCalls.incrementAndGet();
+                        // Call 1 = fast-path precheck, Call 2 = locked precheck, Call 3 = verifyLocalCredentialsReturningHash lookup
+                        if (call == 3 && disableMidVerify.compareAndSet(true, false)) {
+                            OscarIdentityStore st = storeRef.get();
+                            if (st != null) {
+                                st.updateUser("admin", "legacyop", "Legacy Operator", "operator", Boolean.FALSE, null);
+                            }
+                        } else if (call == 3 && rotateMidVerify.compareAndSet(true, false)) {
+                            UserConfig rotated = new UserConfig();
+                            rotated.userID = "legacyop";
+                            rotated.name = "Legacy Operator";
+                            rotated.password = PasswordHasher.hashPassword(rotatedPass);
+                            rotated.roles.add("operator");
+                            registry.put("legacyop", rotated);
+                        }
+                    }
+                    return info;
+                }
+                if ("isAccessControlEnabled".equals(method.getName()))
+                    return true;
+                return null;
+            });
+
+        BasicSessionAuthenticator auth = new BasicSessionAuthenticator(
+            new BasicSessionConfig(),
+            null,
+            racingSecurityManager,
+            storePath,
+            LoggerFactory.getLogger(BasicSessionAuthenticatorTest.class));
+        storeRef.set(auth.getIdentityStore());
+        auth.setBasicAuthCacheConfigForTesting(() -> 1_000_000L, 30_000L);
+
+        String legacyBasic = "Basic " + java.util.Base64.getEncoder()
+            .encodeToString(("legacyop:" + legacyPass).getBytes(StandardCharsets.UTF_8));
+
+        // Scenario 1: Admin disables legacy-hash user mid-verification (clearing realm password to "")
+        // -> upgradePasswordHashIfNeeded MUST NOT write a new PBKDF2 hash over "" (which would unlock MQTT)
+        disableMidVerify.set(true);
+        getUserCalls.set(0);
+        ResponseCapture disableResp = new ResponseCapture();
+        Authentication disableAuth = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", legacyBasic)),
+            disableResp.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, disableAuth);
+        assertEquals(401, disableResp.status);
+        assertEquals("Disabled user's empty realm password must remain empty (never re-populated by rehash)",
+            "", registry.get("legacyop").getPassword());
+        assertEquals(0, auth.getBasicAuthCacheSizeForTesting());
+
+        // Scenario 2: Re-enable with legacy hash and concurrently rotate to a new SHA-256 password mid-verification
+        // -> upgradePasswordHashIfNeeded MUST NOT overwrite the rotated password hash with the old password
+        auth.getIdentityStore().updateUser("admin", "legacyop", "Legacy Operator", "operator", Boolean.TRUE, null);
+        ((UserConfig) registry.get("legacyop")).password = PasswordHasher.hashLegacySha1(legacyPass, 10);
+        auth.setBasicAuthCacheConfigForTesting(() -> 2_000_000L, 30_000L);
+        rotateMidVerify.set(true);
+        getUserCalls.set(0);
+        ResponseCapture rotateResp = new ResponseCapture();
+        Authentication rotateAuth = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", legacyBasic)),
+            rotateResp.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, rotateAuth);
+        assertEquals(401, rotateResp.status);
+        assertTrue("Rotated password hash must remain intact",
+            PasswordHasher.verifyPassword(registry.get("legacyop").getPassword(), rotatedPass));
+        assertFalse("Old password must not overwrite rotated hash",
+            PasswordHasher.verifyPassword(registry.get("legacyop").getPassword(), legacyPass));
+        assertEquals(0, auth.getBasicAuthCacheSizeForTesting());
+    }
 }

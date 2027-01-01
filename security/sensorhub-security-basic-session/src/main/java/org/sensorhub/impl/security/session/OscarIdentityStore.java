@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -717,6 +718,8 @@ public final class OscarIdentityStore {
      */
     public synchronized void recordStatelessAuthSuccess(String remoteAddr, String username) {
         if (username == null)
+            return;
+        if (securityManager != null && securityManager.getUserInfo(username) == null)
             return;
         rateBuckets.remove("user:" + safeKey(username.toLowerCase(Locale.ROOT)));
         long now = System.currentTimeMillis();
@@ -1525,22 +1528,46 @@ public final class OscarIdentityStore {
      * active sessions or requiring user intervention.
      */
     public synchronized boolean upgradePasswordHashIfNeeded(String username, String verifiedPlainPassword) {
+        return upgradePasswordHashIfNeeded(username, verifiedPlainPassword, null) != null;
+    }
+
+    /**
+     * Compare-and-swap variant of {@link #upgradePasswordHashIfNeeded(String, String)} that refuses
+     * to overwrite empty/disabled realm passwords, disabled or SSO profiles, or hashes rotated
+     * concurrently while verification was in flight.
+     *
+     * @return the newly persisted PBKDF2-HMAC-SHA256 hash if upgraded, or {@code null} otherwise
+     */
+    public synchronized String upgradePasswordHashIfNeeded(
+            String username, String verifiedPlainPassword, String expectedStoredHash) {
         if (username == null || verifiedPlainPassword == null || verifiedPlainPassword.isEmpty()
                 || isInternalServiceUser(username)) {
-            return false;
+            return null;
         }
         IUserInfo existing = securityManager != null ? securityManager.getUserInfo(username) : null;
-        if (existing == null || existing.getPassword() == null || !PasswordHasher.needsRehash(existing.getPassword())) {
-            return false;
+        String currentHash = existing != null ? existing.getPassword() : null;
+        if (currentHash == null || currentHash.isEmpty() || !PasswordHasher.needsRehash(currentHash)) {
+            return null;
         }
-        UserProfileRecord profile = ensureProfile(username);
-        if (isExternalSsoAuthSource(profile.authSource)) {
-            return false;
+        if (expectedStoredHash != null && !MessageDigest.isEqual(
+                expectedStoredHash.getBytes(StandardCharsets.UTF_8),
+                currentHash.getBytes(StandardCharsets.UTF_8))) {
+            return null;
+        }
+        UserProfileRecord profile = profiles.get(username);
+        if (profile != null && (!profile.enabled || isExternalSsoAuthSource(profile.authSource))) {
+            return null;
+        }
+        if (profile == null) {
+            profile = ensureProfile(username);
+            if (!profile.enabled || isExternalSsoAuthSource(profile.authSource)) {
+                return null;
+            }
         }
         String upgraded = PasswordHasher.hashPassword(verifiedPlainPassword);
         upsertRealmUser(username, profile.displayName, upgraded, getPrimaryRole(username));
         saveHubConfigurationQuietly();
-        return true;
+        return upgraded;
     }
 
     public synchronized void deleteUser(String actorUsername, String targetUsername) {

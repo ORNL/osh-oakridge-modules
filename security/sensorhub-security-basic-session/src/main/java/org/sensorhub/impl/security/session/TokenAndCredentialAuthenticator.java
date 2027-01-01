@@ -544,15 +544,30 @@ final class TokenAndCredentialAuthenticator {
         if (!PasswordHasher.verifyPassword(storedHash, password))
             return null;
 
+        String effectiveHash = storedHash;
         if (PasswordHasher.needsRehash(storedHash)) {
-            identityStore.upgradePasswordHashIfNeeded(username, password);
-            IUserInfo upgradedUser = securityManager.getUserInfo(username);
-            String upgradedHash = upgradedUser != null ? upgradedUser.getPassword() : null;
-            if (upgradedHash != null && !upgradedHash.isEmpty()
-                    && PasswordHasher.verifyPassword(upgradedHash, password)) {
-                return upgradedHash;
+            String upgradedHash = identityStore.upgradePasswordHashIfNeeded(username, password, storedHash);
+            if (upgradedHash != null) {
+                effectiveHash = upgradedHash;
             }
         }
-        return storedHash;
+
+        // Re-validate account state and stored hash AFTER PBKDF2 (and any legacy rehash) finishes
+        // so concurrent password rotation, disable, external-SSO switch, or deletion always fails
+        // closed for both form login and HTTP Basic authentication.
+        IUserInfo refreshedUser = securityManager != null ? securityManager.getUserInfo(username) : null;
+        String currentStoredHash = refreshedUser != null ? refreshedUser.getPassword() : null;
+        UserProfileRecord postProfile = identityStore.getProfile(username);
+        if (currentStoredHash == null
+                || currentStoredHash.isEmpty()
+                || !MessageDigest.isEqual(
+                        effectiveHash.getBytes(StandardCharsets.UTF_8),
+                        currentStoredHash.getBytes(StandardCharsets.UTF_8))
+                || (postProfile != null
+                        && (!postProfile.enabled
+                                || OscarIdentityStore.isExternalSsoAuthSource(postProfile.authSource)))) {
+            return null;
+        }
+        return effectiveHash;
     }
 }
