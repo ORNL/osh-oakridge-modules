@@ -93,17 +93,17 @@ public final class OscarIdentityStore {
 
     public static final class PasskeyRecord {
         public String id;
-        public String name;
+        public volatile String name;
         public String rpId;
         public String publicKeyCose;
         public int algorithm;
         public String aaguid;
         public List<String> transports = new ArrayList<>();
-        public long signCount;
+        public volatile long signCount;
         public boolean backupEligible;
-        public boolean backupState;
+        public volatile boolean backupState;
         public long createdAt;
-        public long lastUsedAt;
+        public volatile long lastUsedAt;
     }
 
     public static final class UserProfileRecord {
@@ -1358,19 +1358,19 @@ public final class OscarIdentityStore {
         return new CreatedOrResetUserResult(profile, currentRole, generatedPassword);
     }
 
-    public void consumePendingBreakGlassReset() {
+    public boolean consumePendingBreakGlassReset() {
         if (storeFile == null)
-            return;
+            return false;
         Path moduleData = storeFile.getParent();
         if (moduleData == null)
-            return;
+            return false;
         Path reqFile = moduleData.resolve(BreakGlassAdminResetTool.REQUEST_FILENAME);
         if (!Files.isRegularFile(reqFile))
-            return;
+            return false;
 
         synchronized (this) {
             if (!Files.isRegularFile(reqFile))
-                return;
+                return false;
             String reqId = "";
             try {
                 String raw = Files.readString(reqFile, StandardCharsets.UTF_8);
@@ -1428,6 +1428,7 @@ public final class OscarIdentityStore {
                 BreakGlassAdminResetTool.writeAtomic0600(
                         moduleData.resolve(BreakGlassAdminResetTool.ACK_FILENAME),
                         GSON.toJson(ack));
+                return true;
             } catch (Exception e) {
                 if (log != null) {
                     log.error("Failed processing break-glass password reset request", e);
@@ -1443,6 +1444,7 @@ public final class OscarIdentityStore {
                     } catch (IOException ignored) {
                     }
                 }
+                return false;
             }
         }
     }
@@ -1710,9 +1712,12 @@ public final class OscarIdentityStore {
         if (!PasswordHasher.isValidUnpaddedBase64Url(credentialId))
             return null;
         for (UserProfileRecord user : profiles.values()) {
-            if (user == null || user.passkeys == null)
+            if (user == null)
                 continue;
-            for (PasskeyRecord pk : user.passkeys) {
+            List<PasskeyRecord> passkeys = user.passkeys;
+            if (passkeys == null)
+                continue;
+            for (PasskeyRecord pk : passkeys) {
                 if (credentialId.equals(pk.id))
                     return new PasskeyMatch(user, pk);
             }
@@ -1785,11 +1790,14 @@ public final class OscarIdentityStore {
         if (newName == null || newName.trim().isEmpty() || newName.trim().length() > 64)
             throw new IllegalArgumentException("Passkey name must be between 1 and 64 characters");
         UserProfileRecord user = ensureProfile(username);
-        for (PasskeyRecord pk : user.passkeys) {
-            if (credentialId.equals(pk.id)) {
-                pk.name = newName.trim();
-                saveToDisk();
-                return pk;
+        List<PasskeyRecord> passkeys = user.passkeys;
+        if (passkeys != null) {
+            for (PasskeyRecord pk : passkeys) {
+                if (credentialId.equals(pk.id)) {
+                    pk.name = newName.trim();
+                    saveToDisk();
+                    return pk;
+                }
             }
         }
         throw new IllegalArgumentException("Passkey not found");

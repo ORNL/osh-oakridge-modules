@@ -2224,4 +2224,132 @@ public class BasicSessionAuthenticatorTest
         assertTrue("login.js must read oscar-theme-mode from localStorage",
             js.contains("oscar-theme-mode") && js.contains("dataset.colorScheme"));
     }
+
+    @Test
+    public void basicAuthSingleFlightRejectsConcurrentPasswordRotationDisableAndDeleteDuringPbkdf2() throws Exception
+    {
+        Path storePath = tempFolder.newFile("basic-auth-race-guard.json").toPath();
+        Files.deleteIfExists(storePath);
+        final String oldPass = "OldStrongPassword!234";
+        final String newPass = "NewStrongPassword!567";
+        final java.util.concurrent.atomic.AtomicInteger getUserCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean rotateAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean disableAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean deleteAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<OscarIdentityStore> storeRef = new java.util.concurrent.atomic.AtomicReference<>();
+
+        InMemoryUserRegistry registry = new InMemoryUserRegistry();
+        registry.addAdmin("admin", "StrongAdminPassword!23");
+        UserConfig raceUser = new UserConfig();
+        raceUser.userID = "raceuser";
+        raceUser.name = "Race User";
+        raceUser.password = PasswordHasher.hashPassword(oldPass);
+        raceUser.roles.add("operator");
+        registry.put("raceuser", raceUser);
+
+        ISecurityManager racingSecurityManager = (ISecurityManager) Proxy.newProxyInstance(
+            ISecurityManager.class.getClassLoader(),
+            new Class<?>[] {ISecurityManager.class},
+            (proxy, method, args) -> {
+                if ("getUserRegistry".equals(method.getName()))
+                    return registry;
+                if ("getUserInfo".equals(method.getName())) {
+                    String uid = (String) args[0];
+                    IUserInfo info = registry.get(uid);
+                    if ("raceuser".equals(uid)) {
+                        int call = getUserCalls.incrementAndGet();
+                        // Call 1 = fast-path precheck, Call 2 = locked precheck, Call 3 = inside verifyLocalCredentialsReturningHash
+                        // Simulate concurrent mutation arriving right after hash lookup while PBKDF2 executes.
+                        if (call == 3 && rotateAfterVerifyLookup.compareAndSet(true, false)) {
+                            UserConfig rotated = new UserConfig();
+                            rotated.userID = "raceuser";
+                            rotated.name = "Race User";
+                            rotated.password = PasswordHasher.hashPassword(newPass);
+                            rotated.roles.add("operator");
+                            registry.put("raceuser", rotated);
+                        } else if (call == 3 && disableAfterVerifyLookup.compareAndSet(true, false)) {
+                            OscarIdentityStore st = storeRef.get();
+                            if (st != null) {
+                                st.updateUser("admin", "raceuser", "Race User", "operator", Boolean.FALSE, null);
+                            }
+                        } else if (call == 3 && deleteAfterVerifyLookup.compareAndSet(true, false)) {
+                            registry.remove("raceuser");
+                        }
+                    }
+                    return info;
+                }
+                if ("isAccessControlEnabled".equals(method.getName()))
+                    return true;
+                return null;
+            });
+
+        BasicSessionAuthenticator auth = new BasicSessionAuthenticator(
+            new BasicSessionConfig(),
+            null,
+            racingSecurityManager,
+            storePath,
+            LoggerFactory.getLogger(BasicSessionAuthenticatorTest.class));
+        storeRef.set(auth.getIdentityStore());
+        auth.setBasicAuthCacheConfigForTesting(() -> 1_000_000L, 30_000L);
+
+        String oldBasic = "Basic " + java.util.Base64.getEncoder()
+            .encodeToString(("raceuser:" + oldPass).getBytes(StandardCharsets.UTF_8));
+        String newBasic = "Basic " + java.util.Base64.getEncoder()
+            .encodeToString(("raceuser:" + newPass).getBytes(StandardCharsets.UTF_8));
+
+        // Scenario 1: Password rotates mid-PBKDF2 -> in-flight old-password request MUST fail closed (401)
+        // AND must NOT poison the 30s cache with oldPass under H_new!
+        rotateAfterVerifyLookup.set(true);
+        getUserCalls.set(0);
+        ResponseCapture raceResp1 = new ResponseCapture();
+        Authentication raceAuth1 = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", oldBasic)),
+            raceResp1.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, raceAuth1);
+        assertEquals(401, raceResp1.status);
+        assertEquals("Revoked password must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
+
+        // Subsequent request with oldPass must STILL fail (401)
+        ResponseCapture oldAfterRotate = new ResponseCapture();
+        assertEquals(Authentication.SEND_FAILURE, auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", oldBasic)),
+            oldAfterRotate.proxy(), true));
+        assertEquals(401, oldAfterRotate.status);
+
+        // New password succeeds normally
+        ResponseCapture newOk = new ResponseCapture();
+        assertTrue(auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", newBasic)),
+            newOk.proxy(), true) instanceof Authentication.User);
+
+        // Scenario 2: Account disabled mid-PBKDF2 -> MUST fail closed (401) and leave cache empty
+        auth.setBasicAuthCacheConfigForTesting(() -> 2_000_000L, 30_000L);
+        disableAfterVerifyLookup.set(true);
+        getUserCalls.set(0);
+        ResponseCapture raceResp2 = new ResponseCapture();
+        Authentication raceAuth2 = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", newBasic)),
+            raceResp2.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, raceAuth2);
+        assertEquals(401, raceResp2.status);
+        assertEquals("Disabled user must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
+
+        // Re-enable user and test Scenario 3: Account deleted mid-PBKDF2 -> MUST fail closed (401)
+        auth.getIdentityStore().updateUser("admin", "raceuser", "Race User", "operator", Boolean.TRUE, null);
+        auth.setBasicAuthCacheConfigForTesting(() -> 3_000_000L, 30_000L);
+        deleteAfterVerifyLookup.set(true);
+        getUserCalls.set(0);
+        ResponseCapture raceResp3 = new ResponseCapture();
+        Authentication raceAuth3 = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", newBasic)),
+            raceResp3.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, raceAuth3);
+        assertEquals(401, raceResp3.status);
+        assertEquals("Deleted user must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
+    }
 }

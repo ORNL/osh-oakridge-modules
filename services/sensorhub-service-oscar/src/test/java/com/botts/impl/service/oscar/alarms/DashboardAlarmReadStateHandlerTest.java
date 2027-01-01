@@ -405,8 +405,8 @@ public class DashboardAlarmReadStateHandlerTest {
 
         DashboardAlarmReadStateStore healed = new DashboardAlarmReadStateStore(
                 adjudicationDir, testClock, LoggerFactory.getLogger(DashboardAlarmReadStateHandlerTest.class));
-        assertEquals("Watermarks and revision must survive startup compaction",
-                42L, healed.getSnapshot().revision());
+        assertEquals("Startup compaction must bump revision so open browser ETags invalidate",
+                43L, healed.getSnapshot().revision());
         assertEquals(60, healed.getSnapshot().payload().lanes().size());
         assertEquals(watermarkMs, healed.getSnapshot().payload().lanes().get("Lane1").acknowledgedThroughMs());
         assertTrue("Compacted snapshot must stay <= TARGET_MAX_SERIALIZED_BYTES",

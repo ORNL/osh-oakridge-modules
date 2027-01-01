@@ -122,9 +122,17 @@ public final class DashboardAlarmReadStateStore {
                 var iterator = readKeys.iterator();
                 if (!iterator.hasNext())
                     break;
-                iterator.next();
+                String oldest = iterator.next();
                 iterator.remove();
                 evicted = true;
+                // Keep t:/o: pairs atomic during FIFO eviction so an immediately-following paired
+                // o: key is never orphaned at the head of the lane list.
+                if (oldest != null && oldest.startsWith("t:") && iterator.hasNext()) {
+                    String next = iterator.next();
+                    if (next != null && next.startsWith("o:")) {
+                        iterator.remove();
+                    }
+                }
             }
             return !existed || evicted;
         }
@@ -595,10 +603,13 @@ public final class DashboardAlarmReadStateStore {
         CachedSnapshot snapshot = buildCompactedSnapshot(this.revision, this.updatedAt, this.lanes, nowMs);
         if (loadedFromDisk && (compactedOnLoad || originalFileBytes > TARGET_MAX_SERIALIZED_BYTES
                 || snapshot.jsonBytes().length < originalFileBytes / 2)) {
+            this.revision = Math.max(1L, this.revision + 1L);
+            this.updatedAt = Instant.ofEpochMilli(nowMs).toString();
+            snapshot = buildCompactedSnapshot(this.revision, this.updatedAt, this.lanes, nowMs);
             try {
                 persistAtomically(snapshot.jsonBytes());
-                logger.info("Compacted persisted dashboard alarm read-state on startup ({} -> {} bytes)",
-                        originalFileBytes, snapshot.jsonBytes().length);
+                logger.info("Compacted persisted dashboard alarm read-state on startup ({} -> {} bytes, rev={})",
+                        originalFileBytes, snapshot.jsonBytes().length, this.revision);
             } catch (IOException e) {
                 logger.warn("Could not persist compacted dashboard alarm read-state on startup: {}", e.getMessage());
             }
