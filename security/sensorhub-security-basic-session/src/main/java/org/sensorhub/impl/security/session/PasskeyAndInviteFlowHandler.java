@@ -243,7 +243,9 @@ final class PasskeyAndInviteFlowHandler {
 
             UserProfileRecord completed = identityStore.consumeInviteWithPasskey(
                     rawToken.trim(), verified, customName, transports, null);
-            credentialAuth.invalidateBasicAuthCache(completed.userId);
+            if (credentialAuth != null && completed != null && completed.userId != null) {
+                credentialAuth.invalidateBasicAuthCache(completed.userId);
+            }
             sessionHelper.createSession(request, response, completed.userId, pending.keepSignedIn());
             SessionLifecycleHelper.sendJson(response, HttpServletResponse.SC_OK, Map.of(
                     "enrolled", true,

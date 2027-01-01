@@ -2225,6 +2225,19 @@ public class BasicSessionAuthenticatorTest
             js.contains("oscar-theme-mode") && js.contains("dataset.colorScheme"));
     }
 
+    private static UserConfig snapshotUserConfig(IUserInfo info)
+    {
+        if (info == null)
+            return null;
+        UserConfig snap = new UserConfig();
+        snap.userID = info.getId();
+        snap.name = info.getName();
+        snap.password = info.getPassword();
+        if (info.getRoles() != null)
+            snap.roles.addAll(info.getRoles());
+        return snap;
+    }
+
     @Test
     public void basicAuthSingleFlightRejectsConcurrentPasswordRotationDisableAndDeleteDuringPbkdf2() throws Exception
     {
@@ -2233,9 +2246,11 @@ public class BasicSessionAuthenticatorTest
         final String oldPass = "OldStrongPassword!234";
         final String newPass = "NewStrongPassword!567";
         final java.util.concurrent.atomic.AtomicInteger getUserCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger triggerCall = new java.util.concurrent.atomic.AtomicInteger(4);
         final java.util.concurrent.atomic.AtomicBoolean rotateAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean disableAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean deleteAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean switchSsoAfterVerifyLookup = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicReference<OscarIdentityStore> storeRef = new java.util.concurrent.atomic.AtomicReference<>();
 
         InMemoryUserRegistry registry = new InMemoryUserRegistry();
@@ -2255,28 +2270,40 @@ public class BasicSessionAuthenticatorTest
                     return registry;
                 if ("getUserInfo".equals(method.getName())) {
                     String uid = (String) args[0];
-                    IUserInfo info = registry.get(uid);
+                    // Snapshot BEFORE mutating so verifyLocalCredentialsReturningHash genuinely runs PBKDF2
+                    // against the pre-mutation hash and hits post-PBKDF2 revalidation!
+                    IUserInfo snapshot = snapshotUserConfig(registry.get(uid));
                     if ("raceuser".equals(uid)) {
                         int call = getUserCalls.incrementAndGet();
-                        // Call 1 = fast-path precheck, Call 2 = locked precheck, Call 3 = inside verifyLocalCredentialsReturningHash
-                        // Simulate concurrent mutation arriving right after hash lookup while PBKDF2 executes.
-                        if (call == 3 && rotateAfterVerifyLookup.compareAndSet(true, false)) {
+                        // Basic Auth sequence:
+                        //   Call 1 = resolveUsername
+                        //   Call 2 = fast-path cache precheck
+                        //   Call 3 = single-flight locked cache precheck
+                        //   Call 4 = verifyLocalCredentialsReturningHash lookup (PBKDF2 runs right after!)
+                        //   Call 5 = verifyLocalCredentialsReturningHash post-PBKDF2 revalidation
+                        if (call == triggerCall.get() && rotateAfterVerifyLookup.compareAndSet(true, false)) {
                             UserConfig rotated = new UserConfig();
                             rotated.userID = "raceuser";
                             rotated.name = "Race User";
                             rotated.password = PasswordHasher.hashPassword(newPass);
                             rotated.roles.add("operator");
                             registry.put("raceuser", rotated);
-                        } else if (call == 3 && disableAfterVerifyLookup.compareAndSet(true, false)) {
+                        } else if (call == triggerCall.get() && disableAfterVerifyLookup.compareAndSet(true, false)) {
                             OscarIdentityStore st = storeRef.get();
                             if (st != null) {
                                 st.updateUser("admin", "raceuser", "Race User", "operator", Boolean.FALSE, null);
                             }
-                        } else if (call == 3 && deleteAfterVerifyLookup.compareAndSet(true, false)) {
+                        } else if (call == triggerCall.get() && deleteAfterVerifyLookup.compareAndSet(true, false)) {
                             registry.remove("raceuser");
+                        } else if (call == triggerCall.get() && switchSsoAfterVerifyLookup.compareAndSet(true, false)) {
+                            OscarIdentityStore st = storeRef.get();
+                            if (st != null) {
+                                OscarIdentityStore.UserProfileRecord p = st.ensureProfile("raceuser");
+                                p.authSource = "oidc";
+                            }
                         }
                     }
-                    return info;
+                    return snapshot;
                 }
                 if ("isAccessControlEnabled".equals(method.getName()))
                     return true;
@@ -2299,6 +2326,7 @@ public class BasicSessionAuthenticatorTest
 
         // Scenario 1: Password rotates mid-PBKDF2 -> in-flight old-password request MUST fail closed (401)
         // AND must NOT poison the 30s cache with oldPass under H_new!
+        triggerCall.set(4);
         rotateAfterVerifyLookup.set(true);
         getUserCalls.set(0);
         ResponseCapture raceResp1 = new ResponseCapture();
@@ -2308,6 +2336,8 @@ public class BasicSessionAuthenticatorTest
             raceResp1.proxy(), true);
         assertEquals(Authentication.SEND_FAILURE, raceAuth1);
         assertEquals(401, raceResp1.status);
+        assertTrue("Rotation race must reach post-PBKDF2 revalidation (calls>=5, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 5);
         assertEquals("Revoked password must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
 
         // Subsequent request with oldPass must STILL fail (401)
@@ -2327,6 +2357,7 @@ public class BasicSessionAuthenticatorTest
 
         // Scenario 2: Account disabled mid-PBKDF2 -> MUST fail closed (401) and leave cache empty
         auth.setBasicAuthCacheConfigForTesting(() -> 2_000_000L, 30_000L);
+        triggerCall.set(4);
         disableAfterVerifyLookup.set(true);
         getUserCalls.set(0);
         ResponseCapture raceResp2 = new ResponseCapture();
@@ -2336,11 +2367,53 @@ public class BasicSessionAuthenticatorTest
             raceResp2.proxy(), true);
         assertEquals(Authentication.SEND_FAILURE, raceAuth2);
         assertEquals(401, raceResp2.status);
+        assertTrue("Disable race must reach post-PBKDF2 revalidation (calls>=5, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 5);
         assertEquals("Disabled user must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
 
-        // Re-enable user and test Scenario 3: Account deleted mid-PBKDF2 -> MUST fail closed (401)
+        // Record stateless auth on disabled user must be a no-op (lastLoginAt unchanged)
+        long disabledLastLoginBefore = auth.getIdentityStore().getProfile("raceuser").lastLoginAt;
+        auth.getIdentityStore().recordStatelessAuthSuccess("127.0.0.1", "raceuser");
+        assertEquals(disabledLastLoginBefore, auth.getIdentityStore().getProfile("raceuser").lastLoginAt);
+
+        // Scenario 3: External-SSO switch mid-PBKDF2 -> MUST fail closed (401)
         auth.getIdentityStore().updateUser("admin", "raceuser", "Race User", "operator", Boolean.TRUE, null);
         auth.setBasicAuthCacheConfigForTesting(() -> 3_000_000L, 30_000L);
+        triggerCall.set(4);
+        switchSsoAfterVerifyLookup.set(true);
+        getUserCalls.set(0);
+        ResponseCapture raceRespSso = new ResponseCapture();
+        Authentication raceAuthSso = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", newBasic)),
+            raceRespSso.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, raceAuthSso);
+        assertEquals(401, raceRespSso.status);
+        assertTrue("SSO-switch race must reach post-PBKDF2 revalidation (calls>=5, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 5);
+        assertEquals(0, auth.getBasicAuthCacheSizeForTesting());
+        auth.getIdentityStore().ensureProfile("raceuser").authSource = "local";
+
+        // Scenario 4: Form POST /login concurrent disable mid-PBKDF2 -> MUST fail closed (no session minted)
+        // Form login sequence: Call 1 = resolveUsername, Call 2 = verifyLocalCredentialsReturningHash lookup
+        triggerCall.set(2);
+        disableAfterVerifyLookup.set(true);
+        getUserCalls.set(0);
+        ResponseCapture formRaceResp = new ResponseCapture();
+        auth.validateRequest(
+            createRequest("POST", "/login", Map.of("username", "raceuser", "password", newPass, "continue", "/"),
+                null, Map.of("Host", "portal.example.test")),
+            formRaceResp.proxy(), true);
+        assertTrue("Form login disable race must reach post-PBKDF2 revalidation (calls>=3, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 3);
+        assertTrue("Form login disabled mid-PBKDF2 must not mint OSCAR_SESSION cookie",
+            formRaceResp.setCookies.stream().noneMatch(c -> c.startsWith("OSCAR_SESSION=")));
+
+        // Re-enable user and test Scenario 5: Account deleted mid-PBKDF2 -> MUST fail closed (401)
+        // and recordStatelessAuthSuccess must not resurrect deleted profile
+        auth.getIdentityStore().updateUser("admin", "raceuser", "Race User", "operator", Boolean.TRUE, null);
+        auth.setBasicAuthCacheConfigForTesting(() -> 4_000_000L, 30_000L);
+        triggerCall.set(4);
         deleteAfterVerifyLookup.set(true);
         getUserCalls.set(0);
         ResponseCapture raceResp3 = new ResponseCapture();
@@ -2350,6 +2423,8 @@ public class BasicSessionAuthenticatorTest
             raceResp3.proxy(), true);
         assertEquals(Authentication.SEND_FAILURE, raceAuth3);
         assertEquals(401, raceResp3.status);
+        assertTrue("Delete race must reach post-PBKDF2 revalidation (calls>=5, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 5);
         assertEquals("Deleted user must never populate Basic Auth cache", 0, auth.getBasicAuthCacheSizeForTesting());
     }
 
@@ -2360,9 +2435,11 @@ public class BasicSessionAuthenticatorTest
         Files.deleteIfExists(storePath);
         final String legacyPass = "LegacyStrongPassword!123";
         final String rotatedPass = "RotatedStrongPassword!456";
+        final String legacyRotatedPass = "LegacyRotatedPassword!789";
         final java.util.concurrent.atomic.AtomicInteger getUserCalls = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicBoolean disableMidVerify = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean rotateMidVerify = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean rotateToOtherLegacyMidVerify = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicReference<OscarIdentityStore> storeRef = new java.util.concurrent.atomic.AtomicReference<>();
 
         InMemoryUserRegistry registry = new InMemoryUserRegistry();
@@ -2382,25 +2459,36 @@ public class BasicSessionAuthenticatorTest
                     return registry;
                 if ("getUserInfo".equals(method.getName())) {
                     String uid = (String) args[0];
-                    IUserInfo info = registry.get(uid);
+                    // Snapshot BEFORE mutating so verifyLocalCredentialsReturningHash genuinely verifies
+                    // legacy SHA-1 and invokes upgradePasswordHashIfNeeded(username, password, storedHash)!
+                    IUserInfo snapshot = snapshotUserConfig(registry.get(uid));
                     if ("legacyop".equals(uid)) {
                         int call = getUserCalls.incrementAndGet();
-                        // Call 1 = fast-path precheck, Call 2 = locked precheck, Call 3 = verifyLocalCredentialsReturningHash lookup
-                        if (call == 3 && disableMidVerify.compareAndSet(true, false)) {
+                        // Call 1 = resolveUsername, Call 2 = fast-path precheck, Call 3 = locked precheck,
+                        // Call 4 = verifyLocalCredentialsReturningHash lookup (legacy verify + upgradePasswordHashIfNeeded run next!),
+                        // Call 5 = upgradePasswordHashIfNeeded lookup, Call 6 = post-PBKDF2 revalidation.
+                        if (call == 4 && disableMidVerify.compareAndSet(true, false)) {
                             OscarIdentityStore st = storeRef.get();
                             if (st != null) {
                                 st.updateUser("admin", "legacyop", "Legacy Operator", "operator", Boolean.FALSE, null);
                             }
-                        } else if (call == 3 && rotateMidVerify.compareAndSet(true, false)) {
+                        } else if (call == 4 && rotateMidVerify.compareAndSet(true, false)) {
                             UserConfig rotated = new UserConfig();
                             rotated.userID = "legacyop";
                             rotated.name = "Legacy Operator";
                             rotated.password = PasswordHasher.hashPassword(rotatedPass);
                             rotated.roles.add("operator");
                             registry.put("legacyop", rotated);
+                        } else if (call == 4 && rotateToOtherLegacyMidVerify.compareAndSet(true, false)) {
+                            UserConfig rotatedLegacy = new UserConfig();
+                            rotatedLegacy.userID = "legacyop";
+                            rotatedLegacy.name = "Legacy Operator";
+                            rotatedLegacy.password = PasswordHasher.hashLegacySha1(legacyRotatedPass, 10);
+                            rotatedLegacy.roles.add("operator");
+                            registry.put("legacyop", rotatedLegacy);
                         }
                     }
-                    return info;
+                    return snapshot;
                 }
                 if ("isAccessControlEnabled".equals(method.getName()))
                     return true;
@@ -2430,6 +2518,8 @@ public class BasicSessionAuthenticatorTest
             disableResp.proxy(), true);
         assertEquals(Authentication.SEND_FAILURE, disableAuth);
         assertEquals(401, disableResp.status);
+        assertTrue("Legacy disable race must execute upgradePasswordHashIfNeeded + post-check (calls>=6, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 6);
         assertEquals("Disabled user's empty realm password must remain empty (never re-populated by rehash)",
             "", registry.get("legacyop").getPassword());
         assertEquals(0, auth.getBasicAuthCacheSizeForTesting());
@@ -2448,9 +2538,32 @@ public class BasicSessionAuthenticatorTest
             rotateResp.proxy(), true);
         assertEquals(Authentication.SEND_FAILURE, rotateAuth);
         assertEquals(401, rotateResp.status);
+        assertTrue("Legacy SHA-256 rotation race must execute upgradePasswordHashIfNeeded + post-check (calls>=6, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 6);
         assertTrue("Rotated password hash must remain intact",
             PasswordHasher.verifyPassword(registry.get("legacyop").getPassword(), rotatedPass));
         assertFalse("Old password must not overwrite rotated hash",
+            PasswordHasher.verifyPassword(registry.get("legacyop").getPassword(), legacyPass));
+        assertEquals(0, auth.getBasicAuthCacheSizeForTesting());
+
+        // Scenario 3: Concurrently rotate from one legacy SHA-1 hash to a DIFFERENT legacy SHA-1 hash mid-verification
+        // -> directly exercises expectedStoredHash compare-and-swap inside upgradePasswordHashIfNeeded!
+        ((UserConfig) registry.get("legacyop")).password = PasswordHasher.hashLegacySha1(legacyPass, 10);
+        auth.setBasicAuthCacheConfigForTesting(() -> 3_000_000L, 30_000L);
+        rotateToOtherLegacyMidVerify.set(true);
+        getUserCalls.set(0);
+        ResponseCapture legacyCasResp = new ResponseCapture();
+        Authentication legacyCasAuth = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                Map.of("Host", "portal.example.test", "Authorization", legacyBasic)),
+            legacyCasResp.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, legacyCasAuth);
+        assertEquals(401, legacyCasResp.status);
+        assertTrue("Legacy-to-legacy CAS race must execute upgradePasswordHashIfNeeded + post-check (calls>=6, got " + getUserCalls.get() + ")",
+            getUserCalls.get() >= 6);
+        assertTrue("Rotated legacy hash must remain intact under expectedStoredHash CAS",
+            PasswordHasher.verifyPassword(registry.get("legacyop").getPassword(), legacyRotatedPass));
+        assertFalse("Old legacy password must not overwrite rotated legacy hash",
             PasswordHasher.verifyPassword(registry.get("legacyop").getPassword(), legacyPass));
         assertEquals(0, auth.getBasicAuthCacheSizeForTesting());
     }

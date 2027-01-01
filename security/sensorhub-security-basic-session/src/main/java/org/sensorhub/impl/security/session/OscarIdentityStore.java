@@ -721,6 +721,9 @@ public final class OscarIdentityStore {
             return;
         if (securityManager != null && securityManager.getUserInfo(username) == null)
             return;
+        UserProfileRecord existing = profiles.get(username);
+        if (existing != null && !existing.enabled)
+            return;
         rateBuckets.remove("user:" + safeKey(username.toLowerCase(Locale.ROOT)));
         long now = System.currentTimeMillis();
         UserProfileRecord profile = ensureProfileNoSaveLocked(username);
