@@ -1282,6 +1282,44 @@ public class BasicSessionAuthenticatorTest
         assertEquals("TTL expiry must force full re-verification", beforeFull + 2L,
             auth.getBasicAuthFullVerificationsForTesting());
 
+        // 5b. Concurrent TTL-expiry burst coalesces onto a single full PBKDF2 verification
+        //     without allowing a concurrent wrong password or mustChangePassword bypass.
+        fakeNow.addAndGet(31_000L);
+        long beforeBurstFull = auth.getBasicAuthFullVerificationsForTesting();
+        int threads = 8;
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            java.util.List<java.util.concurrent.Future<Authentication>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    startGate.await();
+                    return auth.validateRequest(
+                        createRequest("GET", "/sensorhub/api/systems", Map.of(), null,
+                            Map.of("Authorization", rotatedHeader)),
+                        new ResponseCapture().proxy(), true);
+                }));
+            }
+            startGate.countDown();
+            for (var f : futures) {
+                assertTrue(f.get(15, java.util.concurrent.TimeUnit.SECONDS) instanceof Authentication.User);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals("8 concurrent requests on expired Basic cache must trigger exactly 1 full PBKDF2 verify",
+            beforeBurstFull + 1L, auth.getBasicAuthFullVerificationsForTesting());
+
+        // mustChangePassword=true must fail closed with 403 immediately even when cache entry is fresh.
+        auth.getIdentityStore().getProfile("siem-bot").mustChangePassword = true;
+        ResponseCapture mustChangeResp = new ResponseCapture();
+        Authentication mustChangeAuth = auth.validateRequest(
+            createRequest("GET", "/sensorhub/api/systems", Map.of(), null, Map.of("Authorization", rotatedHeader)),
+            mustChangeResp.proxy(), true);
+        assertEquals(Authentication.SEND_FAILURE, mustChangeAuth);
+        assertEquals(403, mustChangeResp.status);
+        auth.getIdentityStore().getProfile("siem-bot").mustChangePassword = false;
+
         // 6. Per-user session cap bounds persisted sessions even under repeated fresh sign-ins.
         OscarIdentityStore store = new OscarIdentityStore(
             null, null, storePath, false, LoggerFactory.getLogger(BasicSessionAuthenticatorTest.class));

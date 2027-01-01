@@ -108,16 +108,16 @@ public final class OscarIdentityStore {
 
     public static final class UserProfileRecord {
         public String userId;
-        public String displayName;
-        public boolean enabled = true;
-        public boolean mustChangePassword;
-        public String passkeyUserId;
-        public List<String> allowedViews = new ArrayList<>();
-        public String authSource = "local";
-        public String disabledRealmPassword;
+        public volatile String displayName;
+        public volatile boolean enabled = true;
+        public volatile boolean mustChangePassword;
+        public volatile String passkeyUserId;
+        public volatile List<String> allowedViews = new ArrayList<>();
+        public volatile String authSource = "local";
+        public volatile String disabledRealmPassword;
         public long createdAt;
-        public long lastLoginAt;
-        public List<PasskeyRecord> passkeys = new ArrayList<>();
+        public volatile long lastLoginAt;
+        public volatile List<PasskeyRecord> passkeys = new ArrayList<>();
     }
 
     public static final class PersistedSession {
@@ -154,7 +154,7 @@ public final class OscarIdentityStore {
         public String role = ROLE_VIEWER;
         public String tokenSha256;
         public String tokenPrefix;
-        public boolean enabled = true;
+        public volatile boolean enabled = true;
         public long createdAt;
         public String createdBy;
         public long expiresAt;
@@ -168,7 +168,7 @@ public final class OscarIdentityStore {
         public String laneKey;
         public String tokenSha256;
         public String tokenPrefix;
-        public boolean enabled = true;
+        public volatile boolean enabled = true;
         public long createdAt;
         public String createdBy;
         public long expiresAt;
@@ -1303,7 +1303,7 @@ public final class OscarIdentityStore {
         if (isPhoneUploadRole(newRole)) {
             profile.mustChangePassword = false;
             if (profile.passkeys != null && !profile.passkeys.isEmpty()) {
-                profile.passkeys.clear();
+                profile.passkeys = new ArrayList<>();
             }
             revokeEnrollmentInvitesForUser(targetUsername);
             if (!isPhoneUploadRole(previousRole)) {
@@ -1755,7 +1755,9 @@ public final class OscarIdentityStore {
         rec.createdAt = now;
         rec.lastUsedAt = now;
 
-        user.passkeys.add(rec);
+        List<PasskeyRecord> updatedPasskeys = user.passkeys != null ? new ArrayList<>(user.passkeys) : new ArrayList<>();
+        updatedPasskeys.add(rec);
+        user.passkeys = updatedPasskeys;
         saveToDisk();
         return rec;
     }
@@ -1795,9 +1797,16 @@ public final class OscarIdentityStore {
 
     public synchronized boolean deletePasskey(String username, String credentialId) {
         UserProfileRecord user = ensureProfile(username);
-        boolean removed = user.passkeys.removeIf(pk -> credentialId.equals(pk.id));
-        if (removed)
+        List<PasskeyRecord> existing = user.passkeys;
+        if (existing == null || existing.isEmpty()) {
+            return false;
+        }
+        List<PasskeyRecord> updated = new ArrayList<>(existing);
+        boolean removed = updated.removeIf(pk -> credentialId.equals(pk.id));
+        if (removed) {
+            user.passkeys = updated;
             saveToDisk();
+        }
         return removed;
     }
 
@@ -2229,7 +2238,9 @@ public final class OscarIdentityStore {
         pk.createdAt = now;
         pk.lastUsedAt = now;
 
-        profile.passkeys.add(pk);
+        List<PasskeyRecord> updatedPasskeys = profile.passkeys != null ? new ArrayList<>(profile.passkeys) : new ArrayList<>();
+        updatedPasskeys.add(pk);
+        profile.passkeys = updatedPasskeys;
         profile.mustChangePassword = false;
         profile.lastLoginAt = now;
         revokeEnrollmentInvitesForUser(username);

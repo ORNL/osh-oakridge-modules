@@ -58,7 +58,10 @@ final class TokenAndCredentialAuthenticator {
     private final SyslogTlsForwarder syslogForwarder;
     private final Logger log;
 
+    private static final int BASIC_AUTH_VERIFY_STRIPE_COUNT = 64;
+
     private final ConcurrentHashMap<String, CachedBasicAuth> verifiedBasicAuthCache = new ConcurrentHashMap<>();
+    private final Object[] basicAuthVerifyStripes = createVerifyStripes();
     private final AtomicLong basicAuthCacheHits = new AtomicLong();
     private final AtomicLong basicAuthFullVerifications = new AtomicLong();
 
@@ -77,6 +80,18 @@ final class TokenAndCredentialAuthenticator {
         this.sessionHelper = sessionHelper;
         this.syslogForwarder = syslogForwarder;
         this.log = log;
+    }
+
+    private static Object[] createVerifyStripes() {
+        Object[] stripes = new Object[BASIC_AUTH_VERIFY_STRIPE_COUNT];
+        for (int i = 0; i < stripes.length; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
+
+    private Object basicAuthVerifyStripe(String username) {
+        return basicAuthVerifyStripes[Math.floorMod(username.hashCode(), basicAuthVerifyStripes.length)];
     }
 
     private static byte[] generateBasicAuthCachePepper() {
@@ -352,43 +367,74 @@ final class TokenAndCredentialAuthenticator {
         String storedHash = user != null ? user.getPassword() : null;
         long now = basicAuthClock.getAsLong();
 
-        if (storedHash != null && basicAuthCacheTtlMs > 0L
-                && (profile == null || !profile.mustChangePassword)) {
-            CachedBasicAuth cached = verifiedBasicAuthCache.get(username);
-            if (cached != null) {
-                byte[] expectedDigest = computeBasicAuthCacheDigest(username, storedHash, password);
-                if (now < cached.expiresAtMillis()
-                        && MessageDigest.isEqual(
-                                cached.storedHash().getBytes(StandardCharsets.UTF_8),
-                                storedHash.getBytes(StandardCharsets.UTF_8))
-                        && MessageDigest.isEqual(cached.digest(), expectedDigest)) {
-                    basicAuthCacheHits.incrementAndGet();
-                    return LocalVerifyOutcome.VERIFIED_CACHED;
-                }
-                verifiedBasicAuthCache.remove(username, cached);
+        // Lock-free fast path for valid, non-expired cached digests.
+        if (matchesBasicAuthCache(username, password, storedHash, profile, now)) {
+            basicAuthCacheHits.incrementAndGet();
+            return LocalVerifyOutcome.VERIFIED_CACHED;
+        }
+
+        // Single-flight per-username stripe prevents 50-lane 310k-iter PBKDF2 thundering herds on
+        // 30s cache TTL expiry without ever sharing verification outcomes across distinct passwords.
+        synchronized (basicAuthVerifyStripe(username)) {
+            UserProfileRecord lockedProfile = identityStore.getProfile(username);
+            if (lockedProfile != null
+                    && (!lockedProfile.enabled || OscarIdentityStore.isExternalSsoAuthSource(lockedProfile.authSource))) {
+                verifiedBasicAuthCache.remove(username);
+                return LocalVerifyOutcome.FAILED;
             }
-        }
+            IUserInfo lockedUser = securityManager != null ? securityManager.getUserInfo(username) : null;
+            String lockedStoredHash = lockedUser != null ? lockedUser.getPassword() : null;
+            long lockedNow = basicAuthClock.getAsLong();
 
-        basicAuthFullVerifications.incrementAndGet();
-        boolean verified = verifyLocalCredentials(username, password, request);
-        if (!verified) {
+            if (matchesBasicAuthCache(username, password, lockedStoredHash, lockedProfile, lockedNow)) {
+                basicAuthCacheHits.incrementAndGet();
+                return LocalVerifyOutcome.VERIFIED_CACHED;
+            }
             verifiedBasicAuthCache.remove(username);
-            return LocalVerifyOutcome.FAILED;
-        }
 
-        IUserInfo refreshedUser = securityManager != null ? securityManager.getUserInfo(username) : user;
-        String effectiveHash = refreshedUser != null ? refreshedUser.getPassword() : storedHash;
-        if (effectiveHash != null && basicAuthCacheTtlMs > 0L
-                && (profile == null || !profile.mustChangePassword)) {
-            putBasicAuthCacheEntry(
-                    username,
-                    new CachedBasicAuth(
-                            computeBasicAuthCacheDigest(username, effectiveHash, password),
-                            effectiveHash,
-                            now + basicAuthCacheTtlMs),
-                    now);
+            basicAuthFullVerifications.incrementAndGet();
+            boolean verified = verifyLocalCredentials(username, password, request);
+            if (!verified) {
+                verifiedBasicAuthCache.remove(username);
+                return LocalVerifyOutcome.FAILED;
+            }
+
+            IUserInfo refreshedUser = securityManager != null ? securityManager.getUserInfo(username) : lockedUser;
+            String effectiveHash = refreshedUser != null ? refreshedUser.getPassword() : lockedStoredHash;
+            UserProfileRecord postProfile = identityStore.getProfile(username);
+            if (effectiveHash != null && basicAuthCacheTtlMs > 0L
+                    && (postProfile == null || !postProfile.mustChangePassword)) {
+                putBasicAuthCacheEntry(
+                        username,
+                        new CachedBasicAuth(
+                                computeBasicAuthCacheDigest(username, effectiveHash, password),
+                                effectiveHash,
+                                lockedNow + basicAuthCacheTtlMs),
+                        lockedNow);
+            }
+            return LocalVerifyOutcome.VERIFIED_FRESH;
         }
-        return LocalVerifyOutcome.VERIFIED_FRESH;
+    }
+
+    private boolean matchesBasicAuthCache(String username,
+                                          String password,
+                                          String storedHash,
+                                          UserProfileRecord profile,
+                                          long now) {
+        if (storedHash == null || basicAuthCacheTtlMs <= 0L
+                || (profile != null && profile.mustChangePassword)) {
+            return false;
+        }
+        CachedBasicAuth cached = verifiedBasicAuthCache.get(username);
+        if (cached == null) {
+            return false;
+        }
+        byte[] expectedDigest = computeBasicAuthCacheDigest(username, storedHash, password);
+        return now < cached.expiresAtMillis()
+                && MessageDigest.isEqual(
+                        cached.storedHash().getBytes(StandardCharsets.UTF_8),
+                        storedHash.getBytes(StandardCharsets.UTF_8))
+                && MessageDigest.isEqual(cached.digest(), expectedDigest);
     }
 
     private void putBasicAuthCacheEntry(String username, CachedBasicAuth entry, long now) {
